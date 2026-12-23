@@ -32,11 +32,15 @@ struct PluginPickerSheet: View {
             }
             Table(matches, selection: $selection) {
                 TableColumn("Plugin") { (plugin: Plugin) in
-                    Text(plugin.name)
-                        .onTapGesture(count: 2) { add(plugin) }
+                    cell(plugin.name, plugin: plugin)
                 }
-                TableColumn("Manufacturer", value: \.manufacturer)
-                TableColumn("Format", value: \.format).width(62)
+                TableColumn("Manufacturer") { (plugin: Plugin) in
+                    cell(plugin.manufacturer, plugin: plugin)
+                }
+                TableColumn("Format") { (plugin: Plugin) in
+                    cell(plugin.format, plugin: plugin)
+                }
+                .width(62)
             }
             .scrollContentBackground(.hidden)
             .background(Desk.canvas)
@@ -52,9 +56,13 @@ struct PluginPickerSheet: View {
                 if engine.scanning { ProgressView().controlSize(.small) }
                 Text(engine.scanStatus).foregroundStyle(Desk.secondary)
                 Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(DeskButton()).keyboardShortcut(.cancelAction)
+                Button(engine.scanning ? "Hide" : "Close") { dismiss() }
+                    .buttonStyle(DeskButton())
+                    .keyboardShortcut(.cancelAction)
+                    .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close plugin picker")
                 Button("Add") { addSelection() }
                     .buttonStyle(DeskButton(signal: Desk.blue))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(!matches.contains { $0.id == selection })
             }
         }
@@ -64,7 +72,25 @@ struct PluginPickerSheet: View {
         .frame(width: 610, height: 430)
         .background(Desk.surface)
         .defaultFocus($searchFocused, true)
+        .onAppear(perform: selectFirstMatchIfNeeded)
+        .onChange(of: search) { selectFirstMatchIfNeeded() }
+        .onChange(of: format) { selectFirstMatchIfNeeded() }
+        .onChange(of: engine.plugins.count) { selectFirstMatchIfNeeded() }
         .engineAlert(engine)
+    }
+
+    private func cell(_ text: String, plugin: Plugin) -> some View {
+        Text(text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { add(plugin) }
+    }
+
+    private func selectFirstMatchIfNeeded() {
+        let results = matches
+        if !results.contains(where: { $0.id == selection }) {
+            selection = results.first?.id
+        }
     }
 
     private func addSelection() {

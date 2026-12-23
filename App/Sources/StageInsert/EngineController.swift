@@ -42,7 +42,10 @@ struct Slot {
     let name: String
     let format: String
     let bypassed: Bool
-    let latency: Float
+    let instanceID: UInt64
+    var latencySamples: Int32
+    var latencyMs: Float
+    var latency: Float { latencyMs }
     let hasEditor: Bool
 }
 
@@ -50,7 +53,7 @@ struct Slot {
 final class Chain: ObservableObject, Identifiable {
     let id: Int32
     @Published var name: String
-    @Published var stereo = true
+    @Published var stereo = false
     @Published var input: Int32 = 0
     @Published var output: Int32 = 0
     @Published var trim: Float = 0
@@ -61,6 +64,11 @@ final class Chain: ObservableObject, Identifiable {
     @Published var slots = Array<Slot?>(repeating: nil, count: Int(SI_MAX_SLOTS_PER_CHAIN))
     @Published var latencySamples: Int32 = 0
     @Published var latencyMS: Float = 0
+    @Published var colorIndex = 0
+    var inPeakHoldLinear: Float { inputMeter.maximum }
+    var outPeakHoldLinear: Float { outputMeter.maximum }
+    var inPeakClipped: Bool { inputMeter.clipped }
+    var outPeakClipped: Bool { outputMeter.clipped }
     let inputMeter = MeterState()
     let outputMeter = MeterState()
 
@@ -93,7 +101,12 @@ final class EngineController: ObservableObject {
     private var scanRun: ScanRun?
     private var scanWatchdog: Timer?
     private var scanKillTask: Task<Void, Never>?
-    private lazy var windows = PluginWindowManager(engine: self)
+    let previews = PluginPreviewStore()
+    let sessionUUID = UUID()
+    private(set) var graphRevision: UInt64 = 0
+    private var nextColorIndex = 0
+    private var latencyTick = 0
+    private(set) lazy var windows = PluginWindowManager(engine: self)
     @Published private(set) var chains: [Chain] = []
     @Published private(set) var devices: [AudioDevice] = []
     @Published private(set) var plugins: [Plugin] = []
@@ -116,6 +129,8 @@ final class EngineController: ObservableObject {
             return
         }
         handle = engine
+        windows.onBeforeCloseEditor = previews.capture
+        windows.registerCallback(engine)
         si_engine_load_cached_plugins(engine)
         si_engine_scan_apple_aus_fast(engine)
         refreshPlugins()
@@ -124,9 +139,9 @@ final class EngineController: ObservableObject {
         if !si_engine_start_default_device(engine) {
             error = "Could not start the default audio device."
         }
-        addChain(named: "Vocal Insert")
-        addChain(named: "Monitor EQ")
         poll()
+        addChain(named: "Insert 1")
+        addChain(named: "Insert 2")
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -154,11 +169,26 @@ final class EngineController: ObservableObject {
         var status = SIAudioStatus()
         if si_engine_get_audio_status(handle, &status) { audio = status }
         let now = ProcessInfo.processInfo.systemUptime
+        latencyTick = (latencyTick + 1) % 8
         for chain in chains {
             var meter = SIChainMeter()
             guard si_engine_poll_chain_meter(handle, chain.id, &meter) else { continue }
-            chain.inputMeter.update(meter.in_peak_l, meter.in_peak_r, clipped: meter.in_clip, now: now)
-            chain.outputMeter.update(meter.out_peak_l, meter.out_peak_r, clipped: meter.out_clip, now: now)
+            var hold = SIPeakHold()
+            if si_engine_get_chain_peak_hold(handle, chain.id, &hold) {
+                chain.inputMeter.update(meter.in_peak_l, meter.in_peak_r, maximum: hold.in_max, clipped: hold.in_clipped, now: now)
+                chain.outputMeter.update(meter.out_peak_l, meter.out_peak_r, maximum: hold.out_max, clipped: hold.out_clipped, now: now)
+            }
+            if latencyTick == 0 || chain.latencySamples != meter.total_latency_samples || chain.latencyMS != meter.total_latency_ms {
+                for index in chain.slots.indices {
+                    var info = SISlotInfo()
+                    guard var slot = chain.slots[index],
+                          si_engine_get_slot_info(handle, chain.id, Int32(index), &info), info.occupied,
+                          slot.latencySamples != info.latency_samples || slot.latencyMs != info.latency_ms else { continue }
+                    slot.latencySamples = info.latency_samples
+                    slot.latencyMs = info.latency_ms
+                    chain.slots[index] = slot
+                }
+            }
             if chain.latencySamples != meter.total_latency_samples { chain.latencySamples = meter.total_latency_samples }
             if chain.latencyMS != meter.total_latency_ms { chain.latencyMS = meter.total_latency_ms }
         }
@@ -228,15 +258,80 @@ final class EngineController: ObservableObject {
     func addChain(named name: String? = nil) {
         guard let handle else { return }
         let title = name ?? "Insert \(chains.count + 1)"
-        let id = si_engine_add_chain(handle, title, true, 0, 0)
+        let (input, output) = freeRouting(stereo: false)
+        let id = si_engine_add_chain(handle, title, false, input, output)
         guard id > 0 else { error = "Could not add the chain."; return }
-        chains.append(Chain(id: id, name: title))
+        let chain = Chain(id: id, name: title)
+        chain.input = input
+        chain.output = output
+        append(chain)
+    }
+
+    private func append(_ chain: Chain) {
+        chain.colorIndex = nextColorIndex % Desk.channelColors.count
+        nextColorIndex += 1
+        graphRevision &+= 1
+        chains.append(chain)
+    }
+
+    private func freeRouting(stereo: Bool) -> (Int32, Int32) {
+        var usedInputs = Set<Int32>()
+        var usedOutputs = Set<Int32>()
+        for chain in chains {
+            usedInputs.insert(chain.input)
+            usedOutputs.insert(chain.output)
+            if chain.stereo {
+                usedInputs.insert(chain.input + 1)
+                usedOutputs.insert(chain.output + 1)
+            }
+        }
+        var input: Int32 = 0
+        while usedInputs.contains(input) || (stereo && usedInputs.contains(input + 1)) { input += 1 }
+        var output: Int32 = stereo || input >= audio.output_channels || usedOutputs.contains(input) ? 0 : input
+        while usedOutputs.contains(output) || (stereo && usedOutputs.contains(output + 1)) { output += 1 }
+        return (input, output)
+    }
+
+    @discardableResult
+    func duplicateChain(_ source: Chain) -> Chain? {
+        guard let handle else { return nil }
+        let (input, output) = freeRouting(stereo: source.stereo)
+        let channels: Int32 = source.stereo ? 2 : 1
+        guard input + channels <= audio.input_channels, output + channels <= audio.output_channels else {
+            error = "No free \(source.stereo ? "stereo" : "mono") input and output available."
+            return nil
+        }
+        let base = source.name + " Copy"
+        var name = base
+        var suffix = 2
+        while chains.contains(where: { $0.name == name }) {
+            name = "\(base) \(suffix)"
+            suffix += 1
+        }
+        var message = [CChar](repeating: 0, count: 512)
+        let id = si_engine_duplicate_chain(handle, source.id, name, input, output, &message, 512)
+        guard id > 0 else { error = String(cString: message); return nil }
+        let chain = Chain(id: id, name: name)
+        chain.input = input
+        chain.output = output
+        chain.stereo = source.stereo
+        chain.trim = source.trim
+        chain.mix = source.mix
+        chain.inverted = source.inverted
+        chain.bypassed = source.bypassed
+        chain.muted = true
+        refreshSlots(chain)
+        copyPreviews(source, chain)
+        append(chain)
+        return chain
     }
 
     func remove(_ chain: Chain) {
         guard let handle else { return }
         windows.close(chain: chain.id)
         guard si_engine_remove_chain(handle, chain.id) else { error = "Could not delete the chain."; return }
+        graphRevision &+= 1
+        chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
     }
 
@@ -274,38 +369,112 @@ final class EngineController: ObservableObject {
         if let muted { chain.muted = muted }
     }
 
-    func resetClips(_ chain: Chain) {
-        guard let handle else { return }
-        si_engine_reset_chain_clips(handle, chain.id)
+    func resetChainPeak(chainId: Int32, mask: UInt32) {
+        guard let handle, si_engine_reset_chain_peaks(handle, chainId, mask) else { return }
         poll()
+    }
+
+    func resetAllPeaks() {
+        guard let handle else { return }
+        si_engine_reset_all_peaks(handle)
+        poll()
+    }
+
+    @discardableResult
+    func reorderSlot(from: SlotAddress, to: SlotAddress) -> Bool {
+        guard let handle, from.chain == to.chain, let chain = chains.first(where: { $0.id == from.chain }),
+              si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
+        refreshSlots(chain)
+        windows.reconcile()
+        return true
+    }
+
+    @discardableResult
+    func copySlot(from: SlotAddress, to: SlotAddress, allowOverwrite: Bool) -> Bool {
+        guard let handle, from != to, let chain = chains.first(where: { $0.id == to.chain }) else { return false }
+        var message = [CChar](repeating: 0, count: 512)
+        guard let source = chains.first(where: { $0.id == from.chain }),
+              source.slots.indices.contains(Int(from.index)), chain.slots.indices.contains(Int(to.index)) else { return false }
+        let old = chain.slots[Int(to.index)]
+        if allowOverwrite { windows.close(to) }
+        guard si_engine_copy_slot(handle, from.chain, from.index, to.chain, to.index, allowOverwrite, &message, 512) == 0
+        else { error = String(cString: message); return false }
+        refreshSlots(chain)
+        if let old { previews.invalidate(old.instanceID) }
+        previews.copy(source.slots[Int(from.index)], to: chain.slots[Int(to.index)])
+        return true
+    }
+
+    private func copyPreviews(_ source: Chain, _ target: Chain) {
+        for (original, clone) in zip(source.slots, target.slots) { previews.copy(original, to: clone) }
+    }
+
+    @discardableResult
+    func copyChainSlots(from: Chain, to: Chain, replaceExisting: Bool) -> Bool {
+        guard let handle, from !== to else { return false }
+        var message = [CChar](repeating: 0, count: 512)
+        if replaceExisting { windows.close(chain: to.id) }
+        guard si_engine_copy_chain_slots(handle, from.id, to.id, replaceExisting, &message, 512) == 0
+        else { error = String(cString: message); return false }
+        to.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
+        refreshSlots(to)
+        copyPreviews(from, to)
+        return true
     }
 
     private func refreshSlots(_ chain: Chain) {
         guard let handle else { return }
+        let previous = chain.slots.map { $0?.instanceID }
         chain.slots = chain.slots.indices.map { index in
             var info = SISlotInfo()
             guard si_engine_get_slot_info(handle, chain.id, Int32(index), &info), info.occupied else { return nil }
             return Slot(name: cString(info.plugin_name), format: formatName(cString(info.format)),
-                        bypassed: info.bypassed, latency: info.latency_ms, hasEditor: info.has_editor)
+                        bypassed: info.bypassed, instanceID: si_engine_get_slot_instance_id(handle, chain.id, Int32(index)),
+                        latencySamples: info.latency_samples, latencyMs: info.latency_ms, hasEditor: info.has_editor)
         }
+        if previous != chain.slots.map({ $0?.instanceID }) { graphRevision &+= 1 }
     }
 
     func load(_ plugin: Plugin, into address: SlotAddress) -> Bool {
         guard let handle, let chain = chains.first(where: { $0.id == address.chain }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
+        guard chain.slots.indices.contains(Int(address.index)) else { return false }
+        let old = chain.slots[Int(address.index)]
+        if old != nil { windows.close(address) }
         let result = si_engine_load_plugin(handle, address.chain, address.index, plugin.id, &message, Int32(message.count))
         guard result == 0 else {
             error = message[0] == 0 ? "Could not load \(plugin.name)." : String(cString: message)
             return false
         }
+        if let old { previews.invalidate(old.instanceID) }
         refreshSlots(chain)
+        return true
+    }
+
+    func moveSlot(from: SlotAddress, to: SlotAddress) -> Bool {
+        guard from != to, let handle,
+              let source = chains.first(where: { $0.id == from.chain }),
+              let destination = chains.first(where: { $0.id == to.chain }),
+              source.slots.indices.contains(Int(from.index)),
+              source.slots[Int(from.index)] != nil,
+              destination.slots.indices.contains(Int(to.index)) else { return false }
+        guard si_engine_move_slot(handle, from.chain, from.index, to.chain, to.index) else {
+            error = "Could not move the plugin."
+            return false
+        }
+        refreshSlots(source)
+        if source !== destination { refreshSlots(destination) }
+        windows.reconcile()
         return true
     }
 
     func unload(_ address: SlotAddress, chain: Chain) {
         guard let handle else { return }
         windows.close(address)
-        if si_engine_unload_plugin(handle, address.chain, address.index) { refreshSlots(chain) }
+        if si_engine_unload_plugin(handle, address.chain, address.index) {
+            if let old = chain.slots[Int(address.index)] { previews.invalidate(old.instanceID) }
+            refreshSlots(chain)
+        }
         else { error = "Could not unload the plugin." }
     }
 
@@ -334,9 +503,8 @@ final class EngineController: ObservableObject {
         if !windows.open(address, chain: chain) { error = "Could not open the plugin editor." }
     }
 
-    func editorDidChange(_ address: SlotAddress, isOpen: Bool) {
-        if isOpen { openEditors.insert(address) }
-        else { openEditors.remove(address) }
+    func updateOpenEditors(_ addresses: Set<SlotAddress>) {
+        if openEditors != addresses { openEditors = addresses }
     }
 
     private func refreshPlugins() {

@@ -18,10 +18,10 @@
   - [x] Per-plugin crash-resilient scanner (`StageInsertScanner` helper in `Contents/Helpers/`, atomic `TRY`/`OK`/`ERR` markers, watchdog, persistent `plugin_blacklist.txt`, Full Rescan).
   - [x] Dynamic CoreAudio device capabilities (real sample rates & buffer sizes incl. 16 samples).
   - [x] Console-balance UI upgrade (252pt full-height strips, tall meters + dB ticks, ghost `+ Add Chain` card, floating toggle plugin windows + auto-open on add, hover `×` unload, double-click inline numeric entry for Trim/Mix).
-  - [ ] Remaining Phase 2: dry-path PDC delay line for wet/dry & bypass, non-RT control mutex, drag-n-drop slot reorder, Buses & I/O Matrix, JSON session save/load.
+  - [x] FOH UI Overhaul & Slot Workflow: adaptive Strips width (`168–384 pt`, presets/hotkeys), FOH List (`84/116 pt`, aligned `IN`/`OUT` & `TRIM`/`MIX`, `+ Chain`), double-click empty space to add chain, 10-color studio channel palette, RT-safe generation-based `PeakHold` (IN & OUT), Fine Adjust (`Shift+Drag`, `Option+Click`), live slot latency, static plugin slot previews (native + opt-in ScreenCaptureKit fallback, LRU cache, validator), AppKit DnD (`Move`/`Swap`/`Insert`/`Option+Drag` Copy with confirm), `Copy Inserts To` / `Duplicate Channel` (muted), bidirectional `NSPanel` <-> JUCE `AudioProcessorEditor` resize (`EditorSession`), non-RT `controlMutex` in `EngineCore`.
+  - [ ] Remaining Phase 2: dry-path PDC delay line for wet/dry & bypass, Buses & I/O Matrix, JSON session save/load, Channel Link / Plugin Ganging (next thread).
 - [ ] Phase 3: PFL/Listen bus, Global Snapshots, CoreAudio Audio Workgroups multicore scheduling.
 - [ ] Phase 4: Crash recovery, Show Mode, GitHub Actions DMG/release.
 
 ## Open Review Items (Tracked for Phase 2)
 - Add pre-allocated dry-path PDC delay line in `ChainProcessor` so non-zero-latency plugins have phase-aligned wet/dry & bypass crossfade.
-- Add non-RT control mutex in `EngineCore` to serialize concurrent control API calls.

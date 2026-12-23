@@ -4,25 +4,66 @@ import SwiftUI
 
 @MainActor
 final class PluginWindowManager: NSObject, NSWindowDelegate {
-    private struct Editor {
+    private enum ResizeState { case idle, applyingWindowSize, applyingEditorSize, closing }
+
+    private final class EditorHost: NSView {
+        private(set) var displayed = false
+
+        override func viewWillDraw() {
+            super.viewWillDraw()
+            displayed = true
+        }
+    }
+
+    private final class Editor {
+        var state = ResizeState.idle
+        var address: SlotAddress
+        var pendingClose = false
+        var edges: Edge.Set = []
+
+        init(_ address: SlotAddress, _ panel: NSPanel, _ host: EditorHost, _ bar: NSHostingView<PluginEditorBar>) {
+            self.address = address
+            self.panel = panel
+            self.host = host
+            self.bar = bar
+        }
+
         let panel: NSPanel
-        let host: NSView
+        let host: EditorHost
+        let bar: NSHostingView<PluginEditorBar>
     }
 
     private unowned let engine: EngineController
-    private var editors: [SlotAddress: Editor] = [:]
+    private var editors: [UInt64: Editor] = [:]
+    var onBeforeCloseEditor: ((UInt64, NSView, @escaping () -> Void) -> Void)?
     private let barHeight: CGFloat = 28
 
     init(engine: EngineController) {
         self.engine = engine
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(willHidePanels),
+            name: NSApplication.willHideNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(willHidePanels),
+            name: NSApplication.willResignActiveNotification, object: nil)
+    }
+
+    @objc private func willHidePanels(_ notification: Notification) {
+        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.host.displayed {
+            if notification.name == NSApplication.willHideNotification || editor.panel.hidesOnDeactivate {
+                onBeforeCloseEditor?(id, editor.host, {})
+            }
+        }
     }
 
     func open(_ address: SlotAddress, chain: Chain) -> Bool {
-        if let editor = editors[address] {
+        guard let handle = engine.handle, let slot = chain.slots[Int(address.index)], slot.hasEditor else { return false }
+        let id = si_engine_get_slot_instance_id(handle, address.chain, address.index)
+        guard id != 0, id == slot.instanceID else { return false }
+        if let editor = editors[id] {
+            guard editor.state != .closing else { return false }
             editor.panel.makeKeyAndOrderFront(nil)
             return true
         }
-        guard let handle = engine.handle, let slot = chain.slots[Int(address.index)], slot.hasEditor else { return false }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow],
                             backing: .buffered, defer: false)
@@ -33,10 +74,9 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.level = .floating
 
         guard let content = panel.contentView else { return false }
-        let host = NSView()
-        let bar = NSHostingView(rootView: PluginEditorBar(chain: chain, index: Int(address.index),
-            setBypass: { [weak engine] bypassed in engine?.setSlotBypass(address, chain: chain, bypassed: bypassed) },
-            setPinned: { [weak panel] pinned in panel?.hidesOnDeactivate = !pinned }))
+        let host = EditorHost()
+        let bar = NSHostingView(rootView: editorBar(for: address, chain: chain, panel: panel))
+        bar.sizingOptions = []
         for view in [host, bar] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
@@ -56,36 +96,172 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         var height: Int32 = 0
         guard si_engine_open_slot_editor(handle, address.chain, address.index,
                                          Unmanaged.passUnretained(host).toOpaque(), &width, &height) else { return false }
-        panel.contentMinSize = NSSize(width: min(CGFloat(width), 280), height: barHeight + 40)
-        panel.setContentSize(NSSize(width: CGFloat(width), height: CGFloat(height) + barHeight))
-        editors[address] = Editor(panel: panel, host: host)
-        engine.editorDidChange(address, isOpen: true)
+        let editor = Editor(address, panel, host, bar)
+        editors[id] = editor
+        guard synchronize(id) else { editors[id] = nil; si_engine_close_editor_by_instance(handle, id); return false }
+        reconcile()
         panel.delegate = self
         panel.center()
+        fit(editor, width, height, centerOnly: true)
         panel.makeKeyAndOrderFront(nil)
         return true
     }
 
-    func close(_ address: SlotAddress) { editors[address]?.panel.close() }
-    func close(chain: Int32) { editors.keys.filter { $0.chain == chain }.forEach(close) }
-    func closeAll() { Array(editors.keys).forEach(close) }
+    func registerCallback(_ handle: OpaquePointer) {
+        si_engine_set_editor_bounds_callback(handle, { context, id, _, _ in
+            guard let context else { return }
+            let owner = Unmanaged<PluginWindowManager>.fromOpaque(context).takeUnretainedValue()
+            Task { @MainActor [weak owner] in
+                // Always read current bounds. A queued notification may predate a drag or reopen.
+                _ = owner?.synchronize(id)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    private func synchronize(_ id: UInt64) -> Bool {
+        var g = SIEditorGeometry()
+        guard let editor = editors[id], editor.state == .idle, let handle = engine.handle,
+              si_engine_get_editor_geometry(handle, id, &g), g.width > 0, g.height > 0 else { return false }
+        editor.state = .applyingWindowSize
+        let panel = editor.panel
+        if panel.styleMask.contains(.resizable) != g.resizable {
+            if g.resizable { panel.styleMask.insert(.resizable) }
+            else { panel.styleMask.remove(.resizable) }
+        }
+        panel.standardWindowButton(.zoomButton)?.isEnabled = g.resizable
+        panel.contentMinSize = .zero
+        panel.contentMaxSize = NSSize(width: CGFloat(Int32.max), height: CGFloat(Int32.max) + barHeight)
+        fit(editor, g.width, g.height)
+        panel.contentMinSize = contentSize(g.min_width, g.min_height)
+        panel.contentMaxSize = contentSize(g.max_width, g.max_height)
+        editor.state = .idle
+        return true
+    }
+
+    private func contentSize(_ width: Int32, _ height: Int32) -> NSSize {
+        NSSize(width: CGFloat(width), height: CGFloat(height) + barHeight)
+    }
+
+    private func fit(_ editor: Editor, _ width: Int32, _ height: Int32, centerOnly: Bool = false) {
+        let panel = editor.panel
+        let old = panel.frame
+        let size = centerOnly ? old.size : panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize(width, height))).size
+        var x = old.minX
+        var top = old.maxY
+        if let screen = panel.screen?.visibleFrame {
+            top = max(screen.minY + 28, min(top, screen.maxY))
+            x = max(screen.minX, min(x, screen.maxX - min(size.width, 120)))
+        }
+        let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
+        if frame != old { panel.setFrame(frame, display: true) }
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    func reconcile() {
+        for chain in engine.chains {
+            for (index, slot) in chain.slots.enumerated() {
+                guard let slot, let editor = editors[slot.instanceID] else { continue }
+                let address = SlotAddress(chain: chain.id, index: Int32(index))
+                guard address != editor.address else { continue }
+                editor.address = address
+                editor.bar.rootView = editorBar(for: address, chain: chain, panel: editor.panel)
+            }
+        }
+        engine.updateOpenEditors(Set(editors.values.map(\.address)))
+    }
+
+    private func editorBar(for address: SlotAddress, chain: Chain, panel: NSPanel) -> PluginEditorBar {
+        PluginEditorBar(chain: chain, index: Int(address.index),
+            setBypass: { [weak engine] bypassed in engine?.setSlotBypass(address, chain: chain, bypassed: bypassed) },
+            setPinned: { [weak panel] pinned in panel?.hidesOnDeactivate = !pinned },
+            pinned: !panel.hidesOnDeactivate)
+    }
+
+    func close(_ address: SlotAddress) { editors.values.first { $0.address == address }?.panel.close() }
+    func close(chain: Int32) { editors.values.filter { $0.address.chain == chain }.forEach { $0.panel.close() } }
+    func closeAll() {
+        if let handle = engine.handle { si_engine_set_editor_bounds_callback(handle, nil, nil) }
+        Array(editors.values).forEach { $0.panel.close() }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let panel = notification.object as? NSWindow,
+              let (id, editor) = editors.first(where: { $0.value.panel === panel }),
+              editor.state == .idle, !editor.pendingClose, editor.host.displayed else { return }
+        onBeforeCloseEditor?(id, editor.host, {})
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let (id, editor) = editors.first(where: { $0.value.panel === sender }),
+              editor.host.displayed, let capture = onBeforeCloseEditor else { return true }
+        guard !editor.pendingClose else { return false }
+        editor.pendingClose = true
+        let finish = { @MainActor [weak self, weak editor] in
+            guard let editor, self?.editors[id] === editor, editor.pendingClose else { return }
+            editor.panel.close()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { finish() }
+        capture(id, editor.host) { DispatchQueue.main.async { finish() } }
+        return false
+    }
 
     func windowWillClose(_ notification: Notification) {
         guard let panel = notification.object as? NSWindow,
-              let address = editors.first(where: { $0.value.panel === panel })?.key else { return }
-        if let handle = engine.handle { si_engine_close_slot_editor(handle, address.chain, address.index) }
-        editors.removeValue(forKey: address)
-        engine.editorDidChange(address, isOpen: false)
+              let (id, editor) = editors.first(where: { $0.value.panel === panel }), editor.state != .closing else { return }
+        editor.state = .closing
+        if let handle = engine.handle {
+            if !editor.pendingClose, editor.host.displayed { onBeforeCloseEditor?(id, editor.host, {}) }
+            si_engine_close_editor_by_instance(handle, id)
+        }
+        editors[id] = nil
+        reconcile()
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard let panel = notification.object as? NSWindow,
+              let editor = editors.values.first(where: { $0.panel === panel }) else { return }
+        let point = NSEvent.mouseLocation
+        let frame = panel.frame
+        editor.edges = []
+        if abs(point.x - frame.minX) <= 16 { editor.edges.insert(.leading) }
+        if abs(point.x - frame.maxX) <= 16 { editor.edges.insert(.trailing) }
+        if abs(point.y - frame.maxY) <= 16 { editor.edges.insert(.top) }
+        if abs(point.y - frame.minY) <= 16 { editor.edges.insert(.bottom) }
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard let (id, editor) = editors.first(where: { $0.value.panel === sender }), editor.state == .idle,
+              let handle = engine.handle else { return frameSize }
+        let size = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+        var edges = sender.inLiveResize ? editor.edges : []
+        if edges.isEmpty {
+            if frameSize.width != sender.frame.width { edges.insert(.trailing) }
+            if frameSize.height != sender.frame.height { edges.insert(.bottom) }
+        }
+        var w: Int32 = 0, h: Int32 = 0
+        guard si_engine_constrain_editor_size(handle, id, Int32(size.width.rounded()), Int32((size.height - barHeight).rounded()),
+            edges.contains(.leading), edges.contains(.top), edges.contains(.trailing), edges.contains(.bottom),
+            &w, &h) else { return sender.frame.size }
+        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize(w, h))).size
     }
 
     func windowDidResize(_ notification: Notification) {
         guard let panel = notification.object as? NSWindow,
-              let (address, editor) = editors.first(where: { $0.value.panel === panel }),
+              let (id, editor) = editors.first(where: { $0.value.panel === panel }), editor.state == .idle,
               let handle = engine.handle else { return }
-        panel.contentView?.layoutSubtreeIfNeeded()
-        let bounds = editor.host.bounds
-        si_engine_resize_slot_editor(handle, address.chain, address.index,
-                                     Int32(bounds.width), Int32(bounds.height))
+        let size = panel.contentRect(forFrameRect: panel.frame).size
+        editor.state = .applyingEditorSize
+        var w: Int32 = 0, h: Int32 = 0
+        let success = si_engine_set_editor_size(handle, id, Int32(size.width.rounded()),
+                                                Int32((size.height - barHeight).rounded()), &w, &h)
+        guard editor.state != .closing else { return }
+        editor.state = .idle
+        guard success else { _ = synchronize(id); return }
+        if size != contentSize(w, h) {
+            editor.state = .applyingWindowSize
+            fit(editor, w, h)
+            editor.state = .idle
+        }
     }
 }
 
@@ -94,7 +270,7 @@ private struct PluginEditorBar: View {
     let index: Int
     let setBypass: (Bool) -> Void
     let setPinned: (Bool) -> Void
-    @State private var pinned = false
+    @State var pinned: Bool
 
     var body: some View {
         HStack(spacing: 5) {

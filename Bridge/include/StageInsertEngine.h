@@ -104,6 +104,7 @@ bool si_engine_set_chain_name(SIEngine* engine, int32_t chain_id, const char* na
 /* Returns zero on success. A supplied error buffer is always NUL terminated. */
 int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index, const char* plugin_identifier,
                               char* err_buf, int32_t err_buf_size);
+bool si_engine_move_slot(SIEngine* engine, int32_t from_chain_id, int32_t from_slot_index, int32_t to_chain_id, int32_t to_slot_index);
 bool si_engine_unload_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index);
 bool si_engine_set_slot_bypass(SIEngine* engine, int32_t chain_id, int32_t slot_index, bool bypassed);
 bool si_engine_get_slot_info(SIEngine* engine, int32_t chain_id, int32_t slot_index, SISlotInfo* out_info);
@@ -113,6 +114,54 @@ void si_engine_close_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slo
 void si_engine_resize_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slot_index, int32_t width, int32_t height);
 bool si_engine_poll_chain_meter(SIEngine* engine, int32_t chain_id, SIChainMeter* out_meter);
 void si_engine_reset_chain_clips(SIEngine* engine, int32_t chain_id);
+
+typedef struct {
+    float in_max, out_max;
+    bool in_clipped, out_clipped;
+} SIPeakHold;
+
+enum { SI_PEAK_RESET_IN = 1u, SI_PEAK_RESET_OUT = 2u, SI_PEAK_RESET_BOTH = 3u };
+bool si_engine_get_chain_peak_hold(SIEngine*, int32_t chain_id, SIPeakHold* out_peak);
+bool si_engine_reset_chain_peaks(SIEngine*, int32_t chain_id, uint32_t mask);
+void si_engine_reset_all_peaks(SIEngine*);
+
+uint64_t si_engine_get_slot_instance_id(SIEngine*, int32_t chain_id, int32_t slot_index);
+bool si_engine_reorder_slot(SIEngine*, int32_t chain_id, int32_t from_slot, int32_t to_slot);
+
+enum {
+    SI_COPY_ERR_INVALID_SOURCE = -1,
+    SI_COPY_ERR_OCCUPIED = -2,
+    SI_COPY_ERR_MISSING_PLUGIN = -3,
+    SI_COPY_ERR_INCOMPATIBLE_LAYOUT = -4,
+    SI_COPY_ERR_CREATE_FAILED = -5,
+    SI_COPY_ERR_STATE_TOO_LARGE = -6,
+    SI_COPY_ERR_INTERNAL = -7,
+    SI_COPY_ERR_INVALID_DESTINATION = -8
+};
+/* Copy returns zero, duplicate returns a positive chain ID. Errors are negative.
+   Run plugin and editor operations on the message thread. */
+int32_t si_engine_copy_slot(SIEngine*, int32_t src_chain, int32_t src_slot, int32_t dst_chain,
+                            int32_t dst_slot, bool allow_overwrite, char* error_buf, int32_t error_buf_size);
+int32_t si_engine_copy_chain_slots(SIEngine*, int32_t src_chain, int32_t dst_chain, bool replace_existing,
+                                   char* error_buf, int32_t error_buf_size);
+int32_t si_engine_duplicate_chain(SIEngine*, int32_t src_chain, const char* new_name, int32_t input_channel,
+                                  int32_t output_channel, char* error_buf, int32_t error_buf_size);
+
+typedef struct {
+    int32_t width, height, min_width, min_height, max_width, max_height;
+    double fixed_aspect_ratio;
+    bool resizable;
+} SIEditorGeometry;
+
+typedef void (*SIEditorBoundsCallback)(void* context, uint64_t instance_id, int32_t width, int32_t height);
+bool si_engine_get_editor_geometry(SIEngine*, uint64_t instance_id, SIEditorGeometry* out_geom);
+bool si_engine_constrain_editor_size(SIEngine*, uint64_t instance_id, int32_t proposed_width,
+    int32_t proposed_height, bool stretching_left, bool stretching_top, bool stretching_right,
+    bool stretching_bottom, int32_t* out_width, int32_t* out_height);
+bool si_engine_set_editor_size(SIEngine*, uint64_t instance_id, int32_t width, int32_t height,
+                               int32_t* out_actual_width, int32_t* out_actual_height);
+void si_engine_set_editor_bounds_callback(SIEngine*, SIEditorBoundsCallback callback, void* context);
+bool si_engine_close_editor_by_instance(SIEngine*, uint64_t instance_id);
 
 #ifdef __cplusplus
 }

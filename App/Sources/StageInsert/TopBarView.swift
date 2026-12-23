@@ -7,12 +7,17 @@ enum RackLayout: String, CaseIterable {
 
 struct TopBarView: View {
     @ObservedObject var engine: EngineController
-    @Binding var layout: RackLayout
+    private var prefs = RackPreferences()
     @State private var showDevice = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text("STAGEINSERT").font(.system(size: 12, weight: .bold)).tracking(1.2)
+        GeometryReader { proxy in
+            toolbar(compact: proxy.size.width < 1180)
+        }.frame(height: 48)
+    }
+
+    private func toolbar(compact: Bool) -> some View {
+        HStack(spacing: compact ? 5 : 8) {
             Button("Audio Device") {
                 engine.refreshDevices()
                 showDevice.toggle()
@@ -30,29 +35,58 @@ struct TopBarView: View {
                 .buttonStyle(DeskButton(signal: engine.audio.dropout_count > 0 ? Desk.red : nil))
                 .fixedSize()
                 .help("Audio dropouts (XRUN) — click to reset")
+            Button("Reset Peaks") { engine.resetAllPeaks() }.buttonStyle(DeskButton())
             Spacer(minLength: 4)
-            if engine.scanning { ProgressView().controlSize(.small).accessibilityLabel("Scanning AU and VST3") }
-            Picker("Layout", selection: $layout) {
+            if engine.scanning {
+                ProgressView().controlSize(.small).accessibilityLabel("Scanning AU and VST3")
+                Text(engine.scanStatus).frame(maxWidth: compact ? 48 : 100)
+                    .font(Desk.number.monospacedDigit())
+                    .foregroundStyle(Desk.secondary)
+                    .lineLimit(1)
+            }
+            Picker("Layout", selection: prefs.$layout) {
                 ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .labelsHidden()
             .pickerStyle(.segmented)
             .fixedSize()
-            Button("+ Chain") { engine.addChain() }.buttonStyle(DeskButton())
-            Button(engine.scanning ? "Scanning…" : "Scan") { engine.scan() }
-                .buttonStyle(DeskButton())
-                .disabled(engine.scanning)
-                .contextMenu {
-                    Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
-                        .disabled(engine.scanning)
+            if compact {
+                Menu("View") {
+                    WidthCommands(shortcuts: false)
+                    Toggle("Show Plugin Previews", isOn: prefs.$previews)
+                }.fixedSize()
+            } else {
+                if prefs.layout == .strips {
+                    Text("Width")
+                    Slider(value: prefs.$width, in: 168...384, step: 2)
+                        .controlSize(.small).frame(width: 92)
+                        .simultaneousGesture(TapGesture(count: 2).onEnded { prefs.width = 252 })
+                        .help("Double-click to reset strip width")
                 }
-                .help(engine.scanStatus.isEmpty ? "Scan All AU & VST3" : engine.scanStatus)
+                Toggle("Previews", isOn: prefs.$previews).toggleStyle(.button)
+            }
+            Button("+ Chain") { engine.addChain() }.buttonStyle(DeskButton())
+            if compact {
+                Menu {
+                    Button("Scan") { engine.scan() }
+                    Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
+                } label: { Image(systemName: "ellipsis") }.fixedSize().disabled(engine.scanning)
+            } else {
+                Button("Scan") { engine.scan() }
+                    .buttonStyle(DeskButton())
+                    .disabled(engine.scanning)
+                    .contextMenu {
+                        Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
+                            .disabled(engine.scanning)
+                    }
+                    .help(engine.scanStatus.isEmpty ? "Scan All AU & VST3" : engine.scanStatus)
+            }
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
         }
         .font(Desk.number.monospacedDigit())
         .padding(.horizontal, 10)
-        .frame(height: 44)
+        .frame(height: 48)
         .background(Desk.surface)
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
     }

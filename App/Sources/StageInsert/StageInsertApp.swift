@@ -5,13 +5,16 @@ import SwiftUI
 struct StageInsertApp: App {
     @NSApplicationDelegateAdaptor(StageInsertDelegate.self) private var delegate
 
+    @StateObject private var focus = RackFocus()
+
     var body: some Scene {
         Window("StageInsert", id: "rack") {
-            RackView(engine: delegate.engine)
+            RackView(engine: delegate.engine, focus: focus)
                 .frame(minWidth: 960, minHeight: 620)
                 .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1120, height: 680)
+        .commands { RackCommands(focus: focus) }
         .windowResizability(.contentMinSize)
     }
 }
@@ -34,37 +37,75 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
 
 private struct RackView: View {
     @ObservedObject var engine: EngineController
-    @State private var layout = RackLayout.strips
+    let focus: RackFocus
+    private var prefs = RackPreferences()
+    @State private var anchor: Int32?
 
     var body: some View {
         VStack(spacing: 0) {
-            TopBarView(engine: engine, layout: $layout)
-            if layout == .strips {
-                GeometryReader { proxy in
-                    let height = max(560, proxy.size.height - 20)
-                    ScrollView([.horizontal, .vertical]) {
-                        HStack(alignment: .top, spacing: 5) {
-                            ForEach(engine.chains) { chain in
-                                ChainStripView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
-                                               outputs: engine.audio.output_channels, height: height)
+            TopBarView(engine: engine)
+            GeometryReader { proxy in
+                ScrollViewReader { reader in
+                    Group {
+                        if prefs.layout == .strips {
+                            let height = max(604, proxy.size.height - 20)
+                            ScrollView([.horizontal, .vertical]) {
+                                LazyHStack(alignment: .top, spacing: 5) {
+                                    ForEach(engine.chains) { chain in
+                                        ChainStripView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
+                                                       outputs: engine.audio.output_channels, height: height, width: prefs.stripWidth)
+                                            .id(chain.id)
+                                    }
+                                    AddChainCard(height: height) { engine.addChain() }
+                                }
+                                .scrollTargetLayout()
+                                .padding(10)
+                                .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .topLeading)
+                                .background {
+                                    let occupiedWidth = CGFloat(engine.chains.count) * (prefs.stripWidth + 5) + 136
+                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height)) {
+                                        engine.addChain()
+                                    }
+                                }
                             }
-                            AddChainCard(height: height) { engine.addChain() }
+                            .scrollPosition(id: $anchor, anchor: .leading)
+                            .onChange(of: prefs.stripWidth) { _, _ in
+                                if let anchor { reader.scrollTo(anchor, anchor: .leading) }
+                            }
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 3) {
+                                    ForEach(engine.chains) { chain in
+                                        ChainRowView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
+                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1206)
+                                            .id(chain.id)
+                                    }
+                                    Button { engine.addChain() } label: {
+                                        Text("+ Chain").frame(maxWidth: .infinity).frame(height: 44)
+                                            .background(Desk.control).contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                }.padding(8)
+                                .frame(minHeight: proxy.size.height, alignment: .top)
+                                .background {
+                                    let occupiedHeight = CGFloat(engine.chains.count) * (prefs.previews ? 119 : 87) + 44
+                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: proxy.size.width - 16, height: occupiedHeight)) {
+                                        engine.addChain()
+                                    }
+                                }
+                            }
                         }
-                        .padding(10)
-                        .frame(minWidth: proxy.size.width, alignment: .leading)
                     }
-                }
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(engine.chains) { chain in
-                            ChainRowView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
-                                         outputs: engine.audio.output_channels)
+                    .onChange(of: engine.chains.map(\.id)) { old, ids in
+                        if ids.count > old.count, let id = ids.last {
+                            DispatchQueue.main.async { reader.scrollTo(id) }
                         }
-                    }.padding(8)
+                    }
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in focus.update() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in focus.update() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didUpdateNotification)) { _ in focus.update() }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
         .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }

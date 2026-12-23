@@ -23,6 +23,7 @@ endif()
 add_library(StageInsertEngineObjects OBJECT
     src/AudioGraph.cpp
     src/ChainProcessor.cpp
+    src/EditorSession.cpp
     src/EngineCore.cpp
     src/PluginHost.cpp
     src/StageInsertEngine.cpp)

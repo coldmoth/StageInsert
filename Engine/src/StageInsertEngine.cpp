@@ -3,12 +3,6 @@
 #include <cmath>
 #include <type_traits>
 
-struct SIEngine
-{
-    juce::ScopedJuceInitialiser_GUI gui;
-    si::EngineCore core;
-};
-
 namespace
 {
 template <int Error = 0, typename Operation>
@@ -18,7 +12,10 @@ auto withEngine(SIEngine* engine, Operation operation) noexcept
     try
     {
         if (engine)
+        {
+            std::lock_guard lock(engine->core.controlMutex);
             return operation(engine->core);
+        }
     }
     catch (...)
     {
@@ -225,6 +222,11 @@ bool si_engine_unload_plugin(SIEngine* engine, int32_t id, int32_t index)
     return withEngine(engine, [&](auto& core) { return core.unloadPlugin(id, index); });
 }
 
+bool si_engine_move_slot(SIEngine* engine, int32_t fromId, int32_t fromIndex, int32_t toId, int32_t toIndex)
+{
+    return withEngine(engine, [&](auto& core) { return core.moveSlot(fromId, fromIndex, toId, toIndex); });
+}
+
 bool si_engine_set_slot_bypass(SIEngine* engine, int32_t id, int32_t index, bool bypassed)
 {
     return withEngine(engine, [&](auto& core)
@@ -259,10 +261,19 @@ bool si_engine_get_slot_info(SIEngine* engine, int32_t id, int32_t index, SISlot
     });
 }
 
+namespace
+{
+bool isMessageThread()
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    return mm == nullptr || mm->isThisTheMessageThread();
+}
+}
+
 bool si_engine_open_slot_editor(SIEngine* engine, int32_t id, int32_t index, void* parent,
                                 int32_t* width, int32_t* height)
 {
-    return parent && width && height && withEngine(engine, [&](auto& core)
+    return isMessageThread() && parent && width && height && withEngine(engine, [&](auto& core)
     {
         auto* slot = core.findSlot(id, index);
         if (!slot || !slot->hasEditor)
@@ -271,7 +282,9 @@ bool si_engine_open_slot_editor(SIEngine* engine, int32_t id, int32_t index, voi
             slot->editor.reset(slot->processor->createEditorAndMakeActive());
         if (!slot->editor)
             return false;
+        slot->session.reset();
         slot->editor->removeFromDesktop();
+        slot->session = std::make_unique<si::EditorSession>(*slot->editor, slot->instanceID, core.editorCallback);
         slot->editor->addToDesktop(0, parent);
         slot->editor->setVisible(true);
         *width = slot->editor->getWidth();
@@ -282,6 +295,8 @@ bool si_engine_open_slot_editor(SIEngine* engine, int32_t id, int32_t index, voi
 
 void si_engine_close_slot_editor(SIEngine* engine, int32_t id, int32_t index)
 {
+    if (!isMessageThread())
+        return;
     withEngine(engine, [&](auto& core)
     {
         if (auto* slot = core.findSlot(id, index))
@@ -291,10 +306,12 @@ void si_engine_close_slot_editor(SIEngine* engine, int32_t id, int32_t index)
 
 void si_engine_resize_slot_editor(SIEngine* engine, int32_t id, int32_t index, int32_t width, int32_t height)
 {
+    if (!isMessageThread())
+        return;
     withEngine(engine, [&](auto& core)
     {
-        if (auto* slot = core.findSlot(id, index); slot && slot->editor && width > 0 && height > 0)
-            slot->editor->setSize(width, height);
+        if (auto* slot = core.findSlot(id, index); slot && slot->session)
+            slot->session->resize(width, height);
     });
 }
 
@@ -309,7 +326,7 @@ bool si_engine_poll_chain_meter(SIEngine* engine, int32_t id, SIChainMeter* mete
         const auto latency = chain->latency();
         *meter = {state.inPeak[0].load(std::memory_order_relaxed), state.inPeak[1].load(std::memory_order_relaxed),
                   state.outPeak[0].load(std::memory_order_relaxed), state.outPeak[1].load(std::memory_order_relaxed),
-                  state.inClip.load(std::memory_order_relaxed), state.outClip.load(std::memory_order_relaxed),
+                  state.inHold.read() >= 1.0f, state.outHold.read() >= 1.0f,
                   latency, core.toMilliseconds(latency)};
         return true;
     });
@@ -317,12 +334,155 @@ bool si_engine_poll_chain_meter(SIEngine* engine, int32_t id, SIChainMeter* mete
 
 void si_engine_reset_chain_clips(SIEngine* engine, int32_t id)
 {
-    withEngine(engine, [&](auto& core)
+    si_engine_reset_chain_peaks(engine, id, SI_PEAK_RESET_BOTH);
+}
+
+bool si_engine_get_chain_peak_hold(SIEngine* engine, int id, SIPeakHold* peak)
+{
+    return peak && withEngine(engine, [&](auto& core)
     {
-        if (const auto* chain = core.findChain(id))
+        const auto* chain = core.findChain(id);
+        if (!chain)
+            return false;
+        const auto in = chain->state->inHold.read(), out = chain->state->outHold.read();
+        *peak = {in, out, in >= 1.0f, out >= 1.0f};
+        return true;
+    });
+}
+
+bool si_engine_reset_chain_peaks(SIEngine* engine, int id, uint32_t mask)
+{
+    return withEngine(engine, [&](auto& core)
+    {
+        const auto* chain = core.findChain(id);
+        if (!chain || !mask || (mask & ~SI_PEAK_RESET_BOTH))
+            return false;
+        if (mask & SI_PEAK_RESET_IN)
+            chain->state->inHold.reset();
+        if (mask & SI_PEAK_RESET_OUT)
+            chain->state->outHold.reset();
+        return true;
+    });
+}
+
+void si_engine_reset_all_peaks(SIEngine* engine)
+{
+    withEngine(engine, [](auto& core)
+    {
+        for (auto& chain : core.graph.current().chains)
         {
-            chain->state->inClip.store(false, std::memory_order_relaxed);
-            chain->state->outClip.store(false, std::memory_order_relaxed);
+            chain.state->inHold.reset();
+            chain.state->outHold.reset();
         }
+    });
+}
+
+uint64_t si_engine_get_slot_instance_id(SIEngine* engine, int id, int index)
+{
+    return withEngine(engine, [&](auto& core)
+    {
+        auto* slot = core.findSlot(id, index);
+        return slot ? slot->instanceID : uint64_t{};
+    });
+}
+
+bool si_engine_reorder_slot(SIEngine* engine, int id, int from, int to)
+{
+    return withEngine(engine, [&](auto& core) { return core.reorderSlot(id, from, to); });
+}
+
+namespace
+{
+int copyResult(SIEngine* engine, char* buffer, int size, auto operation)
+{
+    const int code = withEngine<SI_COPY_ERR_INTERNAL>(engine, operation);
+    const char* message = "";
+    switch (code)
+    {
+        case SI_COPY_ERR_INVALID_SOURCE: message = "Invalid source."; break;
+        case SI_COPY_ERR_INVALID_DESTINATION: message = "Invalid destination."; break;
+        case SI_COPY_ERR_OCCUPIED: message = "Destination occupied."; break;
+        case SI_COPY_ERR_MISSING_PLUGIN: message = "Plugin not found."; break;
+        case SI_COPY_ERR_INCOMPATIBLE_LAYOUT: message = "Incompatible bus layout."; break;
+        case SI_COPY_ERR_CREATE_FAILED: message = "Plugin creation failed."; break;
+        case SI_COPY_ERR_STATE_TOO_LARGE: message = "Plugin state exceeds 64 MiB."; break;
+        case SI_COPY_ERR_INTERNAL: message = "Plugin copy failed."; break;
+    }
+    if (buffer && size > 0)
+        std::snprintf(buffer, size, "%s", message);
+    return code;
+}
+}
+
+int si_engine_copy_slot(SIEngine* engine, int src, int from, int dst, int to, bool overwrite, char* buf, int size)
+{
+    return copyResult(engine, buf, size, [&](auto& core) { return core.copySlot(src, from, dst, to, overwrite); });
+}
+
+int si_engine_copy_chain_slots(SIEngine* engine, int src, int dst, bool replace, char* buf, int size)
+{
+    return copyResult(engine, buf, size, [&](auto& core) { return core.copyChainSlots(src, dst, replace); });
+}
+
+int si_engine_duplicate_chain(SIEngine* engine, int src, const char* name, int in, int out, char* buf, int size)
+{
+    return copyResult(engine, buf, size, [&](auto& core) { return core.duplicateChain(src, name, in, out); });
+}
+
+bool si_engine_get_editor_geometry(SIEngine* engine, uint64_t id, SIEditorGeometry* geometry)
+{
+    return isMessageThread() && geometry && withEngine(engine, [&](auto& core)
+    {
+        auto* slot = core.findInstance(id);
+        if (!slot || !slot->session)
+            return false;
+        *geometry = slot->session->geometry();
+        return true;
+    });
+}
+
+bool si_engine_constrain_editor_size(SIEngine* engine, uint64_t id, int w, int h, bool left, bool top,
+                                     bool right, bool bottom, int* width, int* height)
+{
+    return isMessageThread() && width && height && withEngine(engine, [&](auto& core)
+    {
+        auto* slot = core.findInstance(id);
+        if (!slot || !slot->session || !slot->session->constrain(w, h, left, top, right, bottom))
+            return false;
+        *width = w;
+        *height = h;
+        return true;
+    });
+}
+
+bool si_engine_set_editor_size(SIEngine* engine, uint64_t id, int w, int h, int* width, int* height)
+{
+    return isMessageThread() && width && height && withEngine(engine, [&](auto& core)
+    {
+        auto* slot = core.findInstance(id);
+        if (!slot || !slot->session || !slot->session->resize(w, h))
+            return false;
+        *width = w;
+        *height = h;
+        return true;
+    });
+}
+
+void si_engine_set_editor_bounds_callback(SIEngine* engine, SIEditorBoundsCallback callback, void* context)
+{
+    if (!isMessageThread())
+        return;
+    withEngine(engine, [&](auto& core) { core.editorCallback = {callback, context}; });
+}
+
+bool si_engine_close_editor_by_instance(SIEngine* engine, uint64_t id)
+{
+    return isMessageThread() && withEngine(engine, [&](auto& core)
+    {
+        auto* slot = core.findInstance(id);
+        if (!slot || !slot->editor)
+            return false;
+        slot->closeEditor();
+        return true;
     });
 }

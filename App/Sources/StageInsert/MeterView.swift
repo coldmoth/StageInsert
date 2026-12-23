@@ -5,10 +5,11 @@ final class MeterState: ObservableObject {
     @Published private(set) var peaks = [Float(-60), -60]
     @Published private(set) var holds = [Float(-60), -60]
     @Published private(set) var clipped = false
+    @Published private(set) var maximum: Float = 0
     private var holdUntil = [TimeInterval](repeating: 0, count: 2)
     private var lastTime: TimeInterval?
 
-    func update(_ left: Float, _ right: Float, clipped: Bool, now: TimeInterval) {
+    func update(_ left: Float, _ right: Float, maximum: Float, clipped: Bool, now: TimeInterval) {
         let elapsed = Float(max(0, now - (lastTime ?? now)))
         lastTime = now
         var nextPeaks = peaks
@@ -25,6 +26,7 @@ final class MeterState: ObservableObject {
         }
         if peaks != nextPeaks { peaks = nextPeaks }
         if holds != nextHolds { holds = nextHolds }
+        if self.maximum != maximum { self.maximum = maximum }
         if self.clipped != clipped { self.clipped = clipped }
     }
 }
@@ -40,13 +42,14 @@ struct MeterView: View {
     var body: some View {
         if horizontal {
             HStack(spacing: 4) {
-                Text(label)
-                bars.frame(width: 38, height: 12)
-                clip
+                Text(label).frame(width: 32, alignment: .leading)
+                bars.frame(height: 18)
+                readout.frame(width: 62)
             }.font(Desk.label)
         } else {
             VStack(spacing: 4) {
-                HStack(spacing: 3) { Text(label); clip }.font(Desk.label)
+                Text(label).font(Desk.label)
+                readout.frame(width: 51)
                 HStack(spacing: 2) {
                     bars.frame(width: 26, height: 150)
                     GeometryReader { proxy in
@@ -64,17 +67,21 @@ struct MeterView: View {
         }
     }
 
-    private var clip: some View {
-        Button(action: reset) {
-            Circle().fill(state.clipped ? Desk.red : Desk.active)
-                .overlay(Circle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
-                .frame(width: 7, height: 7)
-                .frame(width: 14, height: 16)
-                .contentShape(Rectangle())
+    private var readout: some View {
+        let db = state.maximum > 0 ? 20 * log10(state.maximum) : -Float.infinity
+        let clip = state.clipped || db >= 0
+        let value = db.isFinite ? String(format: db > 0 ? "+%.1f" : "%.1f", db) : "−∞"
+        return Button(action: reset) {
+            VStack(spacing: 0) {
+                Text(value).font(.system(size: 12, weight: .medium).monospacedDigit())
+                Text("CLIP").font(.system(size: 9, weight: .bold)).opacity(clip ? 1 : 0)
+            }
+            .foregroundStyle(clip ? Desk.red : db >= -3 ? Desk.amber : Desk.text)
+            .frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Reset \(label) clip")
-        .help("Reset clip indicators")
+        .accessibilityLabel("Reset \(label) peak, \(value) dBFS")
+        .help("Reset \(label) peak hold (dBFS)")
     }
 
     private var bars: some View {

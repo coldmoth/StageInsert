@@ -1,6 +1,6 @@
 #pragma once
 
-#include <StageInsertEngine.h>
+#include "EditorSession.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
 #include <atomic>
@@ -22,19 +22,62 @@ struct Slot
 
     std::unique_ptr<juce::AudioProcessor> processor;
     std::unique_ptr<juce::AudioProcessorEditor> editor;
+    std::unique_ptr<EditorSession> session;
+    const uint64_t instanceID;
+    juce::String pluginIdentifier;
     const juce::String name, format;
+    void initialiseBypass(bool value)
+    {
+        bypassed.store(value);
+        mix.setCurrentAndTargetValue(value ? 0.0f : 1.0f);
+    }
     const int width;
     const bool hasEditor;
     int latency = 0;
     std::atomic<bool> bypassed{false};
 
 private:
-    Scratch wet{};
-    std::array<float*, 2> wetChannels{wet[0].data(), wet[1].data()};
+    juce::AudioBuffer<float> wet;
     juce::AudioBuffer<float> buffer;
     juce::MidiBuffer midi;
     juce::SmoothedValue<float> mix{1.0f};
     bool prepared = false;
+};
+
+struct PeakAccumulator
+{
+    void reset() noexcept { resetGeneration.fetch_add(1, std::memory_order_release); }
+
+    float read() const noexcept
+    {
+        const auto applied = appliedGeneration.load(std::memory_order_acquire);
+        const auto peak = published.load(std::memory_order_acquire);
+        return applied == resetGeneration.load(std::memory_order_acquire) ? peak : 0.0f;
+    }
+
+    void beginBlock() noexcept
+    {
+        const auto requested = resetGeneration.load(std::memory_order_acquire);
+        if (requested != generation)
+        {
+            generation = requested;
+            maximum = 0.0f;
+        }
+    }
+
+    void finishBlock(float peak) noexcept
+    {
+        maximum = std::max(maximum, peak);
+        published.store(maximum, std::memory_order_release);
+        appliedGeneration.store(generation, std::memory_order_release);
+    }
+
+private:
+    std::atomic<uint64_t> resetGeneration{0}, appliedGeneration{0};
+    std::atomic<float> published{0};
+    // Only the audio thread accesses these fields.
+    uint64_t generation = 0;
+    float maximum = 0;
 };
 
 struct ChainState
@@ -45,7 +88,7 @@ struct ChainState
     std::atomic<float> trim{1.0f}, polarity{1.0f}, wetDry{1.0f};
     std::atomic<bool> muted{false}, bypassed{false};
     std::array<std::atomic<float>, 2> inPeak{}, outPeak{};
-    std::atomic<bool> inClip{false}, outClip{false};
+    PeakAccumulator inHold, outHold;
 
     Scratch dry{}, wet{};
     juce::SmoothedValue<float> trimRamp{1.0f}, polarityRamp{1.0f}, muteRamp{1.0f};

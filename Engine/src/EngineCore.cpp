@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <CoreAudio/CoreAudio.h>
+#include <vector>
 
 namespace si
 {
@@ -29,6 +31,11 @@ bool setLayout(juce::AudioProcessor& plugin, int width)
     if (plugin.getBusCount(true) == 0 || plugin.getBusCount(false) == 0)
         return false;
     auto layout = plugin.getBusesLayout();
+    for (auto* buses : {&layout.inputBuses, &layout.outputBuses})
+        buses->set(0, width == 1 ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo());
+    if (plugin.setBusesLayout(layout))
+        return true;
+    layout = plugin.getBusesLayout();
     for (auto* buses : {&layout.inputBuses, &layout.outputBuses})
     {
         for (int bus = 1; bus < buses->size(); ++bus)
@@ -66,12 +73,42 @@ bool EngineCore::deviceInfo(int index, SIAudioDeviceInfo& info)
     const auto name = names[index];
     info = {};
     copyString(info.name, name);
-    if (deviceType->getDeviceNames(true).contains(name))
-        if (auto input = std::unique_ptr<juce::AudioIODevice>(deviceType->createDevice({}, name)))
-            info.input_channels = input->getInputChannelNames().size();
-    if (deviceType->getDeviceNames(false).contains(name))
-        if (auto output = std::unique_ptr<juce::AudioIODevice>(deviceType->createDevice(name, {})))
-            info.output_channels = output->getOutputChannelNames().size();
+    AudioObjectPropertyAddress devicesAddress{kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddress, 0, nullptr, &size) != noErr)
+        return true;
+    std::vector<AudioDeviceID> devices(size / sizeof(AudioDeviceID));
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devicesAddress, 0, nullptr, &size, devices.data()) != noErr)
+        return true;
+    devices.resize(size / sizeof(AudioDeviceID));
+    for (auto id : devices)
+    {
+        AudioObjectPropertyAddress nameAddress{kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        CFStringRef cfName = nullptr;
+        UInt32 nameSize = sizeof(cfName);
+        if (AudioObjectGetPropertyData(id, &nameAddress, 0, nullptr, &nameSize, &cfName) != noErr || !cfName)
+            continue;
+        const auto deviceName = juce::String::fromCFString(cfName);
+        CFRelease(cfName);
+        if (deviceName != name)
+            continue;
+        for (auto scope : {kAudioDevicePropertyScopeInput, kAudioDevicePropertyScopeOutput})
+        {
+            AudioObjectPropertyAddress address{kAudioDevicePropertyStreamConfiguration, scope, kAudioObjectPropertyElementMain};
+            UInt32 bytes = 0;
+            if (AudioObjectGetPropertyDataSize(id, &address, 0, nullptr, &bytes) != noErr || bytes < sizeof(AudioBufferList))
+                continue;
+            std::vector<std::max_align_t> storage((bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+            auto* list = reinterpret_cast<AudioBufferList*>(storage.data());
+            if (AudioObjectGetPropertyData(id, &address, 0, nullptr, &bytes, list) != noErr)
+                continue;
+            int channels = 0;
+            for (UInt32 i = 0; i < list->mNumberBuffers && offsetof(AudioBufferList, mBuffers) + (i + 1) * sizeof(AudioBuffer) <= bytes; ++i)
+                channels += static_cast<int>(list->mBuffers[i].mNumberChannels);
+            auto& target = scope == kAudioDevicePropertyScopeInput ? info.input_channels : info.output_channels;
+            target = std::max(target, channels);
+        }
+    }
     return true;
 }
 
@@ -130,6 +167,7 @@ bool EngineCore::deviceCapabilities(const char* input, const char* output, SIAud
 
 bool EngineCore::selectDevice(const char* input, const char* output, double rate, int size)
 {
+    std::lock_guard lock(controlMutex);
     if (!std::isfinite(rate) || rate < 0.0 || size < 0 || size > maxBlockSize)
         return false;
 
@@ -289,6 +327,7 @@ const Chain* EngineCore::findChain(int32_t id) const
 
 int32_t EngineCore::addChain(const char* name, bool stereo, int input, int output)
 {
+    std::lock_guard lock(controlMutex);
     if (!name || !validRouting(stereo, input, output) || nextId > std::numeric_limits<int32_t>::max())
         return 0;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
@@ -302,8 +341,13 @@ int32_t EngineCore::addChain(const char* name, bool stereo, int input, int outpu
 
 bool EngineCore::removeChain(int32_t id)
 {
-    if (!findChain(id))
+    std::lock_guard lock(controlMutex);
+    const auto* removed = findChain(id);
+    if (!removed)
         return false;
+    for (const auto& slot : removed->slots)
+        if (slot)
+            slot->closeEditor();
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     next->chains.erase(findChainById(next->chains, id));
     graph.publish(std::move(next));
@@ -312,6 +356,7 @@ bool EngineCore::removeChain(int32_t id)
 
 bool EngineCore::routeChain(int32_t id, bool stereo, int input, int output)
 {
+    std::lock_guard lock(controlMutex);
     if (!findChain(id) || !validRouting(stereo, input, output))
         return false;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
@@ -325,6 +370,7 @@ bool EngineCore::routeChain(int32_t id, bool stereo, int input, int output)
 
 bool EngineCore::nameChain(int32_t id, const char* name)
 {
+    std::lock_guard lock(controlMutex);
     if (!name || !findChain(id))
         return false;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
@@ -340,10 +386,28 @@ Slot* EngineCore::findSlot(int32_t id, int index) const
     return nullptr;
 }
 
+bool EngineCore::moveSlot(int32_t fromId, int fromIndex, int32_t toId, int toIndex)
+{
+    std::lock_guard lock(controlMutex);
+    if (!validSlot(fromIndex) || !validSlot(toIndex) || !findSlot(fromId, fromIndex) || !findChain(toId))
+        return false;
+    if (fromId == toId && fromIndex == toIndex)
+        return true;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    auto& from = *findChainById(next->chains, fromId);
+    auto& to = *findChainById(next->chains, toId);
+    std::swap(from.slots[fromIndex], to.slots[toIndex]);
+    graph.publish(std::move(next));
+    return true;
+}
+
 bool EngineCore::unloadPlugin(int32_t id, int index)
 {
-    if (!findSlot(id, index))
+    std::lock_guard lock(controlMutex);
+    auto* slot = findSlot(id, index);
+    if (!slot)
         return false;
+    slot->closeEditor();
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     findChainById(next->chains, id)->slots[index].reset();
     graph.publish(std::move(next));
@@ -352,6 +416,7 @@ bool EngineCore::unloadPlugin(int32_t id, int index)
 
 bool EngineCore::loadPlugin(int32_t id, int index, const char* identifier, juce::String& error)
 {
+    std::lock_guard lock(controlMutex);
     if (!findChain(id) || !validSlot(index) || !identifier)
     {
         error = "Invalid chain, slot, or plugin identifier.";
@@ -362,12 +427,13 @@ bool EngineCore::loadPlugin(int32_t id, int index, const char* identifier, juce:
         return false;
     juce::PluginDescription description;
     plugin->fillInPluginDescription(description);
-    return injectPlugin(id, index, std::move(plugin), error, description.pluginFormatName);
+    return injectPlugin(id, index, std::move(plugin), error, description.pluginFormatName, juce::String::fromUTF8(identifier));
 }
 
 bool EngineCore::injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor> plugin,
-                              juce::String& error, juce::String format)
+                              juce::String& error, juce::String format, juce::String identifier)
 {
+    std::lock_guard lock(controlMutex);
     const auto* chain = findChain(id);
     if (!chain || !validSlot(index) || !plugin)
     {
@@ -386,8 +452,151 @@ bool EngineCore::injectPlugin(int32_t id, int index, std::unique_ptr<juce::Audio
     }
     auto slot = std::make_shared<Slot>(std::move(plugin), std::move(format), width, sampleRate, blockSize);
     auto next = std::make_unique<AudioSnapshot>(graph.current());
+    slot->pluginIdentifier = std::move(identifier);
+    if (auto* replaced = findSlot(id, index))
+        replaced->closeEditor();
     findChainById(next->chains, id)->slots[index] = std::move(slot);
     graph.publish(std::move(next));
     return true;
+}
+
+Slot* EngineCore::findInstance(uint64_t id) const
+{
+    for (const auto& chain : graph.current().chains)
+        for (const auto& slot : chain.slots)
+            if (slot && slot->instanceID == id)
+                return slot.get();
+    return nullptr;
+}
+
+bool EngineCore::reorderSlot(int id, int from, int to)
+{
+    std::lock_guard lock(controlMutex);
+    if (!findSlot(id, from) || !validSlot(to))
+        return false;
+    if (from == to)
+        return true;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    auto first = findChainById(next->chains, id)->slots.begin();
+    if (from < to)
+        std::rotate(first + from, first + from + 1, first + to + 1);
+    else
+        std::rotate(first + to, first + from, first + from + 1);
+    graph.publish(std::move(next));
+    return true;
+}
+
+int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
+{
+    juce::MemoryBlock state;
+    source.processor->getStateInformation(state);
+    if (state.getSize() > 64u * 1024 * 1024)
+        return SI_COPY_ERR_STATE_TOO_LARGE;
+
+    std::unique_ptr<juce::AudioProcessor> processor;
+    if (cloneFactory)
+        processor = cloneFactory(source);
+    else
+    {
+        if (!plugins.contains(source.pluginIdentifier))
+            return SI_COPY_ERR_MISSING_PLUGIN;
+        juce::String error;
+        processor = plugins.create(source.pluginIdentifier, sampleRate, blockSize, error);
+    }
+    if (!processor)
+        return SI_COPY_ERR_CREATE_FAILED;
+    // Keep the source layout. Slot::process adapts mono/stereo across chains.
+    const auto layout = source.processor->getBusesLayout();
+    if (!processor->setBusesLayout(layout))
+        return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
+    auto clone = std::make_shared<Slot>(std::move(processor), source.format, source.width, sampleRate, blockSize);
+    if (state.getSize())
+        clone->processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    if (clone->processor->getBusesLayout() != layout)
+        return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
+    clone->pluginIdentifier = source.pluginIdentifier;
+    clone->initialiseBypass(source.bypassed.load());
+    target = std::move(clone);
+    return 0;
+}
+
+int EngineCore::cloneSlots(const Chain& source, Chain& target)
+{
+    target.slots = {};
+    for (size_t i = 0; i < source.slots.size(); ++i)
+        if (source.slots[i])
+            if (auto result = cloneSlot(*source.slots[i], target.slots[i]))
+                return result;
+    return 0;
+}
+
+int EngineCore::copySlot(int src, int from, int dst, int to, bool overwrite)
+{
+    std::lock_guard lock(controlMutex);
+    auto* slot = findSlot(src, from);
+    if (!slot)
+        return SI_COPY_ERR_INVALID_SOURCE;
+    if (!validSlot(to) || !findChain(dst) || (src == dst && from == to))
+        return SI_COPY_ERR_INVALID_DESTINATION;
+    if (!overwrite && findSlot(dst, to))
+        return SI_COPY_ERR_OCCUPIED;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    if (auto result = cloneSlot(*slot, findChainById(next->chains, dst)->slots[to]))
+        return result;
+    if (auto* replaced = findSlot(dst, to))
+        replaced->closeEditor();
+    graph.publish(std::move(next));
+    return 0;
+}
+
+int EngineCore::copyChainSlots(int src, int dst, bool replace)
+{
+    std::lock_guard lock(controlMutex);
+    const auto* source = findChain(src);
+    const auto* target = findChain(dst);
+    if (!source)
+        return SI_COPY_ERR_INVALID_SOURCE;
+    if (!target || src == dst)
+        return SI_COPY_ERR_INVALID_DESTINATION;
+    if (!replace && std::any_of(target->slots.begin(), target->slots.end(), [](auto& slot) { return !!slot; }))
+        return SI_COPY_ERR_OCCUPIED;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    if (auto result = cloneSlots(*source, *findChainById(next->chains, dst)))
+        return result;
+    for (const auto& replaced : target->slots)
+        if (replaced)
+            replaced->closeEditor();
+    graph.publish(std::move(next));
+    return 0;
+}
+
+int EngineCore::duplicateChain(int src, const char* name, int input, int output)
+{
+    std::lock_guard lock(controlMutex);
+    const auto* source = findChain(src);
+    if (!source)
+        return SI_COPY_ERR_INVALID_SOURCE;
+    if (!name || !validRouting(source->width == 2, input, output) || nextId > std::numeric_limits<int32_t>::max())
+        return SI_COPY_ERR_INVALID_DESTINATION;
+    auto state = std::make_shared<ChainState>(sampleRate);
+    state->muted = true;
+    state->muteRamp.setCurrentAndTargetValue(0);
+    state->trim = source->state->trim.load();
+    state->polarity = source->state->polarity.load();
+    state->wetDry = source->state->wetDry.load();
+    state->bypassed = source->state->bypassed.load();
+    state->trimRamp.setCurrentAndTargetValue(state->trim.load());
+    state->polarityRamp.setCurrentAndTargetValue(state->polarity.load());
+    state->wetDryRamp.setCurrentAndTargetValue(state->wetDry.load());
+    state->bypassRamp.setCurrentAndTargetValue(state->bypassed ? 0 : 1);
+    const auto id = static_cast<int32_t>(nextId);
+    Chain duplicate{id, input, output, source->width, juce::String::fromUTF8(name), state};
+    if (auto result = cloneSlots(*source, duplicate))
+        return result;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    next->chains.push_back(std::move(duplicate));
+    graph.publish(std::move(next));
+    ++nextId;
+    return id;
 }
 }

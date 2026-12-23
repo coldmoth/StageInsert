@@ -17,7 +17,7 @@ enum Desk {
     static let number = Font.system(size: 10, design: .monospaced)
     static let hairline = 1 / max(NSScreen.main?.backingScaleFactor ?? 1, 1)
 
-    private static func color(_ rgb: UInt32) -> Color {
+    static func color(_ rgb: UInt32) -> Color {
         Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
               blue: Double(rgb & 255) / 255)
     }
@@ -39,7 +39,7 @@ struct DeskButton: ButtonStyle {
             .font(Desk.label.monospacedDigit())
             .foregroundStyle(signal ?? Desk.text)
             .padding(.horizontal, 7)
-            .frame(minHeight: 22)
+            .frame(minHeight: 24)
             .background(configuration.isPressed ? Desk.active : Desk.control)
             .overlay(Rectangle().strokeBorder(signal ?? Desk.border, lineWidth: Desk.hairline))
             .contentShape(Rectangle())

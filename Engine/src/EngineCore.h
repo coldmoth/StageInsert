@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioGraph.h"
+#include <mutex>
 #include "PluginHost.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
@@ -13,6 +14,7 @@ public:
     ~EngineCore() override;
 
     juce::StringArray deviceNames();
+    bool moveSlot(int32_t fromId, int fromIndex, int32_t toId, int toIndex);
     bool deviceInfo(int index, SIAudioDeviceInfo&);
     bool deviceCapabilities(const char* input, const char* output, SIAudioDeviceCapabilities&);
     bool selectDevice(const char* input, const char* output, double rate, int blockSize);
@@ -28,15 +30,28 @@ public:
     bool unloadPlugin(int32_t id, int index);
     bool loadPlugin(int32_t id, int index, const char* identifier, juce::String& error);
     bool injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor>,
-                      juce::String& error, juce::String format = {});
+                      juce::String& error, juce::String format = {}, juce::String identifier = {});
     // Offline tests supply separate input and output buffers with no running device.
     void processOfflineBlock(const float* const*, int inputCount, float* const*, int outputCount, int samples);
     float toMilliseconds(int samples) const;
 
+    bool reorderSlot(int32_t id, int from, int to);
+    Slot* findInstance(uint64_t id) const;
+    int copySlot(int src, int from, int dst, int to, bool overwrite);
+    int copyChainSlots(int src, int dst, bool replace);
+    int duplicateChain(int src, const char* name, int input, int output);
+    std::function<std::unique_ptr<juce::AudioProcessor>(const Slot&)> cloneFactory;
+
+    // C ABI operations hold this across pointer lookup and use. Core mutations
+    // also lock directly for offline clients and nested operations such as load.
+    mutable std::recursive_mutex controlMutex;
+    EditorCallback editorCallback;
     AudioGraph graph;
     PluginHost plugins;
 
 private:
+    int cloneSlot(const Slot&, std::shared_ptr<Slot>&);
+    int cloneSlots(const Chain&, Chain&);
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
                                           const juce::AudioIODeviceCallbackContext&) override;
     void audioDeviceAboutToStart(juce::AudioIODevice*) override;
@@ -62,3 +77,9 @@ void copyString(char (&destination)[Size], const juce::String& value)
     value.copyToUTF8(destination, Size);
 }
 }
+
+struct SIEngine
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    si::EngineCore core;
+};

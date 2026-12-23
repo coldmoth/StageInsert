@@ -33,9 +33,19 @@ StageInsert is a live sound engineering tool. Every pixel must earn its place on
   - Clip / Error / Dropout Red: `#F2495C` (> -1 dB, Clip hold, Audio dropout)
   - Selection / PFL Accent Blue: `#4A9EFF`
 
-## Typography & Layout
-- **UI Labels:** System `SF Pro` (`11pt`–`13pt`, Medium/Semibold for channel names, `10pt` uppercase tracked labels for `IN` / `OUT` / `TRIM`).
-- **Numeric Readouts (dB, ms, samples, Hz, CPU%):** `SF Mono` or `.monospacedDigit()` (`10pt`–`11pt`).
-- **Density:** Vertical strip width `176pt`–`200pt` (fits 6–8 insert strips cleanly on a 14" MacBook Pro). Horizontal row height `48pt`–`56pt` in compact list mode.
-- **Metering:** Dedicated vertical stereo/mono bar meters drawn via SwiftUI `Canvas` (60fps max timer driven from atomic engine poll, smooth falloff, peak-hold line, clickable clip-reset).
-- **Plugin Windows:** Native dark `NSWindow` / `NSPanel` hosting the plugin's `NSView`, with a minimal `28pt` top bar showing Chain Name, Plugin Name, Bypass toggle, Latency (`ms`), and Float-on-Top pin.
+## Typography and density
+- Use SF Pro medium labels at 11–13 pt, uppercase control labels at 10 pt, and semibold 15 pt List names. Keep inline rename height fixed, truncate long names and expose full names in tooltips.
+- Use monospaced digits for every numeric value. List peak and level values use 12 pt. Use 24×24 pt minimum for channel switches and 28 pt hit height for level sliders.
+- Keep the 48 pt toolbar usable at 960 pt. Below 1180 pt move width and previews into View, scan into utilities, and keep global bypass pinned right.
+- Strips range from 168 to 384 pt, default 252. Compact ends at 207, Standard at 287, Wide at 351, XL at 384. Preserve the leading channel when zooming. Change density immediately.
+- List rows are 84 pt or 116 pt with previews. Keep Channel (176), Input (184), Inserts (464 minimum), Output (184), Controls (150) aligned. Below 1206 pt scroll only the inserts horizontally. Center both 18 pt meters at y=24 and both level controls at y=59. Keep eight equal slots with 3 pt gaps and a 44 pt add row.
+
+## Channel identity and signal
+- Use a 4 pt strip top or row leading bar and a 12 pt dot opening a 5×2 picker. Cycle Steel, Sage, Sand, Lavender, Terracotta, Teal, Olive, Rose, Slate and Clay from Desk.channelColors only after successful creation. Deleting a channel preserves other assignments. Reserve signal colors for status.
+- Draw meters in Canvas with a 700 ms falling hold line. Show independent latched IN and OUT maxima in dBFS, −∞ for silence, amber from −3 to below 0, red CLIP at or above 0 and signed positive overloads. Click a value to clear its side. Reset Peaks never clears XRUN.
+- Shift-drag TRIM or MIX for 1:10 sensitivity, Option-click for unity or fully wet, double-click the number for inline entry. Only unmodified double-clicks on empty canvas create channels.
+- Slot drags carry the source address. Move to an empty destination or swap occupied slots. Distinguish reorder and copy operations explicitly. Confirm destructive overwrites. Preserve instance identity across moves and use new identities for copies.
+
+## Previews and editor ownership
+- Previews default on. Reserve 32 pt in List slots. Enhanced GPU capture requires explicit Screen Recording opt-in and defaults off. Associate thumbnails with instance IDs, capture before editor teardown, and keep capture off the audio thread.
+- Native dark panels have a separate 28 pt bar for names, bypass, live latency and pin. The plugin owns editor geometry. Apply constraints to editor content alone. Fixed editors allow internal zoom only. Anchor changes at top left and snap to actual size. Track sessions by instance ID, guard reentrant resize events and ignore closed sessions.

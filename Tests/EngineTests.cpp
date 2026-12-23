@@ -1,3 +1,4 @@
+#include <CoreFoundation/CoreFoundation.h>
 #include "EngineCore.h"
 #include <cmath>
 #include <cstdlib>
@@ -25,12 +26,12 @@ void near(float actual, float expected, const char* message, float tolerance = 0
                                  + ", got " + std::to_string(actual) + ")");
 }
 
-class GainProcessor final : public juce::AudioProcessor
+class GainProcessor : public juce::AudioProcessor
 {
 public:
-    GainProcessor()
-        : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
+    explicit GainProcessor(BusesProperties buses = BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                            .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+        : AudioProcessor(buses)
     {
     }
 
@@ -69,6 +70,74 @@ public:
     bool emitInvalid = false;
 };
 
+class BusProcessor final : public GainProcessor
+{
+public:
+    explicit BusProcessor(bool inputAux)
+        : GainProcessor(inputAux
+            ? BusesProperties().withInput("Main", juce::AudioChannelSet::stereo(), true)
+                               .withInput("Sidechain", juce::AudioChannelSet::stereo(), true)
+                               .withOutput("Main", juce::AudioChannelSet::stereo(), true)
+            : BusesProperties().withInput("Main", juce::AudioChannelSet::stereo(), true)
+                               .withOutput("Main", juce::AudioChannelSet::stereo(), true)
+                               .withOutput("Aux", juce::AudioChannelSet::stereo(), true)), sidechain(inputAux) {}
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
+    {
+        require(audio.getNumChannels() >= 4, "Missing plugin channels");
+        if (sidechain)
+            for (int c = 2; c < 4; ++c)
+                for (int i = 0; i < audio.getNumSamples(); ++i)
+                    near(audio.getSample(c, i), 0.0f, "Sidechain input was not cleared");
+        for (int c = 2; c < 4; ++c)
+            for (int i = 0; i < audio.getNumSamples(); ++i)
+                audio.setSample(c, i, 1.0f);
+        ++calls;
+    }
+    bool sidechain;
+};
+
+void multiBus()
+{
+    for (bool sidechain : {true, false})
+    {
+        auto plugin = std::make_unique<BusProcessor>(sidechain);
+        auto* mock = plugin.get();
+        si::Slot slot(std::move(plugin), "mock", 2, rate, block);
+        si::Scratch signal{};
+        for (int i = 0; i < 3; ++i)
+            slot.process(signal, 2, block);
+        require(mock->calls == 3, "Multi-bus processor calls");
+    }
+    for (bool stereo : {true})
+    {
+        si::EngineCore core;
+        auto id = core.addChain("Sidechain", stereo, 0, 0);
+        auto plugin = std::make_unique<BusProcessor>(true);
+        auto* mock = plugin.get();
+        juce::String error;
+        require(core.injectPlugin(id, 0, std::move(plugin), error), "Could not inject sidechain processor");
+        require(mock->getBus(true, 1)->isEnabled(), "Default sidechain must stay enabled");
+        std::array<float, block> input{}, output{};
+        const float* inputs[] = {input.data()};
+        float* outputs[] = {output.data()};
+        core.processOfflineBlock(inputs, 1, outputs, 1, block);
+        require(mock->calls == 1, "Sidechain processor was not called");
+    }
+}
+
+class ArithmeticProcessor final : public GainProcessor
+{
+public:
+    explicit ArithmeticProcessor(bool multiply) : multiply(multiply) {}
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
+    {
+        for (int c = 0; c < audio.getNumChannels(); ++c)
+            for (int i = 0; i < audio.getNumSamples(); ++i)
+                audio.setSample(c, i, multiply ? audio.getSample(c, i) * 2.0f : audio.getSample(c, i) + 0.25f);
+    }
+    bool multiply;
+};
+
 struct Signal
 {
     std::array<std::array<float, block>, 4> inputs{}, outputs{};
@@ -91,6 +160,181 @@ struct Signal
         core.processOfflineBlock(in, 4, out, 4, block);
     }
 };
+
+void peakHold()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    const auto mono = si_engine_add_chain(e, "Mono", false, 0, 0);
+    const auto stereo = si_engine_add_chain(e, "Stereo", true, 0, 2);
+    Signal signal;
+    signal.inputs[0][7] = -1;
+    signal.inputs[1][12] = 2;
+    signal.process(engine.core);
+    signal.inputs = {};
+    for (int i = 0; i < 100; ++i)
+        signal.process(engine.core);
+    SIPeakHold peak{};
+    require(si_engine_get_chain_peak_hold(e, mono, &peak) && peak.in_max == 1 && peak.out_max == 1
+            && peak.in_clipped && peak.out_clipped, "Mono 0 dBFS clip boundary");
+    require(si_engine_get_chain_peak_hold(e, stereo, &peak) && peak.in_max == 2 && peak.out_max == 2,
+            "Stereo right transient lost");
+    near(20 * std::log10(peak.out_max), 6.0206f, "Peak dBFS");
+    require(si_engine_reset_chain_peaks(e, stereo, SI_PEAK_RESET_IN)
+            && si_engine_get_chain_peak_hold(e, stereo, &peak) && !peak.in_clipped && peak.in_max == 0
+            && peak.out_clipped && peak.out_max == 2, "Stopped IN reset");
+    signal.inputs[0][0] = 0.25f;
+    signal.process(engine.core);
+    require(si_engine_reset_chain_peaks(e, stereo, SI_PEAK_RESET_OUT)
+            && si_engine_get_chain_peak_hold(e, stereo, &peak) && peak.in_max == 0.25f
+            && !peak.out_clipped && peak.out_max == 0, "Independent OUT reset");
+    si_engine_reset_chain_clips(e, mono);
+    SIChainMeter meter{};
+    require(si_engine_poll_chain_meter(e, mono, &meter) && !meter.in_clip && !meter.out_clip,
+            "Legacy reset");
+    si_engine_reset_all_peaks(e);
+    require(si_engine_get_chain_peak_hold(e, stereo, &peak) && peak.in_max == 0, "Reset all");
+    si_engine_set_chain_params(e, mono, -6.0206f, false, false, false, 1);
+    signal.inputs = {};
+    signal.process(engine.core);
+    signal.process(engine.core);
+    signal.inputs[0][0] = 1;
+    signal.process(engine.core);
+    require(si_engine_get_chain_peak_hold(e, mono, &peak) && peak.in_clipped && !peak.out_clipped,
+            "Pre and post trim taps");
+    near(peak.out_max, 0.5f, "Post trim hold");
+}
+
+class Stateful final : public GainProcessor
+{
+public:
+    int value = 0;
+    void getStateInformation(juce::MemoryBlock& blockData) override { blockData.append(&value, sizeof(value)); }
+    void setStateInformation(const void* data, int size) override
+    {
+        require(size == sizeof(value), "Invalid state");
+        std::memcpy(&value, data, sizeof(value));
+        setLatencySamples(value);
+    }
+};
+
+void copyOperations()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    auto& core = engine.core;
+    const int a = core.addChain("A", true, 0, 0), b = core.addChain("B", true, 0, 0);
+    juce::String error;
+    auto id = [&](int chain, int slot) { return si_engine_get_slot_instance_id(e, chain, slot); };
+    auto processor = [&](int chain, int slot) { return static_cast<Stateful*>(core.findSlot(chain, slot)->processor.get()); };
+    for (int i : {0, 1, 3})
+    {
+        require(core.injectPlugin(a, i, std::make_unique<Stateful>(), error), "Inject stateful");
+        processor(a, i)->value = i + 10;
+    }
+    const auto x = id(a, 0), y = id(a, 1), z = id(a, 3);
+    require(x && y && z && x != y && y != z, "Unique IDs");
+    require(si_engine_move_slot(e, a, 0, b, 5) && id(b, 5) == x && !id(a, 0), "Move ID");
+    require(si_engine_move_slot(e, b, 5, a, 1) && id(b, 5) == y && id(a, 1) == x, "Swap IDs");
+    require(si_engine_move_slot(e, b, 5, a, 0), "Move back");
+    require(si_engine_reorder_slot(e, a, 0, 3) && id(a, 0) == x && !id(a, 1)
+            && id(a, 2) == z && id(a, 3) == y, "Rotate forward");
+    require(si_engine_reorder_slot(e, a, 3, 0) && id(a, 0) == y && id(a, 1) == x
+            && !id(a, 2) && id(a, 3) == z, "Rotate backward");
+    si_engine_set_slot_bypass(e, a, 3, true);
+    int attempts = 0, failAt = 0;
+    core.cloneFactory = [&](const si::Slot&) { return ++attempts == failAt ? nullptr : std::make_unique<Stateful>(); };
+    char buf[64]{};
+    require(si_engine_copy_slot(e, a, 3, b, 7, false, buf, sizeof(buf)) == 0 && id(b, 7) != z
+            && processor(b, 7) != processor(a, 3) && processor(b, 7)->value == 13
+            && core.findSlot(b, 7)->bypassed, "Independent clone");
+    processor(b, 7)->value = 99;
+    require(processor(a, 3)->value == 13, "Shared clone state");
+    const auto old = id(b, 7);
+    require(si_engine_copy_slot(e, a, 0, b, 7, false, buf, sizeof(buf)) == SI_COPY_ERR_OCCUPIED
+            && buf[0] && id(b, 7) == old, "Overwrite protection");
+    require(!si_engine_copy_slot(e, a, 0, b, 7, true, buf, sizeof(buf)) && !buf[0]
+            && id(b, 7) != old && processor(b, 7)->value == 11, "Confirmed overwrite");
+    const auto retained = id(b, 7);
+    require(si_engine_copy_chain_slots(e, a, b, false, nullptr, 0) == SI_COPY_ERR_OCCUPIED, "Chain protection");
+    failAt = attempts + 2;
+    require(si_engine_copy_chain_slots(e, a, b, true, nullptr, 0) == SI_COPY_ERR_CREATE_FAILED
+            && id(b, 7) == retained && !id(b, 0) && processor(b, 7)->value == 11, "Partial commit");
+    require(!si_engine_copy_chain_slots(e, a, b, true, nullptr, 0) && !id(b, 7) && !id(b, 2)
+            && processor(b, 0)->value == 11 && processor(b, 1)->value == 10 && processor(b, 3)->value == 13
+            && core.findSlot(b, 3)->bypassed && core.findChain(b)->latency() == 34, "Chain state");
+    processor(b, 1)->setLatencySamples(50);
+    SISlotInfo info{};
+    require(si_engine_get_slot_info(e, b, 1, &info) && info.latency_samples == 50, "Live latency");
+    si_engine_set_chain_params(e, a, -6, true, false, true, 0.4f);
+    failAt = attempts + 2;
+    require(si_engine_duplicate_chain(e, a, "C", 2, 2, nullptr, 0) == SI_COPY_ERR_CREATE_FAILED
+            && core.graph.current().chains.size() == 2, "Duplicate rollback");
+    const int c = si_engine_duplicate_chain(e, a, "C", 2, 2, nullptr, 0);
+    const auto* chain = core.findChain(c);
+    require(c > 0 && chain && chain->width == 2 && chain->input == 2 && chain->output == 2
+            && chain->name == "C" && chain->state->muted && chain->state->bypassed
+            && chain->state->polarity == -1 && chain->state->wetDry == 0.4f
+            && chain->state->trim == core.findChain(a)->state->trim.load()
+            && processor(c, 3)->value == 13 && id(c, 3) != z && !id(c, 2), "Duplicate settings");
+    Signal signal;
+    signal.inputs[2].fill(1);
+    signal.process(core);
+    for (auto sample : signal.outputs[2])
+        require(sample == 0, "Duplicate leaked first block");
+}
+
+void editorGeometry()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    auto& core = engine.core;
+    int a = core.addChain("Editor", true, 0, 0);
+    juce::String error;
+    struct Editor final : juce::AudioProcessorEditor
+    {
+        explicit Editor(juce::AudioProcessor& p) : AudioProcessorEditor(p) { setSize(300, 150); }
+    };
+    struct WithEditor final : GainProcessor
+    {
+        bool hasEditor() const override { return true; }
+        juce::AudioProcessorEditor* createEditor() override { return new Editor(*this); }
+    };
+    require(core.injectPlugin(a, 0, std::make_unique<WithEditor>(), error), "Editor processor");
+    auto* slot = core.findSlot(a, 0);
+    const auto id = slot->instanceID;
+    slot->editor.reset(slot->processor->createEditorAndMakeActive());
+    auto& editor = *slot->editor;
+    slot->session = std::make_unique<si::EditorSession>(editor, id, core.editorCallback);
+    SIEditorGeometry g{};
+    int w{}, h{};
+    require(si_engine_get_editor_geometry(e, id, &g) && !g.resizable && g.min_width == 300
+            && si_engine_set_editor_size(e, id, 800, 700, &w, &h) && w == 300 && h == 150, "Fixed editor");
+    editor.setResizable(true, false);
+    editor.setResizeLimits(200, 100, 800, 400);
+    editor.getConstrainer()->setFixedAspectRatio(2);
+    require(si_engine_get_editor_geometry(e, id, &g) && g.resizable && g.min_height == 100
+            && g.max_width == 800 && g.fixed_aspect_ratio == 2, "Editor limits");
+    require(si_engine_constrain_editor_size(e, id, 30, 20, true, false, false, false, &w, &h)
+            && w == 200 && h == 100 && editor.getWidth() == 300, "Constrain without resizing");
+    require(si_engine_set_editor_size(e, id, 1200, 900, &w, &h) && w == 800 && h == 400, "Max editor");
+    si_engine_resize_slot_editor(e, a, 0, 50, 25);
+    require(editor.getWidth() == 200 && editor.getHeight() == 100, "Legacy editor resize");
+    struct Event { int count{}; uint64_t id{}; int width{}, height{}; } event;
+    si_engine_set_editor_bounds_callback(e, [](void* context, uint64_t instance, int width, int height)
+    {
+        auto& ev = *static_cast<Event*>(context);
+        ev = {ev.count + 1, instance, width, height};
+    }, &event);
+    editor.setSize(500, 250);
+    require(si_engine_reorder_slot(e, a, 0, 4), "Reorder editor");
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    require(event.count == 1 && event.id == id && event.width == 500 && event.height == 250, "Resize callback");
+    editor.setSize(600, 300);
+    require(si_engine_close_editor_by_instance(e, id) && !si_engine_get_editor_geometry(e, id, &g), "Close editor");
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    require(event.count == 1 && !slot->processor->getActiveEditor(), "Late callback or stale editor");
+}
 
 void trimAndPolarity()
 {
@@ -214,6 +458,9 @@ void appleAU()
     if (!loaded)
         throw std::runtime_error("Could not instantiate an Apple AU effect: " + error.toStdString());
 
+    require(core.copySlot(id, 0, id, 1, false) == 0
+            && core.findSlot(id, 0)->pluginIdentifier == core.findSlot(id, 1)->pluginIdentifier
+            && core.findSlot(id, 0)->instanceID != core.findSlot(id, 1)->instanceID, "Apple AU clone");
     Signal signal;
     bool audible = false;
     for (int b = 0; b < 4; ++b)
@@ -232,6 +479,32 @@ void appleAU()
     std::cout << "Apple Audio Unit: " << core.findSlot(id, 0)->name << '\n';
 }
 
+void moveSlots()
+{
+    si::EngineCore core;
+    const auto a = core.addChain("A", true, 0, 0);
+    const auto b = core.addChain("B", true, 2, 2);
+    juce::String error;
+    require(core.injectPlugin(a, 0, std::make_unique<ArithmeticProcessor>(true), error), "Inject multiply");
+    require(core.injectPlugin(a, 1, std::make_unique<ArithmeticProcessor>(false), error), "Inject offset");
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    signal.process(core);
+    near(signal.outputs[0][0], 0.75f, "Original DSP order");
+    require(core.moveSlot(a, 0, a, 1), "Swap within chain");
+    signal.process(core);
+    near(signal.outputs[0][0], 1.0f, "Reversed DSP order");
+    auto* first = core.findSlot(a, 0);
+    auto* second = core.findSlot(a, 1);
+    require(core.moveSlot(a, 0, a, 2) && core.findSlot(a, 2) == first && !core.findSlot(a, 0), "Move to empty slot");
+    require(core.moveSlot(a, 2, b, 0) && core.findSlot(b, 0) == first, "Move across chains");
+    require(core.moveSlot(a, 1, b, 0) && core.findSlot(a, 1) == first && core.findSlot(b, 0) == second, "Swap across chains");
+    require(core.moveSlot(a, 1, a, 1), "Same slot");
+    require(!core.moveSlot(a, 0, a, 1) && !core.moveSlot(-1, 0, a, 0)
+            && !core.moveSlot(a, 1, -1, 0) && !core.moveSlot(a, -1, b, 0)
+            && !core.moveSlot(a, 1, b, SI_MAX_SLOTS_PER_CHAIN), "Invalid move arguments");
+}
+
 void bridge()
 {
     const std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
@@ -240,6 +513,10 @@ void bridge()
     require(si_engine_get_audio_status(engine.get(), &status) && !status.is_running, "Engine opened hardware on creation");
     const auto id = si_engine_add_chain(engine.get(), "ABI", true, 0, 0);
     SISlotInfo slot{};
+    require(!si_engine_move_slot(nullptr, id, 0, id, 0)
+            && !si_engine_move_slot(engine.get(), id, 0, id, 0)
+            && !si_engine_move_slot(engine.get(), -1, 0, id, 0)
+            && !si_engine_move_slot(engine.get(), id, -1, id, 0), "Invalid C ABI moves");
     require(id > 0 && si_engine_get_slot_info(engine.get(), id, 0, &slot) && !slot.occupied, "Empty C ABI slot");
     char error[8]{};
     require(si_engine_load_plugin(engine.get(), id, 0, "unknown", error, sizeof(error)) != 0
@@ -381,6 +658,11 @@ int main()
         }
     };
 
+    test("Peak hold", peakHold);
+    test("Slot identity and transactional copies", copyOperations);
+    test("Editor geometry", editorGeometry);
+    test("Multi-bus buffers", multiBus);
+    test("Move slots", moveSlots);
     test("Trim and polarity", trimAndPolarity);
     test("Slot true bypass", [] { trueBypass(false); });
     test("Chain true bypass", [] { trueBypass(true); });

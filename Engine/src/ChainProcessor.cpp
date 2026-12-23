@@ -8,6 +8,7 @@ namespace si
 {
 namespace
 {
+std::atomic<uint64_t> nextInstance{1};
 constexpr double fadeSeconds = 0.010;
 constexpr int midiCapacityBytes = 65536;
 
@@ -29,8 +30,9 @@ float sanitize(float sample) noexcept
 
 Slot::Slot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String pluginFormat, int channels,
            double rate, int blockSize)
-    : processor(std::move(plugin)), name(processor->getName()), format(std::move(pluginFormat)),
-      width(channels), hasEditor(processor->hasEditor()), buffer(wetChannels.data(), width, maxBlockSize)
+    : processor(std::move(plugin)), instanceID(nextInstance.fetch_add(1)),
+      name(processor->getName()), format(std::move(pluginFormat)),
+      width(channels), hasEditor(processor->hasEditor())
 {
     midi.ensureSize(midiCapacityBytes);
     prepare(rate, blockSize);
@@ -45,9 +47,11 @@ Slot::~Slot()
 
 void Slot::closeEditor()
 {
+    session.reset();
     if (editor)
     {
         editor->removeFromDesktop();
+        processor->editorBeingDeleted(editor.get());
         editor.reset();
     }
 }
@@ -60,6 +64,8 @@ void Slot::prepare(double rate, int blockSize)
     processor->setRateAndBufferSizeDetails(rate, blockSize);
     processor->prepareToPlay(rate, blockSize);
     prepared = true;
+    wet.setSize(std::max({width, processor->getTotalNumInputChannels(), processor->getTotalNumOutputChannels()}), maxBlockSize);
+    buffer.setDataToReferTo(wet.getArrayOfWritePointers(), wet.getNumChannels(), maxBlockSize);
     latency = std::max(0, processor->getLatencySamples());
     mix.reset(rate, fadeSeconds);
 }
@@ -71,16 +77,19 @@ void Slot::process(Scratch& signal, int channels, int samples)
     if (samples == 0)
         return;
 
+    samples = std::min(samples, maxBlockSize);
+    for (int c = width; c < wet.getNumChannels(); ++c)
+        wet.clear(c, 0, samples);
     for (int i = 0; i < samples; ++i)
     {
         const auto left = finiteOrZero(signal[0][i]);
         const auto right = finiteOrZero(signal[channels - 1][i]);
-        wet[0][i] = width == 1 && channels == 2 ? std::midpoint(left, right) : left;
+        wet.getWritePointer(0)[i] = width == 1 && channels == 2 ? std::midpoint(left, right) : left;
         if (width == 2)
-            wet[1][i] = right;
+            wet.getWritePointer(1)[i] = right;
     }
 
-    buffer.setDataToReferTo(wetChannels.data(), width, samples);
+    buffer.setDataToReferTo(wet.getArrayOfWritePointers(), wet.getNumChannels(), samples);
     midi.clear();
     try
     {
@@ -136,6 +145,8 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
                     int offset, int samples, bool globalBypass) const
 {
     auto& s = *state;
+    s.inHold.beginBlock();
+    s.outHold.beginBlock();
     s.trimRamp.setTargetValue(s.trim.load(std::memory_order_relaxed));
     s.polarityRamp.setTargetValue(s.polarity.load(std::memory_order_relaxed));
     s.muteRamp.setTargetValue(s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
@@ -192,9 +203,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
         s.inPeak[c].store(inPeak[c], std::memory_order_relaxed);
         s.outPeak[c].store(outPeak[c], std::memory_order_relaxed);
     }
-    if (std::max(inPeak[0], inPeak[1]) >= 1.0f)
-        s.inClip.store(true, std::memory_order_relaxed);
-    if (std::max(outPeak[0], outPeak[1]) >= 1.0f)
-        s.outClip.store(true, std::memory_order_relaxed);
+    s.inHold.finishBlock(std::max(inPeak[0], inPeak[1]));
+    s.outHold.finishBlock(std::max(outPeak[0], outPeak[1]));
 }
 }
