@@ -21,6 +21,7 @@ extension Chain {
 
 struct ChannelColorPicker: View {
     @ObservedObject var chain: Chain
+    let engine: EngineController
     @State private var showing = false
 
     var body: some View {
@@ -34,7 +35,7 @@ struct ChannelColorPicker: View {
         .popover(isPresented: $showing) {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(24)), count: 5), spacing: 6) {
                 ForEach(Desk.channelColors.indices, id: \.self) { i in
-                    Button { chain.colorIndex = i; showing = false } label: {
+                    Button { engine.setChainColor(chain, index: i); showing = false } label: {
                         Circle().fill(Desk.channelColors[i].1).frame(width: 22, height: 22)
                             .overlay {
                                 if chain.colorIndex == i {

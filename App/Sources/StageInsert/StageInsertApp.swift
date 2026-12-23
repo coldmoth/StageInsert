@@ -22,12 +22,35 @@ struct StageInsertApp: App {
 @MainActor
 final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     let engine = EngineController()
+    private var pendingOpenURL: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
         engine.start()
+        if let url = pendingOpenURL {
+            pendingOpenURL = nil
+            engine.openSession(from: url, confirmDirty: false)
+        }
+    }
+
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        let url = URL(fileURLWithPath: filename)
+        if engine.handle == nil {
+            pendingOpenURL = url
+        } else {
+            engine.openSession(from: url, confirmDirty: true)
+        }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard engine.isDirty else { return .terminateNow }
+        let ok = SessionStore.confirmDiscardIfNeeded(sessionName: engine.sessionTitle) {
+            self.engine.saveSession()
+        }
+        return ok ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -102,9 +125,15 @@ private struct RackView: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in focus.update() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            focus.update()
+            syncWindowTitle()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in focus.update() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didUpdateNotification)) { _ in focus.update() }
+        .onAppear { syncWindowTitle() }
+        .onChange(of: engine.sessionURL) { _, _ in syncWindowTitle() }
+        .onChange(of: engine.isDirty) { _, _ in syncWindowTitle() }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
         .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }
@@ -113,6 +142,12 @@ private struct RackView: View {
             if enabled { engine.captureOpenPreviews() }
         }
         .engineAlert(engine, when: engine.picking == nil && !engine.showingPluginManager)
+    }
+
+    private func syncWindowTitle() {
+        guard let window = focus.rack ?? NSApp.windows.first(where: { !($0 is NSPanel) }) else { return }
+        window.title = "StageInsert — \(engine.sessionTitle)"
+        window.isDocumentEdited = engine.isDirty
     }
 }
 

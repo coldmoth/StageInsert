@@ -57,6 +57,29 @@ struct RackCommands: Commands {
     var prefs = RackPreferences()
 
     var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Session") { engine.newSession() }
+                .keyboardShortcut("n", modifiers: .command)
+            Button("Open Session…") { engine.openSessionPanel() }
+                .keyboardShortcut("o", modifiers: .command)
+            Menu("Open Recent") {
+                if engine.recentSessionURLs.isEmpty {
+                    Button("No Recent Sessions") {}.disabled(true)
+                } else {
+                    ForEach(engine.recentSessionURLs, id: \.path) { url in
+                        Button(url.lastPathComponent) { engine.openSession(from: url) }
+                    }
+                    Divider()
+                    Button("Clear Menu") { engine.clearRecentSessions() }
+                }
+            }
+        }
+        CommandGroup(replacing: .saveItem) {
+            Button("Save Session") { _ = engine.saveSession() }
+                .keyboardShortcut("s", modifiers: .command)
+            Button("Save Session As…") { _ = engine.saveSessionAs() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+        }
         CommandGroup(after: .toolbar) {
             WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)

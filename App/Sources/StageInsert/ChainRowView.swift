@@ -16,7 +16,7 @@ struct ChainRowView: View {
         HStack(spacing: 0) {
             VStack(spacing: 3) {
                 HStack(spacing: 3) {
-                    ChannelColorPicker(chain: chain)
+                    ChannelColorPicker(chain: chain, engine: engine)
                     Text(String(chain.id)).font(Desk.label.monospacedDigit())
                     ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: 14)
                     ChannelDeleteButton(chain: chain, engine: engine)

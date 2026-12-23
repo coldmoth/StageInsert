@@ -27,6 +27,8 @@ public:
     bool nameChain(int32_t id, const char* name);
     const Chain* findChain(int32_t id) const;
     Slot* findSlot(int32_t id, int index) const;
+    bool getSlotState(int32_t, int32_t, juce::MemoryBlock&, juce::String&);
+    bool setSlotState(int32_t, int32_t, const void*, size_t, juce::String&);
     bool unloadPlugin(int32_t id, int index);
     bool loadPlugin(int32_t id, int index, const char* identifier, juce::String& error);
     bool injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor>,

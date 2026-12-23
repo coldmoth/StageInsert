@@ -67,17 +67,25 @@ void Slot::prepare(double rate, int blockSize)
     wet.setSize(std::max({width, processor->getTotalNumInputChannels(), processor->getTotalNumOutputChannels()}), maxBlockSize);
     buffer.setDataToReferTo(wet.getArrayOfWritePointers(), wet.getNumChannels(), maxBlockSize);
     latency = std::max(0, processor->getLatencySamples());
+    dryDelay.prepare(std::max(16384, std::min(latency, 65535) + 1));
     mix.reset(rate, fadeSeconds);
 }
 
 void Slot::process(Scratch& signal, int channels, int samples)
 {
-    mix.setTargetValue(bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
-    samples = wetPrefix(mix, samples);
-    if (samples == 0)
-        return;
-
     samples = std::min(samples, maxBlockSize);
+    const int delay = std::clamp(currentLatency(), 0, dryDelay.maxDelay());
+    mix.setTargetValue(bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
+    const int totalSamples = samples;
+    const int wetSamples = wetPrefix(mix, samples);
+    for (int i = 0; i < samples; ++i)
+    {
+        dryDelay.push(signal[0][i], signal[channels - 1][i]);
+        for (int c = 0; c < channels; ++c) delayedDry[c][i] = dryDelay.read(c, delay);
+    }
+    auto copyDry = [&] { for (int c = 0; c < channels; ++c) for (int i = 0; i < totalSamples; ++i) signal[c][i] = delayedDry[c][i]; };
+    if (wetSamples == 0) { copyDry(); return; }
+    samples = wetSamples;
     for (int c = width; c < wet.getNumChannels(); ++c)
         wet.clear(c, 0, samples);
     for (int i = 0; i < samples; ++i)
@@ -100,6 +108,7 @@ void Slot::process(Scratch& signal, int channels, int samples)
         // Preserve the dry signal and keep a throwing plugin out of later callbacks.
         bypassed.store(true, std::memory_order_relaxed);
         mix.setCurrentAndTargetValue(0.0f);
+        copyDry();
         return;
     }
 
@@ -111,18 +120,22 @@ void Slot::process(Scratch& signal, int channels, int samples)
             auto* channel = buffer.getReadPointer(std::min(c, width - 1));
             const float processed = width == 2 && channels == 1
                 ? std::midpoint(finiteOrZero(channel[i]), finiteOrZero(buffer.getReadPointer(1)[i])) : channel[i];
-            signal[c][i] = amount == 1.0f ? processed : std::lerp(finiteOrZero(signal[c][i]), finiteOrZero(processed), amount);
+            signal[c][i] = amount == 1.0f ? processed : std::lerp(finiteOrZero(delayedDry[c][i]), finiteOrZero(processed), amount);
         }
     }
+    for (int c = 0; c < channels; ++c)
+        for (int i = samples; i < totalSamples; ++i) signal[c][i] = delayedDry[c][i];
 }
 
 ChainState::ChainState(double rate)
 {
+    dryDelay.prepare(65536);
     prepare(rate);
 }
 
 void ChainState::prepare(double rate)
 {
+    dryDelay.reset();
     for (auto* ramp : {&trimRamp, &polarityRamp, &muteRamp, &wetDryRamp, &bypassRamp})
         ramp->reset(rate, fadeSeconds);
 }
@@ -164,6 +177,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             target[c] = outputs[output + c];
     }
 
+    const int chainDelay = std::clamp(latency(), 0, s.dryDelay.maxDelay());
     for (int i = 0; i < samples; ++i)
     {
         auto gain = s.trimRamp.getNextValue() * s.polarityRamp.getNextValue();
@@ -172,8 +186,10 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             const auto raw = source[c] ? source[c][offset + i] : 0.0f;
             if (std::isfinite(raw))
                 inPeak[c] = std::max(inPeak[c], std::abs(raw));
-            s.dry[c][i] = s.wet[c][i] = finiteOrZero(raw * gain);
+            s.wet[c][i] = finiteOrZero(raw * gain);
         }
+        s.dryDelay.push(s.wet[0][i], s.wet[width - 1][i]);
+        for (int c = 0; c < width; ++c) s.dry[c][i] = s.dryDelay.read(c, chainDelay);
     }
 
     const auto wetSamples = wetPrefix(s.bypassRamp, samples);

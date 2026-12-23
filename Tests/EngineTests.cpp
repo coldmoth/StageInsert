@@ -218,6 +218,85 @@ public:
     }
 };
 
+void slotStateRoundTrip()
+{
+    SIEngine engine;
+    auto id = engine.core.addChain("State", true, 0, 0);
+    juce::String error;
+    auto first = std::make_unique<Stateful>();
+    first->value = 96;
+    require(engine.core.injectPlugin(id, 0, std::move(first), error, "test", "test.identifier"), "Inject source");
+    require(engine.core.injectPlugin(id, 1, std::make_unique<Stateful>(), error), "Inject destination");
+    SISlotInfo info{};
+    require(si_engine_get_slot_info(&engine, id, 0, &info) && std::string(info.plugin_identifier) == "test.identifier", "Identifier");
+    int32_t size = -1;
+    require(!si_engine_get_slot_state(&engine, id, 0, nullptr, 0, &size) && size == sizeof(int), "State size");
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    require(si_engine_get_slot_state(&engine, id, 0, bytes.data(), size, &size), "Get state");
+    char message[128]{};
+    require(si_engine_set_slot_state(&engine, id, 1, bytes.data(), size, message, sizeof(message)), "Set state");
+    auto* slot = engine.core.findSlot(id, 1);
+    require(static_cast<Stateful*>(slot->processor.get())->value == 96 && slot->latency == 96, "Restored state and latency");
+    require(!si_engine_get_slot_state(&engine, -1, 0, nullptr, 0, &size) && size == -1, "Invalid state query");
+}
+
+class DelayedGainProcessor final : public GainProcessor
+{
+public:
+    DelayedGainProcessor() { setLatencySamples(64); }
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
+    {
+        ++calls;
+        for (int i = 0; i < audio.getNumSamples(); ++i)
+        {
+            for (int c = 0; c < audio.getNumChannels(); ++c)
+            {
+                auto value = audio.getSample(c, i);
+                audio.setSample(c, i, history[c][(pos + 256 - getLatencySamples()) % 256]);
+                history[c][pos] = value;
+            }
+            pos = (pos + 1) % 256;
+        }
+    }
+    float history[2][256]{};
+    int pos = 0;
+};
+
+void pdcAlignment()
+{
+    si::Chain chain{};
+    chain.width = 2; chain.input = chain.output = 0;
+    chain.state = std::make_shared<si::ChainState>(rate);
+    chain.state->wetDry.store(0.5f);
+    chain.state->wetDryRamp.setCurrentAndTargetValue(0.5f);
+    auto plugin = std::make_unique<DelayedGainProcessor>();
+    auto* raw = plugin.get();
+    chain.slots[0] = std::make_shared<si::Slot>(std::move(plugin), "test", 2, rate, block);
+    float inL[block]{}, inR[block]{}, outL[block]{}, outR[block]{};
+    const float* in[]{inL, inR}; float* out[]{outL, outR};
+    auto impulse = [&](int delay) {
+        std::fill_n(inL, block, 0.0f); std::fill_n(inR, block, 0.0f);
+        std::fill_n(outL, block, 0.0f); std::fill_n(outR, block, 0.0f);
+        inL[0] = inR[0] = 1.0f;
+        chain.process(in, 2, out, 2, 0, block, false);
+        for (int i = 0; i < block; ++i) near(outL[i], i == delay ? 1.0f : 0.0f, "PDC impulse");
+    };
+    impulse(64);
+    raw->setLatencySamples(96);
+    impulse(96);
+    chain.slots[0]->bypassed.store(true);
+    impulse(96); impulse(96); impulse(96);
+    auto calls = raw->calls; impulse(96);
+    require(raw->calls == calls, "Slot bypass stops processing");
+    chain.slots[0]->bypassed.store(false);
+    impulse(96); impulse(96); impulse(96);
+    require(raw->calls > calls, "Slot unbypass resumes processing");
+    chain.state->bypassed.store(true);
+    impulse(96); impulse(96); impulse(96);
+    calls = raw->calls; impulse(96);
+    require(raw->calls == calls, "Chain bypass stops active slot processing");
+}
+
 void copyOperations()
 {
     SIEngine engine;
@@ -658,6 +737,8 @@ int main()
         }
     };
 
+    test("PDC alignment", pdcAlignment);
+    test("Slot state round trip", slotStateRoundTrip);
     test("Peak hold", peakHold);
     test("Slot identity and transactional copies", copyOperations);
     test("Editor geometry", editorGeometry);

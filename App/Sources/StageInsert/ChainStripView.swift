@@ -40,7 +40,7 @@ struct ChainStripView: View {
     var body: some View {
         VStack(spacing: 4) {
             HStack(spacing: 3) {
-                ChannelColorPicker(chain: chain)
+                ChannelColorPicker(chain: chain, engine: engine)
                 Text(String(chain.id)).font(Desk.label.monospacedDigit())
                 ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
                 ChannelDeleteButton(chain: chain, engine: engine)

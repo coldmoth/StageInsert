@@ -48,6 +48,7 @@ typedef struct {
 typedef struct {
     bool occupied;
     char plugin_name[128];
+    char plugin_identifier[256];
     char format[16];
     bool bypassed;
     int32_t latency_samples;
@@ -107,6 +108,9 @@ int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_i
 bool si_engine_move_slot(SIEngine* engine, int32_t from_chain_id, int32_t from_slot_index, int32_t to_chain_id, int32_t to_slot_index);
 bool si_engine_unload_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index);
 bool si_engine_set_slot_bypass(SIEngine* engine, int32_t chain_id, int32_t slot_index, bool bypassed);
+/* Message thread only. Query with NULL to receive the required size; errors set it to -1. Maximum state size: 64 MiB. */
+bool si_engine_get_slot_state(SIEngine*, int32_t chain_id, int32_t slot_index, uint8_t* out_buf, int32_t buf_size, int32_t* out_size);
+bool si_engine_set_slot_state(SIEngine*, int32_t chain_id, int32_t slot_index, const uint8_t* data, int32_t size, char* err_buf, int32_t err_buf_size);
 bool si_engine_get_slot_info(SIEngine* engine, int32_t chain_id, int32_t slot_index, SISlotInfo* out_info);
 bool si_engine_open_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slot_index, void* parent_ns_view,
                                 int32_t* out_width, int32_t* out_height);

@@ -5,11 +5,33 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <vector>
+#include <algorithm>
 
 namespace si
 {
 constexpr int maxBlockSize = 4096;
 using Scratch = std::array<std::array<float, maxBlockSize>, 2>;
+
+class DryDelayLine
+{
+public:
+    void prepare(int minCapacity)
+    {
+        size_t capacity = 1;
+        while (capacity < static_cast<size_t>(std::max(1, minCapacity))) capacity <<= 1;
+        for (auto& channel : data) channel.assign(capacity, 0.0f);
+        mask = capacity - 1;
+        writePos = 0;
+    }
+    void reset() noexcept { for (auto& channel : data) std::fill(channel.begin(), channel.end(), 0.0f); writePos = 0; }
+    int maxDelay() const noexcept { return data[0].empty() ? 0 : static_cast<int>(mask); }
+    void push(float l, float r) noexcept { if (data[0].empty()) return; data[0][writePos] = l; data[1][writePos] = r; writePos = (writePos + 1) & mask; }
+    float read(int channel, int delaySamples) const noexcept { return data[0].empty() ? 0.0f : data[static_cast<size_t>(channel)][(writePos - 1 - static_cast<size_t>(std::clamp(delaySamples, 0, maxDelay()))) & mask]; }
+private:
+    std::array<std::vector<float>, 2> data;
+    size_t mask = 0, writePos = 0;
+};
 
 struct Slot
 {
@@ -37,6 +59,8 @@ struct Slot
     std::atomic<bool> bypassed{false};
 
 private:
+    DryDelayLine dryDelay;
+    Scratch delayedDry{};
     juce::AudioBuffer<float> wet;
     juce::AudioBuffer<float> buffer;
     juce::MidiBuffer midi;
@@ -91,6 +115,7 @@ struct ChainState
     PeakAccumulator inHold, outHold;
 
     Scratch dry{}, wet{};
+    DryDelayLine dryDelay;
     juce::SmoothedValue<float> trimRamp{1.0f}, polarityRamp{1.0f}, muteRamp{1.0f};
     juce::SmoothedValue<float> wetDryRamp{1.0f}, bypassRamp{1.0f};
 };

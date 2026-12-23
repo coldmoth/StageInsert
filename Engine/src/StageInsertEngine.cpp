@@ -250,6 +250,7 @@ bool si_engine_get_slot_info(SIEngine* engine, int32_t id, int32_t index, SISlot
         {
             info->occupied = true;
             si::copyString(info->plugin_name, slot->name);
+            si::copyString(info->plugin_identifier, slot->pluginIdentifier);
             si::copyString(info->format, slot->format);
             info->bypassed = slot->bypassed.load(std::memory_order_relaxed);
             const auto liveLatency = slot->currentLatency();
@@ -268,6 +269,32 @@ bool isMessageThread()
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     return mm == nullptr || mm->isThisTheMessageThread();
 }
+}
+
+bool si_engine_get_slot_state(SIEngine* engine, int32_t id, int32_t index, uint8_t* buffer, int32_t size, int32_t* outSize)
+{
+    if (!outSize) return false;
+    *outSize = -1;
+    if (!isMessageThread() || size < 0) return false;
+    return withEngine(engine, [&](auto& core) {
+        juce::MemoryBlock state; juce::String error;
+        if (!core.getSlotState(id, index, state, error)) return false;
+        *outSize = static_cast<int32_t>(state.getSize());
+        if (!buffer || size < *outSize) return false;
+        if (*outSize) std::memcpy(buffer, state.getData(), state.getSize());
+        return true;
+    });
+}
+
+bool si_engine_set_slot_state(SIEngine* engine, int32_t id, int32_t index, const uint8_t* data, int32_t size, char* buffer, int32_t bufferSize)
+{
+    juce::String error;
+    bool result = false;
+    if (isMessageThread() && size >= 0 && (data || size == 0))
+        result = withEngine(engine, [&](auto& core) { return core.setSlotState(id, index, data, static_cast<size_t>(size), error); });
+    if (!result && error.isEmpty()) error = "Invalid engine, thread or state";
+    copyError(buffer, bufferSize, error);
+    return result;
 }
 
 bool si_engine_open_slot_editor(SIEngine* engine, int32_t id, int32_t index, void* parent,

@@ -39,6 +39,7 @@ struct SlotAddress: Hashable, Identifiable {
 }
 
 struct Slot {
+    let pluginIdentifier: String
     let name: String
     let format: String
     let bypassed: Bool
@@ -105,7 +106,7 @@ final class EngineController: ObservableObject {
     let previews = PluginPreviewStore()
     let sessionUUID = UUID()
     private(set) var graphRevision: UInt64 = 0
-    private var nextColorIndex = 0
+    var nextColorIndex = 0
     private var latencyTick = 0
     private(set) lazy var windows = PluginWindowManager(engine: self)
     @Published private(set) var chains: [Chain] = []
@@ -120,6 +121,20 @@ final class EngineController: ObservableObject {
     @Published private(set) var scanStatus = ""
     @Published private(set) var blacklistedCount: Int32 = 0
     @Published private(set) var openEditors: Set<SlotAddress> = []
+    @Published var sessionURL: URL?
+    @Published var isDirty = false
+    @Published var recentSessionURLs: [URL] = []
+    var isLoadingSession = false
+    var savedSessionUI = SessionUI.current
+
+    var sessionTitle: String {
+        sessionURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+    }
+
+    func markDirty() {
+        if !isLoadingSession && !isDirty { isDirty = true }
+    }
+
     @Published var error: String?
     @Published var picking: SlotAddress?
     @Published var showingPluginManager = false
@@ -144,8 +159,10 @@ final class EngineController: ObservableObject {
             error = "Could not start the default audio device."
         }
         poll()
-        addChain(named: "Insert 1")
-        addChain(named: "Insert 2")
+        isLoadingSession = true
+        addDefaultSessionChains()
+        isLoadingSession = false
+        recentSessionURLs = SessionStore.recentURLs()
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -238,7 +255,8 @@ final class EngineController: ObservableObject {
         }
         poll()
         for chain in chains { refreshSlots(chain) }
-        if !selected { error = "Could not apply the requested device settings." }
+        if selected { markDirty() }
+        else { error = "Could not apply the requested device settings." }
         return selected
     }
 
@@ -247,10 +265,13 @@ final class EngineController: ObservableObject {
         return value.withCString { body($0) }
     }
 
-    func toggleBypass() {
+    func toggleBypass() { setGlobalBypass(!bypassed) }
+
+    func setGlobalBypass(_ enabled: Bool) {
         guard let handle else { return }
-        si_engine_set_global_bypass(handle, !bypassed)
+        si_engine_set_global_bypass(handle, enabled)
         bypassed = si_engine_get_global_bypass(handle)
+        markDirty()
     }
 
     func resetDropouts() {
@@ -259,23 +280,43 @@ final class EngineController: ObservableObject {
         poll()
     }
 
-    func addChain(named name: String? = nil) {
+    func addChain(named name: String? = nil, stereo: Bool = false) {
         guard let handle else { return }
         let title = name ?? "Insert \(chains.count + 1)"
-        let (input, output) = freeRouting(stereo: false)
-        let id = si_engine_add_chain(handle, title, false, input, output)
+        let (input, output) = freeRouting(stereo: stereo)
+        let id = si_engine_add_chain(handle, title, stereo, input, output)
         guard id > 0 else { error = "Could not add the chain."; return }
         let chain = Chain(id: id, name: title)
+        chain.stereo = stereo
         chain.input = input
         chain.output = output
         append(chain)
     }
 
-    private func append(_ chain: Chain) {
+    func append(_ chain: Chain) {
         chain.colorIndex = nextColorIndex % Desk.channelColors.count
         nextColorIndex += 1
         graphRevision &+= 1
         chains.append(chain)
+        markDirty()
+    }
+
+    func appendSessionChain(_ chain: Chain) {
+        graphRevision &+= 1
+        chains.append(chain)
+    }
+
+    func clearAllChainsForSession() {
+        guard let handle else { return }
+        windows.closeAll()
+        for chain in chains {
+            chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
+            _ = si_engine_remove_chain(handle, chain.id)
+        }
+        chains.removeAll()
+        nextColorIndex = 0
+        graphRevision &+= 1
+        windows.registerCallback(handle)
     }
 
     private func freeRouting(stereo: Bool) -> (Int32, Int32) {
@@ -337,12 +378,22 @@ final class EngineController: ObservableObject {
         graphRevision &+= 1
         chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
+        markDirty()
+    }
+
+    func setChainColor(_ chain: Chain, index: Int) {
+        guard Desk.channelColors.indices.contains(index), index != chain.colorIndex else { return }
+        chain.colorIndex = index
+        markDirty()
     }
 
     func rename(_ chain: Chain, to name: String) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let handle, !title.isEmpty, title != chain.name else { return }
-        if si_engine_set_chain_name(handle, chain.id, title) { chain.name = title }
+        if si_engine_set_chain_name(handle, chain.id, title) {
+            chain.name = title
+            markDirty()
+        }
         else { error = "Could not rename the chain." }
     }
 
@@ -356,6 +407,7 @@ final class EngineController: ObservableObject {
         chain.input = input
         chain.output = output
         refreshSlots(chain)
+        markDirty()
     }
 
     func setParams(_ chain: Chain, trim: Float? = nil, mix: Float? = nil, inverted: Bool? = nil,
@@ -371,6 +423,7 @@ final class EngineController: ObservableObject {
         if let inverted { chain.inverted = inverted }
         if let bypassed { chain.bypassed = bypassed }
         if let muted { chain.muted = muted }
+        markDirty()
     }
 
     func resetChainPeak(chainId: Int32, mask: UInt32) {
@@ -390,6 +443,7 @@ final class EngineController: ObservableObject {
               si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
         refreshSlots(chain)
         windows.reconcile()
+        markDirty()
         return true
     }
 
@@ -406,6 +460,7 @@ final class EngineController: ObservableObject {
         refreshSlots(chain)
         if let old { previews.invalidate(old.instanceID) }
         previews.copy(source.slots[Int(from.index)], to: chain.slots[Int(to.index)])
+        markDirty()
         return true
     }
 
@@ -423,16 +478,17 @@ final class EngineController: ObservableObject {
         to.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         refreshSlots(to)
         copyPreviews(from, to)
+        markDirty()
         return true
     }
 
-    private func refreshSlots(_ chain: Chain) {
+    func refreshSlots(_ chain: Chain) {
         guard let handle else { return }
         let previous = chain.slots.map { $0?.instanceID }
         chain.slots = chain.slots.indices.map { index in
             var info = SISlotInfo()
             guard si_engine_get_slot_info(handle, chain.id, Int32(index), &info), info.occupied else { return nil }
-            return Slot(name: cString(info.plugin_name), format: formatName(cString(info.format)),
+            return Slot(pluginIdentifier: cString(info.plugin_identifier), name: cString(info.plugin_name), format: formatName(cString(info.format)),
                         bypassed: info.bypassed, instanceID: si_engine_get_slot_instance_id(handle, chain.id, Int32(index)),
                         latencySamples: info.latency_samples, latencyMs: info.latency_ms, hasEditor: info.has_editor)
         }
@@ -452,6 +508,7 @@ final class EngineController: ObservableObject {
         }
         if let old { previews.invalidate(old.instanceID) }
         refreshSlots(chain)
+        markDirty()
         return true
     }
 
@@ -469,6 +526,7 @@ final class EngineController: ObservableObject {
         refreshSlots(source)
         if source !== destination { refreshSlots(destination) }
         windows.reconcile()
+        markDirty()
         return true
     }
 
@@ -478,6 +536,7 @@ final class EngineController: ObservableObject {
         if si_engine_unload_plugin(handle, address.chain, address.index) {
             if let old = chain.slots[Int(address.index)] { previews.invalidate(old.instanceID) }
             refreshSlots(chain)
+            markDirty()
         }
         else { error = "Could not unload the plugin." }
     }
@@ -487,7 +546,7 @@ final class EngineController: ObservableObject {
         windows.close(chain: chain.id)
         for index in chain.slots.indices where chain.slots[index] != nil {
             if let old = chain.slots[index] { previews.invalidate(old.instanceID) }
-            _ = si_engine_unload_plugin(handle, chain.id, Int32(index))
+            if si_engine_unload_plugin(handle, chain.id, Int32(index)) { markDirty() }
         }
         refreshSlots(chain)
     }
@@ -502,7 +561,10 @@ final class EngineController: ObservableObject {
 
     func setSlotBypass(_ address: SlotAddress, chain: Chain, bypassed: Bool) {
         guard let handle else { return }
-        if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) { refreshSlots(chain) }
+        if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) {
+            refreshSlots(chain)
+            markDirty()
+        }
         else { error = "Could not change plugin bypass." }
     }
 

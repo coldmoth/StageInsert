@@ -486,6 +486,27 @@ bool EngineCore::reorderSlot(int id, int from, int to)
     return true;
 }
 
+bool EngineCore::getSlotState(int32_t id, int32_t index, juce::MemoryBlock& out, juce::String& error)
+{
+    std::lock_guard lock(controlMutex);
+    auto* slot = findSlot(id, index);
+    if (!slot) { error = "Invalid slot"; return false; }
+    try { slot->processor->getStateInformation(out); }
+    catch (...) { error = "Plugin state read failed"; return false; }
+    if (out.getSize() > 64u * 1024 * 1024) { error = "Plugin state too large"; return false; }
+    return true;
+}
+
+bool EngineCore::setSlotState(int32_t id, int32_t index, const void* data, size_t size, juce::String& error)
+{
+    std::lock_guard lock(controlMutex);
+    auto* slot = findSlot(id, index);
+    if (!slot || size > 64u * 1024 * 1024 || (!data && size)) { error = "Invalid slot or state"; return false; }
+    try { slot->processor->setStateInformation(data, static_cast<int>(size)); slot->latency = std::max(0, slot->processor->getLatencySamples()); }
+    catch (...) { error = "Plugin state restore failed"; return false; }
+    return true;
+}
+
 int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
 {
     juce::MemoryBlock state;
