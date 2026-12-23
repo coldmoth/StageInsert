@@ -6,36 +6,32 @@ import SwiftUI
 final class PluginWindowManager: NSObject, NSWindowDelegate {
     private enum ResizeState { case idle, applyingWindowSize, applyingEditorSize, closing }
 
-    private final class EditorHost: NSView {
-        private(set) var displayed = false
-
-        override func viewWillDraw() {
-            super.viewWillDraw()
-            displayed = true
-        }
-    }
-
+    @MainActor
     private final class Editor {
         var state = ResizeState.idle
         var address: SlotAddress
+        var closeFailsafe: DispatchWorkItem?
         var pendingClose = false
         var edges: Edge.Set = []
 
-        init(_ address: SlotAddress, _ panel: NSPanel, _ host: EditorHost, _ bar: NSHostingView<PluginEditorBar>) {
+        init(_ address: SlotAddress, _ panel: NSPanel, _ host: NSView, _ bar: NSHostingView<PluginEditorBar>) {
             self.address = address
             self.panel = panel
             self.host = host
             self.bar = bar
         }
 
+        var isCapturable: Bool {
+            panel.isVisible && host.bounds.width > 0 && host.bounds.height > 0 && !host.subviews.isEmpty
+        }
+
         let panel: NSPanel
-        let host: EditorHost
+        let host: NSView
         let bar: NSHostingView<PluginEditorBar>
     }
 
     private unowned let engine: EngineController
     private var editors: [UInt64: Editor] = [:]
-    var onBeforeCloseEditor: ((UInt64, NSView, @escaping () -> Void) -> Void)?
     private let barHeight: CGFloat = 28
 
     init(engine: EngineController) {
@@ -48,9 +44,9 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     }
 
     @objc private func willHidePanels(_ notification: Notification) {
-        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.host.displayed {
+        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.isCapturable {
             if notification.name == NSApplication.willHideNotification || editor.panel.hidesOnDeactivate {
-                onBeforeCloseEditor?(id, editor.host, {})
+                engine.previews.capture(id, host: editor.host)
             }
         }
     }
@@ -74,7 +70,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.level = .floating
 
         guard let content = panel.contentView else { return false }
-        let host = EditorHost()
+        let host = NSView()
         let bar = NSHostingView(rootView: editorBar(for: address, chain: chain, panel: panel))
         bar.sizingOptions = []
         for view in [host, bar] {
@@ -109,18 +105,25 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     }
 
     func captureVisibleEditors() {
-        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.panel.isVisible && editor.host.displayed {
-            onBeforeCloseEditor?(id, editor.host, {})
+        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.isCapturable {
+            engine.previews.capture(id, host: editor.host)
         }
     }
 
     private func scheduleInitialCapture(for id: UInt64) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard let self, let editor = self.editors[id],
-                  editor.state == .idle, !editor.pendingClose,
-                  editor.panel.isVisible, editor.host.displayed else { return }
-            self.onBeforeCloseEditor?(id, editor.host, {})
+        guard let editor = editors[id] else { return }
+        Task { @MainActor [weak self, weak editor] in
+            let opened = ContinuousClock.now
+            try? await Task.sleep(until: opened + .milliseconds(450))
+            if let self, let editor, self.editors[id] === editor,
+               editor.state == .idle, !editor.pendingClose, editor.isCapturable {
+                self.engine.previews.capture(id, host: editor.host)
+            }
+            try? await Task.sleep(until: opened + .milliseconds(1200))
+            guard let self, let editor, self.editors[id] === editor,
+                  editor.state == .idle, !editor.pendingClose, editor.isCapturable,
+                  self.engine.previews.image(id) == nil else { return }
+            self.engine.previews.capture(id, host: editor.host)
         }
     }
 
@@ -194,6 +197,10 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             pinned: !panel.hidesOnDeactivate)
     }
 
+    func closeInteractive(_ address: SlotAddress) {
+        editors.values.first { $0.address == address }?.panel.performClose(nil)
+    }
+
     func close(_ address: SlotAddress) { editors.values.first { $0.address == address }?.panel.close() }
     func close(chain: Int32) { editors.values.filter { $0.address.chain == chain }.forEach { $0.panel.close() } }
     func closeAll() {
@@ -204,21 +211,27 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         guard let panel = notification.object as? NSWindow,
               let (id, editor) = editors.first(where: { $0.value.panel === panel }),
-              editor.state == .idle, !editor.pendingClose, editor.host.displayed else { return }
-        onBeforeCloseEditor?(id, editor.host, {})
+              editor.state == .idle, !editor.pendingClose, editor.isCapturable else { return }
+        engine.previews.capture(id, host: editor.host)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let (id, editor) = editors.first(where: { $0.value.panel === sender }),
-              editor.host.displayed, let capture = onBeforeCloseEditor else { return true }
+              editor.isCapturable else { return true }
         guard !editor.pendingClose else { return false }
         editor.pendingClose = true
         let finish = { @MainActor [weak self, weak editor] in
             guard let editor, self?.editors[id] === editor, editor.pendingClose else { return }
+            editor.closeFailsafe?.cancel()
+            editor.closeFailsafe = nil
             editor.panel.close()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { finish() }
-        capture(id, editor.host) { DispatchQueue.main.async { finish() } }
+        let failsafe = DispatchWorkItem { finish() }
+        editor.closeFailsafe = failsafe
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: failsafe)
+        engine.previews.capture(id, host: editor.host, isClosing: true) {
+            DispatchQueue.main.async { finish() }
+        }
         return false
     }
 
@@ -226,8 +239,10 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         guard let panel = notification.object as? NSWindow,
               let (id, editor) = editors.first(where: { $0.value.panel === panel }), editor.state != .closing else { return }
         editor.state = .closing
+        editor.closeFailsafe?.cancel()
+        editor.closeFailsafe = nil
         if let handle = engine.handle {
-            if !editor.pendingClose, editor.host.displayed { onBeforeCloseEditor?(id, editor.host, {}) }
+            if !editor.pendingClose, editor.isCapturable { engine.previews.capture(id, host: editor.host) }
             si_engine_close_editor_by_instance(handle, id)
         }
         editors[id] = nil

@@ -273,6 +273,7 @@ struct ChainActionsMenu: View {
     @ObservedObject var chain: Chain
     let engine: EngineController
     @Binding var renameRequest: Int
+    @State private var hovered = false
 
     var body: some View {
         let hasPlugins = chain.slots.contains { $0 != nil }
@@ -309,7 +310,10 @@ struct ChainActionsMenu: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: 20)
+        .frame(width: 20, height: 20)
+        .background(hovered ? Desk.active : Color.clear)
+        .overlay(Rectangle().strokeBorder(hovered ? Desk.secondary : Color.clear, lineWidth: Desk.hairline))
+        .onHover { hovered = $0 }
         .help("Channel actions")
     }
 }

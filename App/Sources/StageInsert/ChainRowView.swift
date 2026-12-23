@@ -7,11 +7,12 @@ struct ChainRowView: View {
     let inputs: Int32
     let outputs: Int32
     let scrollInserts: Bool
-    @AppStorage("rack.showPreviews") private var previews = true
+    let rowHeight: CGFloat
     @State private var renameRequest = 0
     @State private var insertsDropTarget = false
 
     var body: some View {
+        let slotHeight = max(60, rowHeight - 24)
         HStack(spacing: 0) {
             VStack(spacing: 3) {
                 HStack(spacing: 3) {
@@ -28,19 +29,19 @@ struct ChainRowView: View {
             GeometryReader { proxy in
                 if scrollInserts {
                     ScrollView(.horizontal) {
-                        inserts.frame(width: max(464, proxy.size.width))
+                        inserts(height: slotHeight).frame(width: max(464, proxy.size.width))
                     }
                 } else {
-                    inserts
+                    inserts(height: slotHeight)
                 }
-            }.frame(height: previews ? 92 : 72)
+            }.frame(height: slotHeight)
             io(false)
             VStack(spacing: 8) {
                 ChainSwitchesView(chain: chain, engine: engine)
                 ChainLatencyView(chain: chain)
             }.padding(.horizontal, 6).frame(width: 150)
         }
-        .frame(height: previews ? 116 : 84)
+        .frame(height: rowHeight)
         .background(Desk.surface)
         .overlay(alignment: .leading) { chain.accent.frame(width: 4) }
         .overlay {
@@ -64,10 +65,10 @@ struct ChainRowView: View {
         }
     }
 
-    private var inserts: some View {
+    private func inserts(height: CGFloat) -> some View {
         HStack(spacing: 3) {
             ForEach(chain.slots.indices, id: \.self) { index in
-                PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: nil)
+                PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: nil, listSlotHeight: height)
                     .frame(minWidth: 0, maxWidth: .infinity)
             }
         }
@@ -84,6 +85,6 @@ struct ChainRowView: View {
             ChainLevelsView(chain: chain, engine: engine, compact: true, input: input).frame(height: 28)
         }
         .padding(.top, 10).padding(.horizontal, 6)
-        .frame(width: 184, height: previews ? 116 : 84, alignment: .top)
+        .frame(width: 184, height: rowHeight, alignment: .top)
     }
 }

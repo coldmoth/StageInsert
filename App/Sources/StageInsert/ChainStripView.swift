@@ -136,13 +136,16 @@ struct ChainRoutingView: View {
     let inputs: Int32
     let outputs: Int32
     var compact = false
+    @State private var hoveredMenu: String?
 
     var body: some View {
         HStack(spacing: 3) {
-            Button(chain.stereo ? "ST" : "MONO") {
+            Button {
                 let stereo = !chain.stereo
                 engine.route(chain, stereo: stereo, input: min(chain.input, maxStart(inputs, stereo)),
                              output: min(chain.output, maxStart(outputs, stereo)))
+            } label: {
+                Text(chain.stereo ? "ST" : "MONO").frame(width: 34)
             }
             .buttonStyle(DeskButton())
             .fixedSize()
@@ -174,11 +177,13 @@ struct ChainRoutingView: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(maxWidth: 51)
-        .padding(.horizontal, 4)
-        .frame(height: 24)
-        .background(Desk.control)
-        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+        .frame(width: compact ? 45 : 59, height: 24)
+        .background(hoveredMenu == label ? Desk.active : Desk.control)
+        .overlay(Rectangle().strokeBorder(hoveredMenu == label ? Desk.secondary : Desk.border, lineWidth: Desk.hairline))
+        .onHover { hovering in
+            if hovering { hoveredMenu = label }
+            else if hoveredMenu == label { hoveredMenu = nil }
+        }
         .disabled(!available)
         .help(available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device")
     }
@@ -424,14 +429,30 @@ private struct MuteDeskButton: ButtonStyle {
     let active: Bool
 
     func makeBody(configuration: Configuration) -> some View {
+        MuteDeskButtonBody(configuration: configuration, active: active)
+    }
+}
+
+private struct MuteDeskButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let active: Bool
+    @State private var hovered = false
+
+    private var background: Color {
+        if active { return hovered ? Desk.red : Desk.red.opacity(0.85) }
+        return configuration.isPressed ? Desk.active : hovered ? Desk.red.opacity(0.18) : Desk.control
+    }
+
+    var body: some View {
         configuration.label
             .font(Desk.label.monospacedDigit())
-            .foregroundStyle(active ? Color.white : Desk.red.opacity(0.9))
+            .foregroundStyle(active ? Color.white : hovered ? Desk.red : Desk.red.opacity(0.9))
             .padding(.horizontal, 7)
             .frame(minHeight: 24)
-            .background(active ? Desk.red.opacity(0.85) : (configuration.isPressed ? Desk.active : Desk.control))
-            .overlay(Rectangle().strokeBorder(active ? Desk.red : Desk.red.opacity(0.5), lineWidth: Desk.hairline))
+            .background(background)
+            .overlay(Rectangle().strokeBorder(active || hovered ? Desk.red : Desk.red.opacity(0.55), lineWidth: Desk.hairline))
             .contentShape(Rectangle())
+            .onHover { hovered = $0 }
     }
 }
 

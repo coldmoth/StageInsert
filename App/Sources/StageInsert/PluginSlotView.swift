@@ -6,16 +6,18 @@ struct PluginSlotView: View {
     @ObservedObject private var store: PluginPreviewStore
     let index: Int
     let stripWidth: CGFloat?
+    let listSlotHeight: CGFloat?
     @AppStorage("rack.showPreviews") private var previews = true
     @State private var cue: SlotCue?
     @State private var open = false
     @State private var hovered = false
 
-    init(chain: Chain, engine: EngineController, index: Int, stripWidth: CGFloat?) {
+    init(chain: Chain, engine: EngineController, index: Int, stripWidth: CGFloat?, listSlotHeight: CGFloat? = nil) {
         self.chain = chain
         self.engine = engine
         self.index = index
         self.stripWidth = stripWidth
+        self.listSlotHeight = listSlotHeight
         store = engine.previews
     }
 
@@ -25,7 +27,7 @@ struct PluginSlotView: View {
     private var image: CGImage? { previews ? slot.flatMap { store.image($0.instanceID) } : nil }
 
     private func height(_ image: CGImage?) -> CGFloat {
-        guard let width = stripWidth else { return previews ? 92 : 72 }
+        guard let width = stripWidth else { return listSlotHeight ?? 92 }
         guard image != nil else { return 28 }
         return width < 208 ? 68 : width < 288 ? 96 : width < 352 ? 116 : 132
     }
@@ -54,8 +56,8 @@ struct PluginSlotView: View {
                 if let cue { feedback(cue).allowsHitTesting(false) }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(open ? Desk.active : Desk.control)
-            .overlay(Rectangle().strokeBorder(open ? Desk.blue : Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false))
+            .background(open || hovered ? Desk.active : Desk.control)
+            .overlay(Rectangle().strokeBorder(open ? Desk.blue : hovered ? Desk.secondary : Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false))
         }
         .font(Desk.label.monospacedDigit())
         .frame(height: height(frame))
@@ -115,7 +117,7 @@ struct PluginSlotView: View {
                 }
                 .lineLimit(1)
                 .padding(.leading, 22)
-                .padding(.trailing, hovered ? 22 : 6)
+                .padding(.trailing, 22)
             } else {
                 VStack(spacing: 2) {
                     title.font(.system(size: 10, weight: .semibold))

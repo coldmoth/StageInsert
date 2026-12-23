@@ -7,13 +7,25 @@ enum RackLayout: String, CaseIterable {
 
 struct TopBarView: View {
     @ObservedObject var engine: EngineController
+    @ObservedObject private var previews: PluginPreviewStore
     private var prefs = RackPreferences()
     @State private var showDevice = false
+    @State private var scanningHovered = false
+    @State private var pluginsHovered = false
+
+    init(engine: EngineController) {
+        self.engine = engine
+        previews = engine.previews
+    }
 
     var body: some View {
         GeometryReader { proxy in
             toolbar(compact: proxy.size.width < 1140)
-        }.frame(height: 48)
+        }
+        .frame(height: 48)
+        .onChange(of: prefs.enhanced) { _, enhanced in
+            if enhanced { previews.resetGPURecommendation() }
+        }
     }
 
     private func toolbar(compact: Bool) -> some View {
@@ -38,31 +50,6 @@ struct TopBarView: View {
                 .fixedSize()
                 .help("Audio dropouts (XRUN) — click to reset")
             Spacer(minLength: 4)
-            if engine.scanning {
-                HStack(spacing: 4) {
-                    Button { engine.openPluginManager() } label: {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
-                            Text("Scanning \(engine.scanCompleted)/\(engine.scanTotal)")
-                                .font(Desk.number.monospacedDigit())
-                                .foregroundStyle(Desk.text)
-                                .fixedSize()
-                        }
-                        .padding(.horizontal, 7)
-                        .frame(minHeight: 24)
-                        .background(Desk.control)
-                        .overlay(Rectangle().strokeBorder(Desk.blue, lineWidth: Desk.hairline))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open Plugins & Scanner window")
-
-                    Button("Stop") { engine.stopScan() }
-                        .buttonStyle(DeskButton(signal: Desk.red))
-                        .fixedSize()
-                        .help("Stop plugin scan now — scanned plugins are kept")
-                }
-            }
             Picker("Layout", selection: prefs.$layout) {
                 ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -77,41 +64,31 @@ struct TopBarView: View {
                     Button("Reset All Peaks") { engine.resetAllPeaks() }
                 }.fixedSize()
             } else {
-                if prefs.layout == .strips {
-                    HStack(spacing: 5) {
-                        Text("WIDTH")
-                            .font(Desk.label)
-                            .foregroundStyle(Desk.secondary)
-                        ProFlatSlider(value: prefs.$width, range: 168...384, step: 2, defaultValue: 252)
-                            .frame(width: 96, height: 22)
-                            .help("Channel strip width — double-click or Option-click to reset")
-                    }
+                let list = prefs.layout == .list
+                HStack(spacing: 5) {
+                    Text("WIDTH")
+                        .font(Desk.label)
+                        .foregroundStyle(Desk.secondary)
+                    ProFlatSlider(value: list ? prefs.$listHeight : prefs.$width,
+                                  range: list ? 84...184 : 168...384,
+                                  step: list ? 4 : 2, defaultValue: list ? 116 : 252)
+                        .frame(width: 96, height: 22)
+                        .help(list ? "Channel row height — double-click or Option-click to reset" :
+                                     "Channel strip width — double-click or Option-click to reset")
                 }
                 Button("Previews") { prefs.previews.toggle() }
                     .buttonStyle(DeskButton(signal: prefs.previews ? Desk.blue : nil))
                     .fixedSize()
-                    .help("Toggle static plugin slot previews")
+                    .contextMenu {
+                        Toggle("GPU Plugin Snapshots (Metal / AUv3)", isOn: prefs.$enhanced)
+                        Button("Refresh Open Previews") { engine.captureOpenPreviews() }
+                    }
+                    .help(previews.gpuCaptureRecommended && !prefs.enhanced
+                          ? "Toggle static plugin slot previews — right-click for GPU snapshots"
+                          : "Toggle static plugin slot previews")
             }
-            if !engine.scanning {
-                Menu {
-                    Button("Scan New (Resume)") { engine.scan(rescanAll: false) }
-                    Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
-                    Divider()
-                    Button("Plugins & Scanner… (\(engine.plugins.count))") { engine.openPluginManager() }
-                } label: {
-                    Text(compact ? "Plugins" : "Plugins (\(engine.plugins.count))")
-                        .font(Desk.label.monospacedDigit())
-                        .foregroundStyle(Desk.text)
-                        .padding(.horizontal, 7)
-                        .frame(minHeight: 24)
-                        .background(Desk.control)
-                        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Scan new plugins, full rescan, or browse plugin library")
-            }
+            pluginTools(compact: compact)
+                .frame(width: 176, alignment: .leading)
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
                 .fixedSize()
@@ -121,6 +98,66 @@ struct TopBarView: View {
         .frame(height: 48)
         .background(Desk.surface)
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
+    }
+
+    @ViewBuilder private func pluginTools(compact: Bool) -> some View {
+        if engine.scanning {
+            HStack(spacing: 4) {
+                Button { engine.openPluginManager() } label: {
+                    PluginToolLabel(border: Desk.blue, hovered: scanningHovered) {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
+                            Text("Scanning \(engine.scanCompleted)/\(engine.scanTotal)")
+                                .font(Desk.number.monospacedDigit())
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .onHover { scanningHovered = $0 }
+                .onDisappear { scanningHovered = false }
+                .help("Open Plugins & Scanner window")
+
+                Button("Stop") { engine.stopScan() }
+                    .buttonStyle(DeskButton(signal: Desk.red))
+                    .fixedSize()
+                    .help("Stop plugin scan now — scanned plugins are kept")
+            }
+        } else {
+            Menu {
+                Button("Scan New (Resume)") { engine.scan(rescanAll: false) }
+                Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
+                Divider()
+                Button("Plugins & Scanner… (\(engine.plugins.count))") { engine.openPluginManager() }
+            } label: {
+                PluginToolLabel(border: Desk.border, hovered: pluginsHovered) {
+                    Text(compact ? "Plugins" : "Plugins (\(engine.plugins.count))")
+                        .font(Desk.label.monospacedDigit())
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .onHover { pluginsHovered = $0 }
+            .onDisappear { pluginsHovered = false }
+            .help("Scan new plugins, full rescan, or browse plugin library")
+        }
+    }
+}
+
+private struct PluginToolLabel<Content: View>: View {
+    let border: Color
+    let hovered: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .foregroundStyle(Desk.text)
+            .padding(.horizontal, 7)
+            .frame(minHeight: 24)
+            .background(hovered ? Desk.active : Desk.control)
+            .overlay(Rectangle().strokeBorder(hovered ? Desk.secondary : border, lineWidth: Desk.hairline))
+            .contentShape(Rectangle())
     }
 }
 

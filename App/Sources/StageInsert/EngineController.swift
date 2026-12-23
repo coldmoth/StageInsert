@@ -134,7 +134,6 @@ final class EngineController: ObservableObject {
             return
         }
         handle = engine
-        windows.onBeforeCloseEditor = previews.capture
         windows.registerCallback(engine)
         si_engine_load_cached_plugins(engine)
         si_engine_scan_apple_aus_fast(engine)
@@ -509,7 +508,7 @@ final class EngineController: ObservableObject {
 
     func toggleEditor(_ address: SlotAddress, chain: Chain) {
         if openEditors.contains(address) {
-            windows.close(address)
+            windows.closeInteractive(address)
         } else {
             openEditorIfAvailable(address, in: chain)
         }

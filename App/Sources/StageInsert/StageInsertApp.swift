@@ -73,21 +73,20 @@ private struct RackView: View {
                                 if let anchor { reader.scrollTo(anchor, anchor: .leading) }
                             }
                         } else {
+                            let rowHeight = CGFloat(prefs.listRowHeight)
                             ScrollView {
                                 LazyVStack(spacing: 3) {
                                     ForEach(engine.chains) { chain in
                                         ChainRowView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
-                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1226)
+                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1226,
+                                                     rowHeight: rowHeight)
                                             .id(chain.id)
                                     }
-                                    Button { engine.addChain() } label: {
-                                        Text("+ Chain").frame(maxWidth: .infinity).frame(height: 44)
-                                            .background(Desk.control).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
+                                    AddChainRow { engine.addChain() }
                                 }.padding(8)
                                 .frame(minHeight: proxy.size.height, alignment: .top)
                                 .background {
-                                    let occupiedHeight = CGFloat(engine.chains.count) * (prefs.previews ? 119 : 87) + 44
+                                    let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
                                     RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: proxy.size.width - 16, height: occupiedHeight)) {
                                         engine.addChain()
                                     }
@@ -117,8 +116,17 @@ private struct RackView: View {
     }
 }
 
+private struct AddChainRow: View {
+    let add: () -> Void
+
+    var body: some View {
+        AddChainCard(height: 44, width: nil, add: add)
+    }
+}
+
 private struct AddChainCard: View {
     let height: CGFloat
+    var width: CGFloat? = 136
     let add: () -> Void
     @State private var hovered = false
 
@@ -127,7 +135,8 @@ private struct AddChainCard: View {
             Label("Add Chain", systemImage: "plus")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(hovered ? Desk.text : Desk.secondary)
-                .frame(width: 136, height: height)
+                .frame(maxWidth: width ?? .infinity)
+                .frame(width: width, height: height)
                 .background(hovered ? Desk.surface : Color.clear)
                 .overlay {
                     Rectangle().inset(by: Desk.hairline / 2)

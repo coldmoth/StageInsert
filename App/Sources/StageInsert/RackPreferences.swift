@@ -2,9 +2,11 @@ import SwiftUI
 
 struct RackPreferences: DynamicProperty {
     @AppStorage("rack.stripWidth") var width = 252.0
+    @AppStorage("rack.listHeight") var listHeight = 116.0
     @AppStorage("rack.layout") var layout = RackLayout.strips
     @AppStorage("rack.showPreviews") var previews = true
     @AppStorage("rack.allowScreenCapturePreviews") var enhanced = false
+    var listRowHeight: Double { min(184, max(84, listHeight)) }
     var stripWidth: Double { min(384, max(168, width)) }
 }
 
@@ -12,16 +14,29 @@ struct WidthCommands: View {
     var shortcuts = true
     var prefs = RackPreferences()
 
+    private var list: Bool { prefs.layout == .list }
+
     var body: some View {
-        Menu("Channel Width") {
-            Button("Compact") { prefs.width = 176 }
-            Button("Standard") { prefs.width = 252 }
-            Button("Wide") { prefs.width = 336 }
+        Menu(list ? "Channel Row Height" : "Channel Width") {
+            Button("Compact") { setSize(strip: 176, row: 84) }
+            Button("Standard") { setSize(strip: 252, row: 116) }
+            Button("Wide") { setSize(strip: 336, row: 156) }
             Divider()
-            Button("Widen Strips") { prefs.width = min(384, prefs.stripWidth + 16) }.keyboardShortcut(shortcuts ? KeyboardShortcut("=") : nil)
-            Button("Narrow Strips") { prefs.width = max(168, prefs.stripWidth - 16) }.keyboardShortcut(shortcuts ? KeyboardShortcut("-") : nil)
-            Button("Reset Strip Width") { prefs.width = 252 }.keyboardShortcut(shortcuts ? KeyboardShortcut("0") : nil)
-        }.disabled(prefs.layout != .strips)
+            Button(list ? "Increase Row Height" : "Widen Strips") {
+                setSize(strip: min(384, prefs.stripWidth + 16), row: min(184, prefs.listRowHeight + 12))
+            }.keyboardShortcut(shortcuts ? KeyboardShortcut("=") : nil)
+            Button(list ? "Decrease Row Height" : "Narrow Strips") {
+                setSize(strip: max(168, prefs.stripWidth - 16), row: max(84, prefs.listRowHeight - 12))
+            }.keyboardShortcut(shortcuts ? KeyboardShortcut("-") : nil)
+            Button(list ? "Reset Row Height" : "Reset Strip Width") {
+                setSize(strip: 252, row: 116)
+            }.keyboardShortcut(shortcuts ? KeyboardShortcut("0") : nil)
+        }
+    }
+
+    private func setSize(strip: Double, row: Double) {
+        if list { prefs.listHeight = row }
+        else { prefs.width = strip }
     }
 }
 
@@ -43,7 +58,7 @@ struct RackCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .toolbar) {
-            WidthCommands().disabled(!focus.acceptsCommands)
+            WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
             Toggle("GPU Plugin Snapshots (Uses macOS Screen Permission)", isOn: prefs.$enhanced)

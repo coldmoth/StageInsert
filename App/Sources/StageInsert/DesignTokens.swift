@@ -35,14 +35,32 @@ struct DeskButton: ButtonStyle {
     var signal: Color? = nil
 
     func makeBody(configuration: Configuration) -> some View {
+        DeskButtonBody(configuration: configuration, signal: signal)
+    }
+}
+
+private struct DeskButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let signal: Color?
+    @State private var hovered = false
+
+    private var background: Color {
+        if let signal {
+            return configuration.isPressed ? signal.opacity(0.24) : hovered ? signal.opacity(0.16) : Desk.control
+        }
+        return configuration.isPressed || hovered ? Desk.active : Desk.control
+    }
+
+    var body: some View {
         configuration.label
             .font(Desk.label.monospacedDigit())
-            .foregroundStyle(signal ?? Desk.text)
+            .foregroundStyle(signal ?? (hovered ? Color.white : Desk.text))
             .padding(.horizontal, 7)
             .frame(minHeight: 24)
-            .background(configuration.isPressed ? Desk.active : Desk.control)
-            .overlay(Rectangle().strokeBorder(signal ?? Desk.border, lineWidth: Desk.hairline))
+            .background(background)
+            .overlay(Rectangle().strokeBorder(signal ?? (hovered ? Desk.secondary : Desk.border), lineWidth: Desk.hairline))
             .contentShape(Rectangle())
+            .onHover { hovered = $0 }
     }
 }
 

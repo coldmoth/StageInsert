@@ -9,9 +9,16 @@ final class PluginPreviewStore: ObservableObject {
     private var order: [UInt64] = []
     private var generations: [UInt64: UUID] = [:]
     private var bytes = 0
+    @Published private(set) var gpuCaptureRecommended = false
 
     private var enabled: Bool { UserDefaults.standard.object(forKey: "rack.showPreviews") as? Bool ?? true }
     private var enhanced: Bool { UserDefaults.standard.bool(forKey: "rack.allowScreenCapturePreviews") }
+
+    private var allowsGPU: Bool { enhanced || CGPreflightScreenCaptureAccess() }
+
+    func resetGPURecommendation() {
+        if gpuCaptureRecommended { gpuCaptureRecommended = false }
+    }
 
     func image(_ id: UInt64) -> CGImage? {
         guard let image = images[id] else { return nil }
@@ -41,10 +48,11 @@ final class PluginPreviewStore: ObservableObject {
         order.append(id)
         bytes += image.bytesPerRow * image.height
         while order.count > 128 || bytes > 32 * 1024 * 1024 { invalidate(order[0]) }
+        resetGPURecommendation()
         objectWillChange.send()
     }
 
-    func capture(_ id: UInt64, host: NSView, completion: @escaping () -> Void) {
+    func capture(_ id: UInt64, host: NSView, isClosing: Bool = false, completion: @escaping () -> Void = {}) {
         guard enabled, let panel = host.window, panel.isVisible, !host.isHiddenOrHasHiddenAncestor,
               !host.visibleRect.isEmpty, panel.windowNumber > 0 else { completion(); return }
         host.layoutSubtreeIfNeeded()
@@ -53,51 +61,91 @@ final class PluginPreviewStore: ObservableObject {
         guard rect.width > 0, rect.height > 0, pixels.width <= 8192, pixels.height <= 8192,
               pixels.width * pixels.height <= 12_000_000 else { completion(); return }
         host.displayIfNeeded()
-        let token = UUID()
-        generations[id] = token
-        let native = snapshot(host, rect)
-        let allowGPU = enhanced
+        generations[id] = nil
+        let deadline = ContinuousClock.now + .milliseconds(isClosing ? 450 : 1500)
+        if let frame = snapshot(host, rect) {
+            store(frame, id)
+            completion()
+            return
+        }
+
+        let allowGPU = allowsGPU
+        guard allowGPU else {
+            if !gpuCaptureRecommended { gpuCaptureRecommended = true }
+            completion()
+            return
+        }
+
         let number = panel.windowNumber
         let region = host.convert(rect, to: nil)
         let size = panel.frame.size
-        let deadline = ContinuousClock.now + .milliseconds(250)
-        if !allowGPU { completion() }
+        let token = UUID()
+        generations[id] = token
         Task { [weak panel] in
             defer {
                 if generations[id] == token { generations[id] = nil }
-                if allowGPU { completion() }
+                completion()
             }
-            var frame = await thumbnail(native)
-            if frame == nil, generations[id] == token, allowGPU, enabled, enhanced,
-               ContinuousClock.now < deadline, panel?.isVisible == true,
-               let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-               let window = content.windows.first(where: { $0.windowID == number }),
-               generations[id] == token, enabled, enhanced, ContinuousClock.now < deadline,
-               panel?.isVisible == true, panel?.frame.size == size, panel?.windowNumber == number {
-                let filter = SCContentFilter(desktopIndependentWindow: window)
-                let config = SCStreamConfiguration()
-                config.showsCursor = false
-                config.ignoreShadowsSingleWindow = true
-                config.sourceRect = CGRect(x: region.minX, y: size.height - region.maxY,
-                                           width: region.width, height: region.height)
-                let scale = min(512 / region.width, 288 / region.height)
-                config.width = max(1, Int(region.width * scale))
-                config.height = max(1, Int(region.height * scale))
-                let shot = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                if enabled && enhanced { frame = await thumbnail(shot) }
-            }
-            if generations[id] == token, let frame { store(frame, id) }
+            guard ContinuousClock.now < deadline, panel?.isVisible == true,
+                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let window = content.windows.first(where: { $0.windowID == number }),
+                  generations[id] == token, enabled, allowsGPU, ContinuousClock.now < deadline,
+                  panel?.isVisible == true, panel?.frame.size == size, panel?.windowNumber == number else { return }
+
+            let x = max(0, region.minX)
+            let y = max(0, size.height - region.maxY)
+            let source = CGRect(x: x, y: y, width: min(region.maxX, size.width) - x,
+                                height: min(region.height, size.height - y))
+            guard source.width > 0, source.height > 0 else { return }
+
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let config = SCStreamConfiguration()
+            config.showsCursor = false
+            config.ignoreShadowsSingleWindow = true
+            config.scalesToFit = true
+            config.sourceRect = source
+            let scale = min(512 / source.width, 288 / source.height)
+            config.width = max(1, Int(source.width * scale))
+            config.height = max(1, Int(source.height * scale))
+            let shot = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard ContinuousClock.now < deadline, let frame = await thumbnail(shot),
+                  generations[id] == token, enabled, allowsGPU, ContinuousClock.now < deadline else { return }
+            store(frame, id)
         }
     }
 
     private func snapshot(_ host: NSView, _ rect: CGRect) -> CGImage? {
-        if let bitmap = host.bitmapImageRepForCachingDisplay(in: rect) {
-            host.cacheDisplay(in: rect, to: bitmap)
-            if let image = bitmap.cgImage { return image }
+        if let frame = nativeFrame(host, rect) { return frame }
+        for subview in host.subviews {
+            if let frame = nativeFrame(subview, subview.bounds) { return frame }
+            for child in subview.subviews {
+                if let frame = nativeFrame(child, child.bounds) { return frame }
+            }
         }
-        guard let layer = host.layer, let context = Self.context(Int(rect.width), Int(rect.height)) else { return nil }
+        return nil
+    }
+
+    private func nativeFrame(_ view: NSView, _ rect: CGRect) -> CGImage? {
+        let pixels = view.convertToBacking(rect)
+        guard !view.isHiddenOrHasHiddenAncestor, rect.width > 0, rect.height > 0,
+              pixels.width <= 8192, pixels.height <= 8192, pixels.width * pixels.height <= 12_000_000 else { return nil }
+        if let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) {
+            view.cacheDisplay(in: rect, to: bitmap)
+            if let image = bitmap.cgImage, let frame = Self.process(image) { return frame }
+        }
+        guard let layer = view.layer else { return nil }
+        let scale = min(1, 512 / rect.width, 288 / rect.height)
+        let width = max(1, Int((rect.width * scale).rounded()))
+        let height = max(1, Int((rect.height * scale).rounded()))
+        guard let context = Self.context(width, height) else { return nil }
+        if layer.isGeometryFlipped {
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: CGFloat(width) / rect.width, y: -CGFloat(height) / rect.height)
+        } else {
+            context.scaleBy(x: CGFloat(width) / rect.width, y: CGFloat(height) / rect.height)
+        }
         layer.render(in: context)
-        return context.makeImage()
+        return context.makeImage().flatMap(Self.process)
     }
 
     private nonisolated static func context(_ width: Int, _ height: Int) -> CGContext? {
