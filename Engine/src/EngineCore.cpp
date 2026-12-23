@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <vector>
 
 namespace si
@@ -44,6 +45,24 @@ bool setLayout(juce::AudioProcessor& plugin, int width)
     }
     return plugin.setBusesLayout(layout);
 }
+
+std::shared_ptr<Slot> prepareSlot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String format,
+                                  juce::String identifier, int width, double rate, int blockSize,
+                                  juce::String& error)
+{
+    if (!setLayout(*plugin, width))
+    {
+        width = 3 - width;
+        if (!setLayout(*plugin, width))
+        {
+            error = "The plugin has no supported mono or stereo insert layout.";
+            return {};
+        }
+    }
+    auto slot = std::make_shared<Slot>(std::move(plugin), std::move(format), width, rate, blockSize);
+    slot->pluginIdentifier = std::move(identifier);
+    return slot;
+}
 }
 
 EngineCore::EngineCore()
@@ -53,7 +72,41 @@ EngineCore::EngineCore()
 
 EngineCore::~EngineCore()
 {
+    alive->store(false);
+    {
+        std::lock_guard lock(loaderMutex);
+        stopping = true;
+        loaderJobs.clear();
+    }
+    loaderReady.notify_one();
+    if (loader.joinable())
+    {
+        // JUCE can post AU cleanup to the main thread and wait for it from the
+        // loader. Keep dispatching during the join so cleanup can complete.
+        if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+            while (!loaderExited.wait(0))
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        loader.join();
+    }
     closeDevice();
+}
+
+void EngineCore::runPluginLoader()
+{
+    for (;;)
+    {
+        std::function<void()> job;
+        {
+            std::unique_lock lock(loaderMutex);
+            loaderReady.wait(lock, [this] { return stopping || !loaderJobs.empty(); });
+            if (stopping)
+                break;
+            job = std::move(loaderJobs.front());
+            loaderJobs.pop_front();
+        }
+        job();
+    }
+    loaderExited.signal();
 }
 
 juce::StringArray EngineCore::deviceNames()
@@ -430,6 +483,123 @@ bool EngineCore::loadPlugin(int32_t id, int index, const char* identifier, juce:
     return injectPlugin(id, index, std::move(plugin), error, description.pluginFormatName, juce::String::fromUTF8(identifier));
 }
 
+bool EngineCore::loadPluginAsync(int32_t id, int index, const char* identifier, LoadPluginCallback callback)
+{
+    std::optional<juce::PluginDescription> description;
+    juce::String pluginIdentifier;
+    double rate;
+    int size, width;
+    uint64_t expectedInstanceId = 0;
+    {
+        std::lock_guard lock(controlMutex);
+        const auto* chain = findChain(id);
+        if (!alive->load() || !chain || !validSlot(index) || !identifier || !*identifier || !callback)
+            return false;
+        pluginIdentifier = juce::String::fromUTF8(identifier);
+        description = plugins.findDescription(pluginIdentifier);
+        rate = sampleRate;
+        size = blockSize;
+        width = chain->width;
+        expectedInstanceId = chain->slots[index] ? chain->slots[index]->instanceID : 0;
+    }
+
+    if (!description || description->pluginFormatName != "AudioUnit")
+    {
+        return juce::MessageManager::callAsync(
+            [this, lifetime = alive, id, index, expectedInstanceId, identifier = std::move(pluginIdentifier),
+             known = description.has_value(), callback = std::move(callback)]
+            {
+                if (!lifetime->load())
+                    return;
+                juce::String error;
+                bool loaded = false;
+                try
+                {
+                    std::lock_guard lock(controlMutex);
+                    const auto* chain = findChain(id);
+                    const uint64_t currentId = (chain && chain->slots[index]) ? chain->slots[index]->instanceID : 0;
+                    if (!chain)
+                        error = "Channel was removed while loading plugin.";
+                    else if (currentId != expectedInstanceId)
+                        error = "Slot changed while loading plugin.";
+                    else if (known)
+                        loaded = loadPlugin(id, index, identifier.toRawUTF8(), error);
+                    else
+                        error = "Unknown plugin identifier.";
+                }
+                catch (...)
+                {
+                    error = "Plugin loading failed.";
+                }
+                callback(id, index, loaded ? 0 : -1, error);
+            });
+    }
+
+    {
+        std::lock_guard lock(loaderMutex);
+        if (stopping)
+            return false;
+        if (!loader.joinable())
+            loader = std::thread([this] { runPluginLoader(); });
+        loaderJobs.emplace_back(
+            [this, lifetime = alive, id, index, expectedInstanceId, rate, size, width,
+             description = std::move(*description), identifier = std::move(pluginIdentifier),
+             callback = std::move(callback)]
+            {
+                juce::String error;
+                std::shared_ptr<Slot> slot;
+                try
+                {
+                    if (auto plugin = plugins.createDirectAU(description, rate, size, error))
+                        slot = prepareSlot(std::move(plugin), description.pluginFormatName, identifier,
+                                           width, rate, size, error);
+                }
+                catch (...)
+                {
+                    error = "Plugin loading failed.";
+                }
+                if (!lifetime->load())
+                    return;
+
+                const bool posted = juce::MessageManager::callAsync(
+                    [this, lifetime, id, index, expectedInstanceId, rate, size, error = std::move(error),
+                     slot = std::move(slot), callback]() mutable
+                    {
+                        if (!lifetime->load())
+                            return;
+                        bool loaded = false;
+                        try
+                        {
+                            std::lock_guard lock(controlMutex);
+                            const auto* chain = findChain(id);
+                            const uint64_t currentId = (chain && chain->slots[index]) ? chain->slots[index]->instanceID : 0;
+                            if (!chain)
+                                error = "Channel was removed while loading plugin.";
+                            else if (currentId != expectedInstanceId)
+                                error = "Slot changed while loading plugin.";
+                            else if (slot)
+                            {
+                                if (sampleRate != rate || blockSize != size)
+                                    slot->prepare(sampleRate, blockSize);
+                                publishSlot(id, index, std::move(slot));
+                                error.clear();
+                                loaded = true;
+                            }
+                        }
+                        catch (...)
+                        {
+                            error = "Plugin loading failed.";
+                        }
+                        callback(id, index, loaded ? 0 : -1, error);
+                    });
+                if (!posted && lifetime->load())
+                    callback(id, index, -1, "Could not schedule plugin load completion.");
+            });
+    }
+    loaderReady.notify_one();
+    return true;
+}
+
 bool EngineCore::injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor> plugin,
                               juce::String& error, juce::String format, juce::String identifier)
 {
@@ -440,24 +610,21 @@ bool EngineCore::injectPlugin(int32_t id, int index, std::unique_ptr<juce::Audio
         error = "Invalid chain, slot, or processor.";
         return false;
     }
-    auto width = chain->width;
-    if (!setLayout(*plugin, width))
-    {
-        width = 3 - width;
-        if (!setLayout(*plugin, width))
-        {
-            error = "The plugin has no supported mono or stereo insert layout.";
-            return false;
-        }
-    }
-    auto slot = std::make_shared<Slot>(std::move(plugin), std::move(format), width, sampleRate, blockSize);
+    auto slot = prepareSlot(std::move(plugin), std::move(format), std::move(identifier),
+                            chain->width, sampleRate, blockSize, error);
+    if (!slot)
+        return false;
+    publishSlot(id, index, std::move(slot));
+    return true;
+}
+
+void EngineCore::publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot)
+{
     auto next = std::make_unique<AudioSnapshot>(graph.current());
-    slot->pluginIdentifier = std::move(identifier);
     if (auto* replaced = findSlot(id, index))
         replaced->closeEditor();
     findChainById(next->chains, id)->slots[index] = std::move(slot);
     graph.publish(std::move(next));
-    return true;
 }
 
 Slot* EngineCore::findInstance(uint64_t id) const

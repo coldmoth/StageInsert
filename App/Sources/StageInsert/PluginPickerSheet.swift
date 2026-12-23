@@ -166,12 +166,9 @@ struct PluginPickerSheet: View {
     }
 
     private func add(_ plugin: Plugin) {
-        guard let address, engine.load(plugin, into: address) else { return }
+        guard let address else { return }
+        engine.loadAsync(plugin, into: address, openEditor: true)
         dismiss()
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
-            engine.openEditorIfAvailable(address)
-        }
     }
 }
 

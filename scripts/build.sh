@@ -42,4 +42,9 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --deep --sign - "$bundle"
+identity="${STAGEINSERT_CODESIGN_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+    identity="$(security find-identity -v -p codesigning 2>/dev/null |
+        awk '/"StageInsert Local Dev"[[:space:]]*$/ && !found { print $2; found = 1 }')" || identity=""
+fi
+codesign --force --deep --sign "${identity:--}" "$bundle"

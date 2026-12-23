@@ -3,24 +3,23 @@ import CStageInsertEngine
 
 struct ChainRowView: View {
     @ObservedObject var chain: Chain
+    let position: Int
     let engine: EngineController
     let inputs: Int32
     let outputs: Int32
     let scrollInserts: Bool
     let rowHeight: CGFloat
     @State private var renameRequest = 0
+    @State private var isRenaming = false
     @State private var insertsDropTarget = false
 
     var body: some View {
         let slotHeight = max(60, rowHeight - 24)
         HStack(spacing: 0) {
             VStack(spacing: 3) {
-                HStack(spacing: 3) {
-                    ChannelColorPicker(chain: chain, engine: engine)
-                    Text(String(chain.id)).font(Desk.label.monospacedDigit())
-                    ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: 14)
-                    ChannelDeleteButton(chain: chain, engine: engine)
-                }
+                ChainHeaderView(chain: chain, position: position, engine: engine,
+                                renameRequest: renameRequest, isRenaming: $isRenaming,
+                                nameSize: 14)
                 ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: true)
                 ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest,
                                    isDropTarget: $insertsDropTarget, compact: true)
@@ -43,7 +42,12 @@ struct ChainRowView: View {
         }
         .frame(height: rowHeight)
         .background(Desk.surface)
-        .overlay(alignment: .leading) { chain.accent.frame(width: 4) }
+        .overlay(alignment: .leading) {
+            chain.accent.frame(width: 4)
+                .overlay {
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                }
+        }
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
@@ -62,6 +66,9 @@ struct ChainRowView: View {
             } else {
                 Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false)
             }
+        }
+        .overlay {
+            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical)
         }
     }
 

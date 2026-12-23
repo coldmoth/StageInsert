@@ -4,11 +4,13 @@ import SwiftUI
 
 struct ChainStripView: View {
     @ObservedObject var chain: Chain
+    let position: Int
     let engine: EngineController
     let inputs: Int32
     let outputs: Int32
 
     @State private var renameRequest = 0
+    @State private var isRenaming = false
     @State private var insertsDropTarget = false
     let height: CGFloat
     let width: CGFloat
@@ -39,12 +41,9 @@ struct ChainStripView: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            HStack(spacing: 3) {
-                ChannelColorPicker(chain: chain, engine: engine)
-                Text(String(chain.id)).font(Desk.label.monospacedDigit())
-                ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
-                ChannelDeleteButton(chain: chain, engine: engine)
-            }
+            ChainHeaderView(chain: chain, position: position, engine: engine,
+                            renameRequest: renameRequest, isRenaming: $isRenaming,
+                            nameSize: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
             ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: width < 208)
                 .frame(maxWidth: .infinity, alignment: .leading)
             DeskDivider()
@@ -76,7 +75,12 @@ struct ChainStripView: View {
         .padding(.horizontal, inset)
         .padding(.vertical, 9)
         .frame(width: width).frame(minHeight: height)
-        .overlay(alignment: .top) { chain.accent.frame(height: 4) }
+        .overlay(alignment: .top) {
+            chain.accent.frame(height: 4)
+                .overlay {
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                }
+        }
         .background(Desk.surface)
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
@@ -97,36 +101,93 @@ struct ChainStripView: View {
                 Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false)
             }
         }
+        .overlay {
+            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal)
+        }
+    }
+}
+
+struct ChainHeaderView: View {
+    @ObservedObject var chain: Chain
+    let position: Int
+    let engine: EngineController
+    let renameRequest: Int
+    @Binding var isRenaming: Bool
+    let nameSize: CGFloat
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ChannelColorPicker(chain: chain, engine: engine)
+            Text(String(position))
+                .font(Desk.label.monospacedDigit())
+                .frame(minHeight: 27)
+                .overlay {
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                }
+            ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
+                          isEditing: $isRenaming, size: nameSize)
+            ChannelDeleteButton(chain: chain, engine: engine)
+        }
     }
 }
 
 struct ChainNameView: View {
     @ObservedObject var chain: Chain
+    let position: Int
     let engine: EngineController
     let renameRequest: Int
-    var size: CGFloat = 13
+    @Binding var isEditing: Bool
+    let size: CGFloat
     @State private var draft = ""
-    @FocusState private var editing: Bool
+    @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField("Chain name", text: $draft)
-            .textFieldStyle(.plain)
-            .font(.system(size: size, weight: .semibold).monospacedDigit())
-            .lineLimit(1).truncationMode(.tail).frame(height: 19).help(chain.name)
-            .focused($editing)
-            .padding(4)
-            .background(Desk.control)
-            .overlay(Rectangle().strokeBorder(editing ? Desk.blue : Desk.border, lineWidth: Desk.hairline))
-            .onChange(of: renameRequest) { editing = true }
-            .onAppear { draft = chain.name }
-            .onChange(of: chain.name) { _, name in if !editing { draft = name } }
-            .onChange(of: editing) { _, focused in if !focused { commit() } }
-            .onSubmit { commit(); editing = false }
+        Group {
+            if isEditing {
+                TextField("Chain name", text: $draft)
+                    .textFieldStyle(.plain)
+                    .focused($isFocused)
+                    .onAppear { isFocused = true }
+                    .onSubmit { finishEditing(commit: true) }
+                    .onExitCommand { finishEditing(commit: false) }
+            } else {
+                Text(chain.name)
+                    .accessibilityAction(named: Text("Rename Channel"), beginEditing)
+            }
+        }
+        .font(.system(size: size, weight: .semibold).monospacedDigit())
+        .lineLimit(1).truncationMode(.tail).frame(height: 19)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(4)
+        .background(Desk.control)
+        .overlay {
+            Rectangle().strokeBorder(isEditing ? Desk.blue : Desk.border, lineWidth: Desk.hairline)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            if !isEditing {
+                ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: true,
+                                       onDoubleClick: beginEditing)
+            }
+        }
+        .help(chain.name)
+        .onChange(of: renameRequest) { beginEditing() }
+        .onChange(of: isFocused) { _, focused in
+            if !focused { finishEditing(commit: true) }
+        }
     }
 
-    private func commit() {
-        engine.rename(chain, to: draft)
+    private func beginEditing() {
+        guard !isEditing else { return }
         draft = chain.name
+        isEditing = true
+    }
+
+    private func finishEditing(commit: Bool) {
+        guard isEditing else { return }
+        isEditing = false
+        isFocused = false
+        if commit { engine.rename(chain, to: draft) }
     }
 }
 

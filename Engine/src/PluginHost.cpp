@@ -2,6 +2,34 @@
 
 namespace si
 {
+#if JUCE_PLUGINHOST_AU
+class DirectAudioUnitFormat final : public juce::AudioUnitPluginFormat
+{
+public:
+    std::unique_ptr<juce::AudioPluginInstance> createDirect(const juce::PluginDescription& description,
+                                                          double rate, int blockSize, juce::String& error)
+    {
+        // The AU override is private. A pointer to the protected base virtual
+        // dispatches to it on this thread without JUCE's message-thread hop.
+        struct FormatAccess : juce::AudioPluginFormat
+        {
+            using juce::AudioPluginFormat::createPluginInstance;
+        };
+        juce::WaitableEvent finished;
+        std::unique_ptr<juce::AudioPluginInstance> plugin;
+        (this->*&FormatAccess::createPluginInstance)(description, rate, blockSize,
+            [&](std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& message)
+            {
+                plugin = std::move(instance);
+                error = message;
+                finished.signal();
+            });
+        finished.wait();
+        return plugin;
+    }
+};
+#endif
+
 namespace
 {
 juce::File pluginDataDirectoryOverride()
@@ -58,7 +86,14 @@ bool writeEntries(const juce::File& destination, const juce::StringArray& entrie
 PluginHost::PluginHost()
     : dataDirectoryOverride(pluginDataDirectoryOverride())
 {
-    juce::addDefaultFormatsToManager(formats);
+#if JUCE_PLUGINHOST_AU
+    auto au = std::make_unique<DirectAudioUnitFormat>();
+    directAUFormat = au.get();
+    formats.addFormat(std::move(au));
+#endif
+#if JUCE_PLUGINHOST_VST3
+    formats.addFormat(std::make_unique<juce::VST3PluginFormat>());
+#endif
 }
 
 juce::File PluginHost::cacheFile() const
@@ -214,15 +249,34 @@ int PluginHost::scanFormats(bool includeAU, bool includeVST3, bool appleOnly)
     return count();
 }
 
+std::optional<juce::PluginDescription> PluginHost::findDescription(const juce::String& identifier) const
+{
+    if (const auto description = known.getTypeForIdentifierString(identifier))
+        return *description;
+    return std::nullopt;
+}
+
 std::unique_ptr<juce::AudioPluginInstance> PluginHost::create(const juce::String& identifier, double rate,
                                                              int blockSize, juce::String& error)
 {
-    auto description = known.getTypeForIdentifierString(identifier);
+    auto description = findDescription(identifier);
     if (!description)
     {
         error = "Unknown plugin identifier.";
         return {};
     }
     return formats.createPluginInstance(*description, rate, blockSize, error);
+}
+
+std::unique_ptr<juce::AudioPluginInstance> PluginHost::createDirectAU(
+    [[maybe_unused]] const juce::PluginDescription& description, [[maybe_unused]] double rate,
+    [[maybe_unused]] int blockSize, juce::String& error) const
+{
+#if JUCE_PLUGINHOST_AU
+    if (directAUFormat)
+        return directAUFormat->createDirect(description, rate, blockSize, error);
+#endif
+    error = "AudioUnit hosting is unavailable.";
+    return {};
 }
 }

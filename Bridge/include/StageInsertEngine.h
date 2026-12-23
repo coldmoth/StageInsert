@@ -105,6 +105,14 @@ bool si_engine_set_chain_name(SIEngine* engine, int32_t chain_id, const char* na
 /* Returns zero on success. A supplied error buffer is always NUL terminated. */
 int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index, const char* plugin_identifier,
                               char* err_buf, int32_t err_buf_size);
+/* Called on the macOS main/message thread. Result is zero on success.
+   The error string is valid only for the duration of the callback. */
+typedef void (*SILoadPluginCallback)(void* context, int32_t chain_id, int32_t slot_index,
+                                     int32_t result, const char* error_message);
+/* Returns true when accepted. Completion is delivered once unless the engine is destroyed first.
+   Unknown plugins report an asynchronous error. Invalid arguments return false without a callback. */
+bool si_engine_load_plugin_async(SIEngine* engine, int32_t chain_id, int32_t slot_index,
+                                 const char* plugin_identifier, SILoadPluginCallback callback, void* context);
 bool si_engine_move_slot(SIEngine* engine, int32_t from_chain_id, int32_t from_slot_index, int32_t to_chain_id, int32_t to_slot_index);
 bool si_engine_unload_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index);
 bool si_engine_set_slot_bypass(SIEngine* engine, int32_t chain_id, int32_t slot_index, bool bypassed);

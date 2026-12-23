@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftUI
 
 struct RackPreferences: DynamicProperty {
@@ -37,6 +38,28 @@ struct WidthCommands: View {
     private func setSize(strip: Double, row: Double) {
         if list { prefs.listHeight = row }
         else { prefs.width = strip }
+    }
+}
+
+struct PreviewCommands: View {
+    let engine: EngineController
+    @ObservedObject private var previews: PluginPreviewStore
+    private var prefs = RackPreferences()
+
+    init(engine: EngineController) {
+        self.engine = engine
+        previews = engine.previews
+    }
+
+    var body: some View {
+        Toggle("GPU Plugin Snapshots", isOn: prefs.$enhanced)
+        if !CGPreflightScreenCaptureAccess() || previews.screenCapturePermissionMissing {
+            Button("Grant Screen Recording Permission…") {
+                previews.requestScreenCapturePermission()
+                previews.openScreenRecordingSettings()
+            }
+        }
+        Button("Refresh Open Previews") { engine.captureOpenPreviews() }
     }
 }
 
@@ -84,7 +107,7 @@ struct RackCommands: Commands {
             WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
-            Toggle("GPU Plugin Snapshots (Uses macOS Screen Permission)", isOn: prefs.$enhanced)
+            PreviewCommands(engine: engine)
             Divider()
             Button("Reset All Peaks") { engine.resetAllPeaks() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])

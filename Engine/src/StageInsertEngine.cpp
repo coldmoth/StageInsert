@@ -217,6 +217,23 @@ int32_t si_engine_load_plugin(SIEngine* engine, int32_t id, int32_t index, const
     }
 }
 
+bool si_engine_load_plugin_async(SIEngine* engine, int32_t id, int32_t index, const char* identifier,
+                                 SILoadPluginCallback callback, void* context)
+{
+    try
+    {
+        return engine && callback && engine->core.loadPluginAsync(id, index, identifier,
+            [callback, context](int32_t chain, int32_t slot, int32_t result, const juce::String& error)
+            {
+                callback(context, chain, slot, result, error.toRawUTF8());
+            });
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 bool si_engine_unload_plugin(SIEngine* engine, int32_t id, int32_t index)
 {
     return withEngine(engine, [&](auto& core) { return core.unloadPlugin(id, index); });

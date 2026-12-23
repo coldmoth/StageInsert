@@ -74,8 +74,8 @@ private struct RackView: View {
                             let height = max(604, proxy.size.height - 20)
                             ScrollView([.horizontal, .vertical]) {
                                 LazyHStack(alignment: .top, spacing: 5) {
-                                    ForEach(engine.chains) { chain in
-                                        ChainStripView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
+                                    ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
+                                        ChainStripView(chain: chain, position: index + 1, engine: engine, inputs: engine.audio.input_channels,
                                                        outputs: engine.audio.output_channels, height: height, width: prefs.stripWidth)
                                             .id(chain.id)
                                     }
@@ -99,8 +99,8 @@ private struct RackView: View {
                             let rowHeight = CGFloat(prefs.listRowHeight)
                             ScrollView {
                                 LazyVStack(spacing: 3) {
-                                    ForEach(engine.chains) { chain in
-                                        ChainRowView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
+                                    ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
+                                        ChainRowView(chain: chain, position: index + 1, engine: engine, inputs: engine.audio.input_channels,
                                                      outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1226,
                                                      rowHeight: rowHeight)
                                             .id(chain.id)

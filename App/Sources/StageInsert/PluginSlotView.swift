@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PluginSlotView: View {
     @ObservedObject var chain: Chain
-    let engine: EngineController
+    @ObservedObject var engine: EngineController
     @ObservedObject private var store: PluginPreviewStore
     let index: Int
     let stripWidth: CGFloat?
@@ -39,30 +39,58 @@ struct PluginSlotView: View {
     }
 
     var body: some View {
+        let loadingName = engine.loadingSlots[address]
         let frame = image
         GeometryReader { proxy in
             ZStack {
-                if let slot {
-                    content(slot, frame, proxy.size.width)
+                if let loadingName {
+                    loadingIndicator(loadingName)
                 } else {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Desk.muted)
+                    if let slot {
+                        content(slot, frame, proxy.size.width)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Desk.muted)
+                    }
+                    PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
+                        .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
+                        .help(slotTooltip(slot))
+                    if let slot { controls(slot, hasPreview: frame != nil) }
+                    if let cue { feedback(cue).allowsHitTesting(false) }
                 }
-                PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
-                    .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
-                    .help(slotTooltip(slot))
-                if let slot { controls(slot, hasPreview: frame != nil) }
-                if let cue { feedback(cue).allowsHitTesting(false) }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(open || hovered ? Desk.active : Desk.control)
-            .overlay(Rectangle().strokeBorder(open ? Desk.blue : hovered ? Desk.secondary : Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false))
+            .background(loadingName == nil && (open || hovered) ? Desk.active : Desk.control)
+            .overlay {
+                Rectangle()
+                    .strokeBorder(loadingName != nil || open ? Desk.blue : hovered ? Desk.secondary : Desk.border,
+                                  lineWidth: Desk.hairline)
+                    .allowsHitTesting(false)
+            }
         }
         .font(Desk.label.monospacedDigit())
         .frame(height: height(frame))
         .onReceive(engine.$openEditors) { open = $0.contains(address) }
+        .onChange(of: loadingName) { _, name in
+            if name != nil { cue = nil }
+        }
         .onHover { hovered = $0 }
+    }
+
+    private func loadingIndicator(_ name: String) -> some View {
+        let layout = list ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 5))
+        return layout {
+            ProgressView().controlSize(.mini)
+            Text(name)
+                .foregroundStyle(Desk.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 4)
+        .help("Loading \(name)…")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading \(name)…")
     }
 
     private func previewBackdrop(_ frame: CGImage, slot: Slot) -> some View {

@@ -279,17 +279,6 @@ struct ChainActionsMenu: View {
         let hasPlugins = chain.slots.contains { $0 != nil }
         Menu {
             Button("Rename…") { renameRequest += 1 }
-            Menu("Channel Color") {
-                Picker("Channel Color", selection: $chain.colorIndex) {
-                    ForEach(Desk.channelColors.indices, id: \.self) { i in
-                        Label {
-                            Text(Desk.channelColors[i].0)
-                        } icon: {
-                            Image(systemName: "circle.fill").foregroundStyle(Desk.channelColors[i].1)
-                        }.tag(i)
-                    }
-                }.pickerStyle(.inline).labelsHidden()
-            }
             Divider()
             Button("Duplicate Channel") { engine.duplicateChain(chain) }
             Button("Clear Inserts…") {

@@ -114,16 +114,14 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         guard let editor = editors[id] else { return }
         Task { @MainActor [weak self, weak editor] in
             let opened = ContinuousClock.now
-            try? await Task.sleep(until: opened + .milliseconds(450))
-            if let self, let editor, self.editors[id] === editor,
-               editor.state == .idle, !editor.pendingClose, editor.isCapturable {
+            for delay in [500, 1600, 3200] {
+                try? await Task.sleep(until: opened + .milliseconds(delay))
+                guard !Task.isCancelled, let self, let editor, self.editors[id] === editor,
+                      !editor.pendingClose else { return }
+                if delay != 500, self.engine.previews.image(id) != nil { return }
+                guard editor.state == .idle, editor.isCapturable else { continue }
                 self.engine.previews.capture(id, host: editor.host)
             }
-            try? await Task.sleep(until: opened + .milliseconds(1200))
-            guard let self, let editor, self.editors[id] === editor,
-                  editor.state == .idle, !editor.pendingClose, editor.isCapturable,
-                  self.engine.previews.image(id) == nil else { return }
-            self.engine.previews.capture(id, host: editor.host)
         }
     }
 
@@ -228,7 +226,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         }
         let failsafe = DispatchWorkItem { finish() }
         editor.closeFailsafe = failsafe
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: failsafe)
+        let closeDelay = engine.previews.image(id) == nil ? 1500 : 450
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(closeDelay), execute: failsafe)
         engine.previews.capture(id, host: editor.host, isClosing: true) {
             DispatchQueue.main.async { finish() }
         }

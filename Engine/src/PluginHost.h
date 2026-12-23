@@ -1,9 +1,12 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <optional>
 
 namespace si
 {
+class DirectAudioUnitFormat;
+
 class PluginHost
 {
 public:
@@ -19,7 +22,10 @@ public:
     bool contains(const juce::String& id) const { return known.getTypeForIdentifierString(id) != nullptr; }
     int count() const { return known.getNumTypes(); }
     juce::Array<juce::PluginDescription> descriptions() const { return known.getTypes(); }
+    std::optional<juce::PluginDescription> findDescription(const juce::String& identifier) const;
     std::unique_ptr<juce::AudioPluginInstance> create(const juce::String&, double, int, juce::String& error);
+    std::unique_ptr<juce::AudioPluginInstance> createDirectAU(const juce::PluginDescription&, double, int,
+                                                            juce::String& error) const;
 
 private:
     int scanFormats(bool includeAU, bool includeVST3, bool appleOnly);
@@ -29,6 +35,7 @@ private:
 
     const juce::File dataDirectoryOverride;
     juce::AudioPluginFormatManager formats;
+    DirectAudioUnitFormat* directAUFormat = nullptr;
     juce::KnownPluginList known;
 };
 }

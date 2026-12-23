@@ -558,6 +558,84 @@ void appleAU()
     std::cout << "Apple Audio Unit: " << core.findSlot(id, 0)->name << '\n';
 }
 
+void asyncAppleAU()
+{
+    struct Completion
+    {
+        int calls = 0;
+        bool onMainThread = false;
+        int32_t chain = -1, slot = -1, result = -1;
+        juce::String error;
+    };
+    Completion success, removed, unknown, cancelled;
+    const auto callback = [](void* context, int32_t chain, int32_t slot, int32_t result, const char* error)
+    {
+        auto& completion = *static_cast<Completion*>(context);
+        ++completion.calls;
+        completion.onMainThread = juce::MessageManager::getInstance()->isThisTheMessageThread();
+        completion.chain = chain;
+        completion.slot = slot;
+        completion.result = result;
+        completion.error = juce::String::fromUTF8(error);
+    };
+
+    std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
+    require(engine && si_engine_scan_apple_aus_fast(engine.get()) > 0, "Discover built-in Audio Units");
+    juce::String identifier;
+    for (const auto& description : engine->core.plugins.descriptions())
+        if (description.fileOrIdentifier.endsWith(",lmtr,appl"))
+            identifier = description.createIdentifierString();
+    require(identifier.isNotEmpty(), "Discover Apple's AUPeakLimiter");
+
+    const auto id = si_engine_add_chain(engine.get(), "Async Apple AU", true, 0, 0);
+    const auto removedId = si_engine_add_chain(engine.get(), "Removed during load", true, 0, 0);
+    require(!si_engine_load_plugin_async(engine.get(), id, 0, nullptr, callback, &success)
+            && !si_engine_load_plugin_async(engine.get(), id, -1, identifier.toRawUTF8(), callback, &success)
+            && !si_engine_load_plugin_async(engine.get(), id, 0, identifier.toRawUTF8(), nullptr, nullptr),
+            "Reject invalid async load arguments");
+    require(si_engine_load_plugin_async(engine.get(), id, 0, identifier.toRawUTF8(), callback, &success)
+            && si_engine_load_plugin_async(engine.get(), removedId, 0, identifier.toRawUTF8(), callback, &removed)
+            && si_engine_load_plugin_async(engine.get(), id, 1, "unknown", callback, &unknown),
+            "Accept async load requests");
+    require(success.calls == 0 && removed.calls == 0 && unknown.calls == 0, "Completion must be deferred");
+    require(si_engine_remove_chain(engine.get(), removedId), "Remove chain while loading");
+
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+    while ((!success.calls || !removed.calls || !unknown.calls)
+           && juce::Time::getMillisecondCounterHiRes() < deadline)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+
+    require(success.calls == 1 && success.onMainThread && success.chain == id && success.slot == 0
+            && success.result == 0 && success.error.isEmpty(), "AudioUnit success on the message thread");
+    require(removed.calls == 1 && removed.onMainThread && removed.chain == removedId && removed.result == -1
+            && removed.error == "Channel was removed while loading plugin.", "Removed chain completion");
+    require(unknown.calls == 1 && unknown.onMainThread && unknown.chain == id && unknown.slot == 1
+            && unknown.result == -1 && unknown.error == "Unknown plugin identifier.", "Unknown plugin completion");
+    SISlotInfo info{};
+    require(si_engine_get_slot_info(engine.get(), id, 0, &info) && info.occupied
+            && identifier == juce::String(info.plugin_identifier), "Async AudioUnit occupies the requested slot");
+    Signal signal;
+    bool audible = false;
+    for (int b = 0; b < 4; ++b)
+    {
+        signal.sine(b * block);
+        signal.process(engine->core);
+        for (const auto sample : signal.outputs[0])
+        {
+            require(std::isfinite(sample), "Async AudioUnit output must be finite");
+            audible |= std::abs(sample) > 0.001f;
+        }
+    }
+    require(audible, "Async AudioUnit must pass audio");
+    require(si_engine_load_plugin_async(engine.get(), id, 1, identifier.toRawUTF8(), callback, &cancelled),
+            "Accept AudioUnit load before shutdown");
+    require(si_engine_load_plugin_async(engine.get(), id, 1, "unknown", callback, &cancelled),
+            "Post a completion before shutdown");
+    engine.reset();
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    require(cancelled.calls == 0, "Engine destruction suppresses pending completions");
+}
+
 void moveSlots()
 {
     si::EngineCore core;
@@ -750,6 +828,7 @@ int main()
     test("Output safety", sanitize);
     test("Routing and summing", routing);
     test("Apple Audio Unit", appleAU);
+    test("Async Apple Audio Unit", asyncAppleAU);
     test("C ABI", bridge);
     test("Device capabilities", deviceCapabilities);
     test("Scanner manifest and blacklist", scannerManifestAndBlacklist);

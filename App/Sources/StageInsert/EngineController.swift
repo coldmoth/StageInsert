@@ -38,6 +38,24 @@ struct SlotAddress: Hashable, Identifiable {
     let index: Int32
 }
 
+private final class AsyncLoadBox {
+    weak var engine: EngineController?
+    let address: SlotAddress
+    let pluginName: String
+    let oldInstanceID: UInt64?
+    let openEditor: Bool
+    let token = UUID()
+
+    init(engine: EngineController, address: SlotAddress, pluginName: String,
+         oldInstanceID: UInt64?, openEditor: Bool) {
+        self.engine = engine
+        self.address = address
+        self.pluginName = pluginName
+        self.oldInstanceID = oldInstanceID
+        self.openEditor = openEditor
+    }
+}
+
 struct Slot {
     let pluginIdentifier: String
     let name: String
@@ -121,6 +139,9 @@ final class EngineController: ObservableObject {
     @Published private(set) var scanStatus = ""
     @Published private(set) var blacklistedCount: Int32 = 0
     @Published private(set) var openEditors: Set<SlotAddress> = []
+    @Published private(set) var loadingSlots: [SlotAddress: String] = [:]
+    private var activeLoadTokens: [SlotAddress: UUID] = [:]
+    private var pendingLoadContexts: [UUID: UnsafeMutableRawPointer] = [:]
     @Published var sessionURL: URL?
     @Published var isDirty = false
     @Published var recentSessionURLs: [URL] = []
@@ -181,8 +202,15 @@ final class EngineController: ObservableObject {
         }
         finishScan()
         windows.closeAll()
+        activeLoadTokens.removeAll()
+        loadingSlots.removeAll()
         if let handle { si_engine_destroy(handle) }
         handle = nil
+        // The engine suppresses pending callbacks when it is destroyed.
+        for context in pendingLoadContexts.values {
+            Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
+        }
+        pendingLoadContexts.removeAll()
     }
 
     private func poll() {
@@ -282,7 +310,15 @@ final class EngineController: ObservableObject {
 
     func addChain(named name: String? = nil, stereo: Bool = false) {
         guard let handle else { return }
-        let title = name ?? "Insert \(chains.count + 1)"
+        let title: String
+        if let name {
+            title = name
+        } else {
+            let names = Set(chains.map(\.name))
+            var number = 1
+            while names.contains("Insert \(number)") { number += 1 }
+            title = "Insert \(number)"
+        }
         let (input, output) = freeRouting(stereo: stereo)
         let id = si_engine_add_chain(handle, title, stereo, input, output)
         guard id > 0 else { error = "Could not add the chain."; return }
@@ -308,6 +344,8 @@ final class EngineController: ObservableObject {
 
     func clearAllChainsForSession() {
         guard let handle else { return }
+        activeLoadTokens.removeAll()
+        loadingSlots.removeAll()
         windows.closeAll()
         for chain in chains {
             chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
@@ -375,10 +413,30 @@ final class EngineController: ObservableObject {
         guard let handle else { return }
         windows.close(chain: chain.id)
         guard si_engine_remove_chain(handle, chain.id) else { error = "Could not delete the chain."; return }
+        activeLoadTokens = activeLoadTokens.filter { $0.key.chain != chain.id }
+        loadingSlots = loadingSlots.filter { $0.key.chain != chain.id }
         graphRevision &+= 1
         chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
         markDirty()
+    }
+
+    func moveChain(sourceID: Int32, targetID: Int32, insertAfter: Bool) -> Bool {
+        guard sourceID != targetID,
+              let sourceIndex = chains.firstIndex(where: { $0.id == sourceID }),
+              let targetIndex = chains.firstIndex(where: { $0.id == targetID }) else { return false }
+
+        let insertionIndex = targetIndex + (insertAfter ? 1 : 0)
+        let destination = insertionIndex - (sourceIndex < insertionIndex ? 1 : 0)
+        guard sourceIndex != destination else { return true }
+
+        var reordered = chains
+        let source = reordered.remove(at: sourceIndex)
+        reordered.insert(source, at: destination)
+        graphRevision &+= 1
+        chains = reordered
+        markDirty()
+        return true
     }
 
     func setChainColor(_ chain: Chain, index: Int) {
@@ -439,7 +497,9 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func reorderSlot(from: SlotAddress, to: SlotAddress) -> Bool {
+        let affectedIndices = min(from.index, to.index)...max(from.index, to.index)
         guard let handle, from.chain == to.chain, let chain = chains.first(where: { $0.id == from.chain }),
+              !loadingSlots.keys.contains(where: { $0.chain == from.chain && affectedIndices.contains($0.index) }),
               si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
         refreshSlots(chain)
         windows.reconcile()
@@ -449,7 +509,8 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func copySlot(from: SlotAddress, to: SlotAddress, allowOverwrite: Bool) -> Bool {
-        guard let handle, from != to, let chain = chains.first(where: { $0.id == to.chain }) else { return false }
+        guard let handle, from != to, loadingSlots[from] == nil, loadingSlots[to] == nil,
+              let chain = chains.first(where: { $0.id == to.chain }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
         guard let source = chains.first(where: { $0.id == from.chain }),
               source.slots.indices.contains(Int(from.index)), chain.slots.indices.contains(Int(to.index)) else { return false }
@@ -470,7 +531,8 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func copyChainSlots(from: Chain, to: Chain, replaceExisting: Bool) -> Bool {
-        guard let handle, from !== to else { return false }
+        guard let handle, from !== to,
+              !loadingSlots.keys.contains(where: { $0.chain == from.id || $0.chain == to.id }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
         if replaceExisting { windows.close(chain: to.id) }
         guard si_engine_copy_chain_slots(handle, from.id, to.id, replaceExisting, &message, 512) == 0
@@ -512,8 +574,56 @@ final class EngineController: ObservableObject {
         return true
     }
 
+    func loadAsync(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool = true) {
+        guard let handle, loadingSlots[address] == nil,
+              let chain = chains.first(where: { $0.id == address.chain }),
+              chain.slots.indices.contains(Int(address.index)) else { return }
+
+        let oldInstanceID = chain.slots[Int(address.index)]?.instanceID
+        if oldInstanceID != nil { windows.close(address) }
+        let box = AsyncLoadBox(engine: self, address: address, pluginName: plugin.name,
+                               oldInstanceID: oldInstanceID, openEditor: openEditor)
+        let context = Unmanaged.passRetained(box).toOpaque()
+        activeLoadTokens[address] = box.token
+        pendingLoadContexts[box.token] = context
+        loadingSlots[address] = plugin.name
+
+        let accepted = si_engine_load_plugin_async(handle, address.chain, address.index, plugin.id, { context, _, _, result, message in
+            guard let context else { return }
+            let box = Unmanaged<AsyncLoadBox>.fromOpaque(context).takeRetainedValue()
+            let errorMessage = message.map { String(cString: $0) } ?? ""
+            MainActor.assumeIsolated {
+                box.engine?.finishAsyncLoad(box, result: result, errorMessage: errorMessage)
+            }
+        }, context)
+        if !accepted {
+            pendingLoadContexts.removeValue(forKey: box.token)
+            Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
+            activeLoadTokens.removeValue(forKey: address)
+            loadingSlots.removeValue(forKey: address)
+            error = "Could not start loading \(plugin.name)."
+        }
+    }
+
+    private func finishAsyncLoad(_ box: AsyncLoadBox, result: Int32, errorMessage: String) {
+        pendingLoadContexts.removeValue(forKey: box.token)
+        guard activeLoadTokens[box.address] == box.token else { return }
+        activeLoadTokens.removeValue(forKey: box.address)
+        loadingSlots.removeValue(forKey: box.address)
+
+        guard result == 0 else {
+            error = errorMessage.isEmpty ? "Could not load \(box.pluginName)." : errorMessage
+            return
+        }
+        if let oldID = box.oldInstanceID { previews.invalidate(oldID) }
+        guard let chain = chains.first(where: { $0.id == box.address.chain }) else { return }
+        refreshSlots(chain)
+        markDirty()
+        if box.openEditor { openEditorIfAvailable(box.address) }
+    }
+
     func moveSlot(from: SlotAddress, to: SlotAddress) -> Bool {
-        guard from != to, let handle,
+        guard from != to, let handle, loadingSlots[from] == nil, loadingSlots[to] == nil,
               let source = chains.first(where: { $0.id == from.chain }),
               let destination = chains.first(where: { $0.id == to.chain }),
               source.slots.indices.contains(Int(from.index)),
@@ -531,7 +641,7 @@ final class EngineController: ObservableObject {
     }
 
     func unload(_ address: SlotAddress, chain: Chain) {
-        guard let handle else { return }
+        guard let handle, loadingSlots[address] == nil else { return }
         windows.close(address)
         if si_engine_unload_plugin(handle, address.chain, address.index) {
             if let old = chain.slots[Int(address.index)] { previews.invalidate(old.instanceID) }
@@ -542,7 +652,7 @@ final class EngineController: ObservableObject {
     }
 
     func clearSlots(in chain: Chain) {
-        guard let handle else { return }
+        guard let handle, !loadingSlots.keys.contains(where: { $0.chain == chain.id }) else { return }
         windows.close(chain: chain.id)
         for index in chain.slots.indices where chain.slots[index] != nil {
             if let old = chain.slots[index] { previews.invalidate(old.instanceID) }
@@ -560,7 +670,7 @@ final class EngineController: ObservableObject {
     }
 
     func setSlotBypass(_ address: SlotAddress, chain: Chain, bypassed: Bool) {
-        guard let handle else { return }
+        guard let handle, loadingSlots[address] == nil else { return }
         if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) {
             refreshSlots(chain)
             markDirty()
@@ -583,7 +693,8 @@ final class EngineController: ObservableObject {
 
     private func openEditorIfAvailable(_ address: SlotAddress, in chain: Chain) {
         let index = Int(address.index)
-        guard chain.slots.indices.contains(index), chain.slots[index]?.hasEditor == true else { return }
+        guard loadingSlots[address] == nil, chain.slots.indices.contains(index),
+              chain.slots[index]?.hasEditor == true else { return }
         if !windows.open(address, chain: chain) { error = "Could not open the plugin editor." }
     }
 

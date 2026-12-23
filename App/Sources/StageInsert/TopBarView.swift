@@ -23,9 +23,26 @@ struct TopBarView: View {
             toolbar(compact: proxy.size.width < 1140)
         }
         .frame(height: 48)
-        .onChange(of: prefs.enhanced) { _, enhanced in
-            if enhanced { previews.resetGPURecommendation() }
+        .onChange(of: prefs.previews) { _, enabled in
+            // The rack already captures open editors when previews are enabled.
+            if enabled { previews.recheckScreenCapturePermission() }
         }
+        .onChange(of: prefs.enhanced) { _, enhanced in
+            guard enhanced else { return }
+            previews.resetGPURecommendation()
+            if !CGPreflightScreenCaptureAccess() { previews.requestScreenCapturePermission() }
+            engine.captureOpenPreviews()
+        }
+    }
+
+    private var previewHelp: String {
+        if prefs.previews && previews.screenCapturePermissionMissing {
+            return "GPU and OpenGL plugin previews need macOS Screen Recording permission. Right-click for permission settings."
+        }
+        if previews.gpuCaptureRecommended && !prefs.enhanced {
+            return "Toggle static plugin slot previews. Right-click for GPU snapshots."
+        }
+        return "Toggle static plugin slot previews"
     }
 
     private func toolbar(compact: Bool) -> some View {
@@ -60,6 +77,7 @@ struct TopBarView: View {
                 Menu("View") {
                     WidthCommands(shortcuts: false)
                     Toggle("Show Plugin Previews", isOn: prefs.$previews)
+                    PreviewCommands(engine: engine)
                     Divider()
                     Button("Reset All Peaks") { engine.resetAllPeaks() }
                 }.fixedSize()
@@ -77,15 +95,14 @@ struct TopBarView: View {
                                      "Channel strip width — double-click or Option-click to reset")
                 }
                 Button("Previews") { prefs.previews.toggle() }
-                    .buttonStyle(DeskButton(signal: prefs.previews ? Desk.blue : nil))
+                    .buttonStyle(DeskButton(signal: prefs.previews
+                                           ? (previews.screenCapturePermissionMissing ? Desk.amber : Desk.blue)
+                                           : nil))
                     .fixedSize()
                     .contextMenu {
-                        Toggle("GPU Plugin Snapshots (Metal / AUv3)", isOn: prefs.$enhanced)
-                        Button("Refresh Open Previews") { engine.captureOpenPreviews() }
+                        PreviewCommands(engine: engine)
                     }
-                    .help(previews.gpuCaptureRecommended && !prefs.enhanced
-                          ? "Toggle static plugin slot previews — right-click for GPU snapshots"
-                          : "Toggle static plugin slot previews")
+                    .help(previewHelp)
             }
             pluginTools(compact: compact)
                 .frame(width: 176, alignment: .leading)

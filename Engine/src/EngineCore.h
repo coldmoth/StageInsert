@@ -1,7 +1,10 @@
 #pragma once
 
 #include "AudioGraph.h"
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include "PluginHost.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
@@ -31,6 +34,8 @@ public:
     bool setSlotState(int32_t, int32_t, const void*, size_t, juce::String&);
     bool unloadPlugin(int32_t id, int index);
     bool loadPlugin(int32_t id, int index, const char* identifier, juce::String& error);
+    using LoadPluginCallback = std::function<void(int32_t, int32_t, int32_t, const juce::String&)>;
+    bool loadPluginAsync(int32_t id, int index, const char* identifier, LoadPluginCallback callback);
     bool injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor>,
                       juce::String& error, juce::String format = {}, juce::String identifier = {});
     // Offline tests supply separate input and output buffers with no running device.
@@ -52,6 +57,8 @@ public:
     PluginHost plugins;
 
 private:
+    void runPluginLoader();
+    void publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot);
     int cloneSlot(const Slot&, std::shared_ptr<Slot>&);
     int cloneSlots(const Chain&, Chain&);
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
@@ -71,6 +78,13 @@ private:
     std::atomic<float> cpuLoad{0.0f};
     std::atomic<uint64_t> dropouts{0};
     int64_t nextId = 1;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    std::mutex loaderMutex;
+    std::condition_variable loaderReady;
+    std::deque<std::function<void()>> loaderJobs;
+    bool stopping = false;
+    juce::WaitableEvent loaderExited;
+    std::thread loader;
 };
 
 template <size_t Size>

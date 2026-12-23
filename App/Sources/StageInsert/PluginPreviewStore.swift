@@ -10,11 +10,27 @@ final class PluginPreviewStore: ObservableObject {
     private var generations: [UInt64: UUID] = [:]
     private var bytes = 0
     @Published private(set) var gpuCaptureRecommended = false
+    @Published private(set) var screenCapturePermissionMissing = false
+    @Published private(set) var lastCaptureDiagnostic: String?
 
     private var enabled: Bool { UserDefaults.standard.object(forKey: "rack.showPreviews") as? Bool ?? true }
     private var enhanced: Bool { UserDefaults.standard.bool(forKey: "rack.allowScreenCapturePreviews") }
 
-    private var allowsGPU: Bool { enhanced || CGPreflightScreenCaptureAccess() }
+    func recheckScreenCapturePermission() {
+        if !CGPreflightScreenCaptureAccess() { screenCapturePermissionMissing = true }
+    }
+
+    @MainActor
+    func requestScreenCapturePermission() {
+        _ = CGRequestScreenCaptureAccess()
+        screenCapturePermissionMissing = !CGPreflightScreenCaptureAccess()
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     func resetGPURecommendation() {
         if gpuCaptureRecommended { gpuCaptureRecommended = false }
@@ -62,23 +78,27 @@ final class PluginPreviewStore: ObservableObject {
               pixels.width * pixels.height <= 12_000_000 else { completion(); return }
         host.displayIfNeeded()
         generations[id] = nil
-        let deadline = ContinuousClock.now + .milliseconds(isClosing ? 450 : 1500)
+        let deadline = ContinuousClock.now + .milliseconds(isClosing ? 1400 : 3500)
         if let frame = snapshot(host, rect) {
             store(frame, id)
             completion()
             return
         }
 
-        let allowGPU = allowsGPU
-        guard allowGPU else {
+        guard enhanced else {
             if !gpuCaptureRecommended { gpuCaptureRecommended = true }
             completion()
             return
         }
 
         let number = panel.windowNumber
-        let region = host.convert(rect, to: nil)
-        let size = panel.frame.size
+        let panelFrame = panel.frame
+        let region = panel.convertToScreen(host.convert(rect, to: nil))
+        // The host excludes the title bar and editor toolbar. Flip its origin for CGImage.
+        let crop = CGRect(x: (region.minX - panelFrame.minX) / panelFrame.width,
+                          y: (panelFrame.maxY - region.maxY) / panelFrame.height,
+                          width: region.width / panelFrame.width,
+                          height: region.height / panelFrame.height)
         let token = UUID()
         generations[id] = token
         Task { [weak panel] in
@@ -86,41 +106,55 @@ final class PluginPreviewStore: ObservableObject {
                 if generations[id] == token { generations[id] = nil }
                 completion()
             }
-            guard ContinuousClock.now < deadline, panel?.isVisible == true,
-                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                  let window = content.windows.first(where: { $0.windowID == number }),
-                  generations[id] == token, enabled, allowsGPU, ContinuousClock.now < deadline,
-                  panel?.isVisible == true, panel?.frame.size == size, panel?.windowNumber == number else { return }
+            @MainActor func captureIsCurrent() -> Bool {
+                generations[id] == token && enabled && ContinuousClock.now < deadline
+                    && panel?.isVisible == true && panel?.windowNumber == number
+                    && panel?.frame.size == panelFrame.size
+            }
 
-            let x = max(0, region.minX)
-            let y = max(0, size.height - region.maxY)
-            let source = CGRect(x: x, y: y, width: min(region.maxX, size.width) - x,
-                                height: min(region.height, size.height - y))
-            guard source.width > 0, source.height > 0 else { return }
+            guard captureIsCurrent() else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard captureIsCurrent() else { return }
+                guard let window = content.windows.first(where: { $0.windowID == number }) else {
+                    lastCaptureDiagnostic = "Plugin window is unavailable for capture."
+                    return
+                }
+                guard enhanced else { return }
 
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let config = SCStreamConfiguration()
-            config.showsCursor = false
-            config.ignoreShadowsSingleWindow = true
-            config.scalesToFit = true
-            config.sourceRect = source
-            let scale = min(512 / source.width, 288 / source.height)
-            config.width = max(1, Int(source.width * scale))
-            config.height = max(1, Int(source.height * scale))
-            let shot = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            guard ContinuousClock.now < deadline, let frame = await thumbnail(shot),
-                  generations[id] == token, enabled, allowsGPU, ContinuousClock.now < deadline else { return }
-            store(frame, id)
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                let config = SCStreamConfiguration()
+                config.showsCursor = false
+                config.ignoreShadowsSingleWindow = true
+                config.scalesToFit = true
+                let size = window.frame.size
+                guard size.width > 0, size.height > 0 else { return }
+                let scale = min(2, 1280 / max(size.width, size.height))
+                config.width = max(1, Int(size.width * scale))
+                config.height = max(1, Int(size.height * scale))
+                let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                guard captureIsCurrent() else { return }
+                screenCapturePermissionMissing = false
+                lastCaptureDiagnostic = nil
+                guard let frame = await thumbnail(shot, crop: crop), captureIsCurrent() else { return }
+                store(frame, id)
+            } catch {
+                guard captureIsCurrent() else { return }
+                let failure = error as NSError
+                let isPermissionError = !CGPreflightScreenCaptureAccess()
+                    || (failure.domain == SCStreamErrorDomain && failure.code == SCStreamError.userDeclined.rawValue)
+                screenCapturePermissionMissing = isPermissionError
+                lastCaptureDiagnostic = "\(failure.localizedDescription) (\(failure.domain) \(failure.code))"
+            }
         }
     }
 
-    private func snapshot(_ host: NSView, _ rect: CGRect) -> CGImage? {
-        if let frame = nativeFrame(host, rect) { return frame }
-        for subview in host.subviews {
-            if let frame = nativeFrame(subview, subview.bounds) { return frame }
-            for child in subview.subviews {
-                if let frame = nativeFrame(child, child.bounds) { return frame }
-            }
+    private func snapshot(_ view: NSView, _ rect: CGRect, remainingDepth: Int = 5) -> CGImage? {
+        guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+        if let frame = nativeFrame(view, rect) { return frame }
+        guard remainingDepth > 0 else { return nil }
+        for subview in view.subviews {
+            if let frame = snapshot(subview, subview.bounds, remainingDepth: remainingDepth - 1) { return frame }
         }
         return nil
     }
@@ -154,10 +188,17 @@ final class PluginPreviewStore: ObservableObject {
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
     }
 
-    private func thumbnail(_ image: CGImage?) async -> CGImage? {
-        guard let image else { return nil }
+    private func thumbnail(_ image: CGImage, crop: CGRect) async -> CGImage? {
         return await withCheckedContinuation { result in
-            worker.async { result.resume(returning: Self.process(image)) }
+            worker.async {
+                let width = CGFloat(image.width), height = CGFloat(image.height)
+                let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+                let rect = CGRect(x: crop.minX * width, y: crop.minY * height,
+                                  width: crop.width * width, height: crop.height * height)
+                    .integral.intersection(bounds)
+                let cropped = rect.isEmpty ? nil : image.cropping(to: rect)
+                result.resume(returning: Self.process(cropped ?? image))
+            }
         }
     }
 
