@@ -9,7 +9,8 @@ extern "C" {
 #endif
 
 typedef struct SIEngine SIEngine;
-enum { SI_MAX_SLOTS_PER_CHAIN = 8 };
+enum { SI_MAX_SLOTS_PER_CHAIN = 16 };
+enum { SI_MAX_LINK_GROUPS = 4 };
 
 typedef struct {
     char name[128];
@@ -99,7 +100,12 @@ bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* ou
 /* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor. */
 int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool is_stereo, int32_t input_channel, int32_t output_channel);
 bool si_engine_remove_chain(SIEngine* engine, int32_t chain_id);
-/* Configures the active shared Channel Link group (pass NULL or count < 2 to clear). */
+/* Configures link group group_index (0 .. SI_MAX_LINK_GROUPS-1).
+   A chain belongs to at most one group; assigning it here removes it from any other group.
+   Pass NULL or a count of 0 or 1 to clear that group. Negative counts are invalid. */
+bool si_engine_set_link_group(SIEngine* engine, int32_t group_index, const int32_t* chain_ids,
+                              int32_t count, bool sync_plugin_params);
+/* Compatibility wrapper for group 0 with plugin parameter sync enabled. */
 bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chain_ids, int32_t count);
 /* Message thread only. Mirrors queued linked plugin parameter changes to matching peer slots. */
 void si_engine_pump_link_events(SIEngine* engine);

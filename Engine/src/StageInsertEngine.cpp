@@ -170,6 +170,12 @@ bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chainIds, int3
     return withEngine(engine, [&](auto& core) { return core.setLinkedChains(chainIds, count); });
 }
 
+bool si_engine_set_link_group(SIEngine* engine, int32_t groupIndex, const int32_t* chainIds,
+                              int32_t count, bool syncPluginParams)
+{
+    return withEngine(engine, [&](auto& core) { return core.setLinkGroup(groupIndex, chainIds, count, syncPluginParams); });
+}
+
 void si_engine_pump_link_events(SIEngine* engine)
 {
     try

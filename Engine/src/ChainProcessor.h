@@ -26,6 +26,7 @@ class ParamChangeQueue
 {
 public:
     static constexpr uint32_t capacity = 512;
+    static constexpr uint32_t overflowCapacity = 16;
 
     ParamChangeQueue() noexcept;
     bool tryPush(uint64_t instanceId, int32_t paramIndex, float value) noexcept;
@@ -35,7 +36,8 @@ public:
     std::atomic<bool> active{false};
     std::atomic<uint32_t> generation{1};
     std::atomic<bool> overflowed{false};
-    std::atomic<uint64_t> lastOverflowInstance{0};
+    std::array<std::atomic<uint64_t>, overflowCapacity> overflowInstances{};
+    std::atomic<uint32_t> overflowWrite{0};
 
 private:
     static_assert(std::atomic<uint32_t>::is_always_lock_free);

@@ -11,6 +11,13 @@ struct StageInsertSession: Codable {
     let ui: SessionUI?
     let chains: [SessionChain]
     let linkedChainIndices: [Int]?
+    let linkGroups: [SessionLinkGroup]?
+}
+
+struct SessionLinkGroup: Codable {
+    let index: Int
+    let chainIndices: [Int]
+    let scope: LinkScope
 }
 
 struct SessionAudio: Codable, Equatable {
@@ -242,9 +249,14 @@ extension EngineController {
             audio: audioSnapshot,
             ui: SessionUI.current,
             chains: sessionChains,
-            linkedChainIndices: linkedChainIDs.count >= 2
-                ? chains.indices.filter { linkedChainIDs.contains(chains[$0].id) }
-                : nil
+            linkedChainIndices: nil,
+            linkGroups: linkGroups.map { group in
+                SessionLinkGroup(index: group.index,
+                                 chainIndices: group.isActive
+                                     ? chains.indices.filter { group.memberIDs.contains(chains[$0].id) }
+                                     : [],
+                                 scope: group.scope)
+            }
         )
     }
 
@@ -368,8 +380,7 @@ extension EngineController {
 
         setGlobalBypass(session.globalBypass)
 
-        let linkedIndices = Set(session.linkedChainIndices ?? [])
-        var restoredLinks = Set<Int32>()
+        var restoredChainIDs: [Int: Int32] = [:]
         for (index, savedChain) in session.chains.enumerated() {
             let safeInput = max(0, savedChain.input)
             let safeOutput = max(0, savedChain.output)
@@ -400,7 +411,7 @@ extension EngineController {
             }
 
             appendSessionChain(chain)
-            if linkedIndices.contains(index) { restoredLinks.insert(chain.id) }
+            restoredChainIDs[index] = chain.id
 
             for savedSlot in savedChain.slots {
                 guard savedSlot.index >= 0, savedSlot.index < Int32(SI_MAX_SLOTS_PER_CHAIN) else { continue }
@@ -434,7 +445,13 @@ extension EngineController {
             refreshSlots(chain)
         }
 
-        setLinkedChains(restoredLinks, markSessionDirty: false)
+        let savedGroups = session.linkGroups ?? [
+            SessionLinkGroup(index: 0, chainIndices: session.linkedChainIndices ?? [], scope: LinkScope())
+        ]
+        for group in savedGroups where linkGroups.indices.contains(group.index) {
+            let members = Set(group.chainIndices.compactMap { restoredChainIDs[$0] })
+            setLinkGroup(group.index, members: members, scope: group.scope, markSessionDirty: false)
+        }
         nextColorIndex = max(chains.count, (chains.map(\.colorIndex).max() ?? -1) + 1)
         sessionURL = url
         isDirty = false

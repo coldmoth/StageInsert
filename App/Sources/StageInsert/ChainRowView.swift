@@ -6,7 +6,9 @@ struct ChainRowView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
-    let isLinked: Bool
+    let linkGroup: ChannelLinkGroup?
+    let selectedCount: Int
+    let loadingSlots: [SlotAddress: String]
     let inputs: Int32
     let outputs: Int32
     let scrollInserts: Bool
@@ -18,31 +20,39 @@ struct ChainRowView: View {
 
     var body: some View {
         let selected = isSelected && !reorderDropTarget
+        let visibleSlots = chain.visibleSlotCount(loadingSlots: loadingSlots)
         let slotHeight = max(60, rowHeight - 24)
         HStack(spacing: 0) {
             VStack(spacing: 3) {
                 ChainHeaderView(chain: chain, position: position, engine: engine,
-                                isSelected: selected, isLinked: isLinked,
+                                isSelected: selected,
                                 renameRequest: renameRequest, isRenaming: $isRenaming,
                                 nameSize: 14)
-                ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: true)
+                ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs,
+                                 isSelected: isSelected, selectedCount: selectedCount, compact: true)
                 ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest,
                                    isDropTarget: $insertsDropTarget, compact: true)
             }.padding(.horizontal, 8).frame(width: 196)
             io(true)
             GeometryReader { proxy in
-                if scrollInserts {
+                if scrollInserts || visibleSlots > 8 {
                     ScrollView(.horizontal) {
-                        inserts(height: slotHeight).frame(width: max(464, proxy.size.width))
+                        inserts(count: visibleSlots, height: slotHeight)
+                            .frame(width: max(CGFloat(visibleSlots) * 58, proxy.size.width))
                     }
                 } else {
-                    inserts(height: slotHeight)
+                    inserts(count: visibleSlots, height: slotHeight)
                 }
             }.frame(height: slotHeight)
             io(false)
             VStack(spacing: 8) {
                 ChainSwitchesView(chain: chain, engine: engine)
-                ChainLatencyView(chain: chain)
+                HStack {
+                    ChainLatencyView(chain: chain)
+                    Spacer(minLength: 4)
+                    ChannelLinkButton(chain: chain, engine: engine, linkGroup: linkGroup,
+                                      isSelected: isSelected, selectedCount: selectedCount)
+                }
             }.padding(.horizontal, 6).frame(width: 150)
         }
         .frame(height: rowHeight)
@@ -88,9 +98,9 @@ struct ChainRowView: View {
         .animation(.easeOut(duration: 0.14), value: isSelected)
     }
 
-    private func inserts(height: CGFloat) -> some View {
+    private func inserts(count: Int, height: CGFloat) -> some View {
         HStack(spacing: 3) {
-            ForEach(chain.slots.indices, id: \.self) { index in
+            ForEach(0..<count, id: \.self) { index in
                 PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: nil, listSlotHeight: height)
                     .frame(minWidth: 0, maxWidth: .infinity)
             }

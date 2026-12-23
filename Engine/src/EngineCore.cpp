@@ -417,22 +417,27 @@ bool EngineCore::removeChain(int32_t id)
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     next->chains.erase(findChainById(next->chains, id));
     graph.publish(std::move(next));
-    const auto removedLink = std::erase(linkedChains, id);
-    if (removedLink > 0)
+    for (auto& group : linkGroups)
     {
-        if (linkedChains.size() < 2)
-            linkedChains.clear();
-        paramQueue->active.store(linkedChains.size() >= 2, std::memory_order_relaxed);
-        paramQueue->resetForNewGeneration();
-        recentMirrors.clear();
+        if (std::erase(group.chains, id) == 0)
+            continue;
+        if (group.chains.size() < 2)
+            group.chains.clear();
+        resetParamLinks();
+        break;
     }
     return true;
 }
 
 bool EngineCore::setLinkedChains(const int32_t* chainIds, int32_t count)
 {
+    return setLinkGroup(0, chainIds, count, true);
+}
+
+bool EngineCore::setLinkGroup(int32_t groupIndex, const int32_t* chainIds, int32_t count, bool syncPluginParams)
+{
     std::lock_guard lock(controlMutex);
-    if (count < 0)
+    if (groupIndex < 0 || groupIndex >= SI_MAX_LINK_GROUPS || count < 0)
         return false;
 
     std::vector<int32_t> validIds;
@@ -447,15 +452,42 @@ bool EngineCore::setLinkedChains(const int32_t* chainIds, int32_t count)
     }
     if (validIds.size() < 2)
         validIds.clear();
-    if (validIds != linkedChains)
+
+    auto& target = linkGroups[static_cast<size_t>(groupIndex)];
+    if (validIds == target.chains && syncPluginParams == target.syncPluginParams)
+        return true;
+
+    for (auto& group : linkGroups)
     {
-        paramQueue->active.store(false, std::memory_order_relaxed);
-        paramQueue->resetForNewGeneration();
-        recentMirrors.clear();
-        linkedChains = std::move(validIds);
-        paramQueue->active.store(linkedChains.size() >= 2, std::memory_order_relaxed);
+        if (&group == &target)
+            continue;
+        std::erase_if(group.chains, [&](int32_t id)
+        {
+            return std::find(validIds.begin(), validIds.end(), id) != validIds.end();
+        });
+        if (group.chains.size() < 2)
+            group.chains.clear();
     }
+    target.chains = std::move(validIds);
+    target.syncPluginParams = syncPluginParams;
+    resetParamLinks();
     return true;
+}
+
+bool EngineCore::anyParamLinkActive() const
+{
+    return std::any_of(linkGroups.begin(), linkGroups.end(), [](const auto& group)
+    {
+        return group.chains.size() >= 2 && group.syncPluginParams;
+    });
+}
+
+void EngineCore::resetParamLinks()
+{
+    paramQueue->active.store(false, std::memory_order_relaxed);
+    paramQueue->resetForNewGeneration();
+    recentMirrors.clear();
+    paramQueue->active.store(anyParamLinkActive(), std::memory_order_relaxed);
 }
 
 void EngineCore::pumpLinkEvents()
@@ -467,32 +499,41 @@ void EngineCore::pumpLinkEvents()
 
     const auto expectedGen = paramQueue->generation.load(std::memory_order_acquire);
 
-    auto findLinkedSource = [&](uint64_t instanceId, const Chain*& outChain, const Slot*& outSlot, int& outSlotIndex) -> bool
+    auto findLinkedSource = [&](uint64_t instanceId, const Chain*& outChain, const Slot*& outSlot,
+                                int& outSlotIndex, size_t& outGroupIndex) -> bool
     {
-        for (const auto id : linkedChains)
+        for (size_t groupIndex = 0; groupIndex < linkGroups.size(); ++groupIndex)
         {
-            const auto* chain = findChain(id);
-            if (!chain)
+            const auto& group = linkGroups[groupIndex];
+            if (group.chains.size() < 2 || !group.syncPluginParams)
                 continue;
-            const auto& slots = chain->slots;
-            const auto found = std::find_if(slots.begin(), slots.end(), [&](const auto& slot)
+            for (const auto id : group.chains)
             {
-                return slot && slot->instanceID == instanceId;
-            });
-            if (found != slots.end())
-            {
-                outChain = chain;
-                outSlot = found->get();
-                outSlotIndex = static_cast<int>(found - slots.begin());
-                return true;
+                const auto* chain = findChain(id);
+                if (!chain)
+                    continue;
+                const auto& slots = chain->slots;
+                const auto found = std::find_if(slots.begin(), slots.end(), [&](const auto& slot)
+                {
+                    return slot && slot->instanceID == instanceId;
+                });
+                if (found != slots.end())
+                {
+                    outChain = chain;
+                    outSlot = found->get();
+                    outSlotIndex = static_cast<int>(found - slots.begin());
+                    outGroupIndex = groupIndex;
+                    return true;
+                }
             }
         }
         return false;
     };
 
-    auto mirrorParam = [&](const Chain& sourceChain, const Slot& sourceSlot, int slotIndex, int32_t paramIndex, float value)
+    auto mirrorParam = [&](size_t groupIndex, const Chain& sourceChain, const Slot& sourceSlot,
+                           int slotIndex, int32_t paramIndex, float value)
     {
-        for (const auto id : linkedChains)
+        for (const auto id : linkGroups[groupIndex].chains)
         {
             if (id == sourceChain.id)
                 continue;
@@ -526,7 +567,7 @@ void EngineCore::pumpLinkEvents()
     ParamEvent event;
     for (uint32_t i = 0; i < ParamChangeQueue::capacity && paramQueue->tryPop(event); ++i)
     {
-        if (linkedChains.size() < 2 || event.generation != expectedGen
+        if (event.generation != expectedGen
             || event.paramIndex < 0 || !std::isfinite(event.value))
             continue;
 
@@ -542,25 +583,30 @@ void EngineCore::pumpLinkEvents()
         const Chain* sourceChain = nullptr;
         const Slot* sourceSlot = nullptr;
         int slotIndex = 0;
-        if (!findLinkedSource(event.instanceId, sourceChain, sourceSlot, slotIndex))
+        size_t groupIndex = 0;
+        if (!findLinkedSource(event.instanceId, sourceChain, sourceSlot, slotIndex, groupIndex))
             continue;
-        mirrorParam(*sourceChain, *sourceSlot, slotIndex, event.paramIndex, value);
+        mirrorParam(groupIndex, *sourceChain, *sourceSlot, slotIndex, event.paramIndex, value);
     }
 
-    if (paramQueue->overflowed.exchange(false, std::memory_order_acq_rel) && linkedChains.size() >= 2)
+    if (paramQueue->overflowed.exchange(false, std::memory_order_acq_rel) && anyParamLinkActive())
     {
-        const auto overflowId = paramQueue->lastOverflowInstance.exchange(0, std::memory_order_relaxed);
-        const Chain* sourceChain = nullptr;
-        const Slot* sourceSlot = nullptr;
-        int slotIndex = 0;
-        if (overflowId != 0 && findLinkedSource(overflowId, sourceChain, sourceSlot, slotIndex))
+        for (auto& overflowSlot : paramQueue->overflowInstances)
         {
-            const auto& params = sourceSlot->processor->getParameters();
-            for (int p = 0; p < params.size(); ++p)
+            const auto overflowId = overflowSlot.exchange(0, std::memory_order_acq_rel);
+            const Chain* sourceChain = nullptr;
+            const Slot* sourceSlot = nullptr;
+            int slotIndex = 0;
+            size_t groupIndex = 0;
+            if (overflowId != 0 && findLinkedSource(overflowId, sourceChain, sourceSlot, slotIndex, groupIndex))
             {
-                const float value = std::clamp(params[p]->getValue(), 0.0f, 1.0f);
-                if (std::isfinite(value))
-                    mirrorParam(*sourceChain, *sourceSlot, slotIndex, p, value);
+                const auto& params = sourceSlot->processor->getParameters();
+                for (int p = 0; p < params.size(); ++p)
+                {
+                    const float value = std::clamp(params[p]->getValue(), 0.0f, 1.0f);
+                    if (std::isfinite(value))
+                        mirrorParam(groupIndex, *sourceChain, *sourceSlot, slotIndex, p, value);
+                }
             }
         }
     }

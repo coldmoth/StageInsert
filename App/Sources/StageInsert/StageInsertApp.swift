@@ -126,7 +126,9 @@ private struct RackView: View {
                 ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
                     ChainStripView(chain: chain, position: index + 1, engine: engine,
                                    isSelected: engine.selectedChainIDs.contains(chain.id),
-                                   isLinked: engine.linkedChainIDs.contains(chain.id), inputs: engine.audio.input_channels,
+                                   linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
+                                   loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
+                                   inputs: engine.audio.input_channels,
                                    outputs: engine.audio.output_channels, height: height, width: width)
                         .id(chain.id)
                 }
@@ -153,7 +155,9 @@ private struct RackView: View {
                 ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
                     ChainRowView(chain: chain, position: index + 1, engine: engine,
                                  isSelected: engine.selectedChainIDs.contains(chain.id),
-                                 isLinked: engine.linkedChainIDs.contains(chain.id), inputs: engine.audio.input_channels,
+                                 linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
+                                 loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
+                                 inputs: engine.audio.input_channels,
                                  outputs: engine.audio.output_channels, scrollInserts: viewport.width < 1226,
                                  rowHeight: rowHeight)
                         .id(chain.id)

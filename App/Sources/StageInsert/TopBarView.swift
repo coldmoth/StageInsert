@@ -10,6 +10,8 @@ struct TopBarView: View {
     @ObservedObject private var previews: PluginPreviewStore
     private var prefs = RackPreferences()
     @State private var showDevice = false
+    @State private var showLinkSettings = false
+    @State private var linkTab = 0
     @State private var scanningHovered = false
     @State private var pluginsHovered = false
 
@@ -123,24 +125,33 @@ struct TopBarView: View {
 
     private var linkControl: some View {
         let selectedCount = engine.selectedChainIDs.count
-        let linkedCount = engine.linkedChainIDs.count
-        let linked = linkedCount >= 2
+        let active = engine.linkGroups.filter(\.isActive)
         return Button {
-            engine.toggleLinkSelection()
+            linkTab = active.first?.index ?? 0
+            showLinkSettings = true
         } label: {
-            Label(linked ? "LINK \(linkedCount)" : "Link", systemImage: "link")
-                .frame(minWidth: 56)
+            if active.isEmpty {
+                Label("Link", systemImage: "link")
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(active) { group in
+                        Text(group.label).foregroundStyle(group.color)
+                    }
+                }
+            }
         }
-        .buttonStyle(DeskButton(signal: linked ? Desk.amber : (selectedCount >= 2 ? Desk.blue : nil)))
+        .buttonStyle(DeskButton(signal: active.isEmpty && selectedCount >= 2 ? Desk.blue : nil))
         .fixedSize()
-        .disabled(!linked && selectedCount < 2)
+        .accessibilityLabel("Link Settings")
+        .accessibilityValue(active.map(\.label).joined(separator: ", "))
         .contextMenu {
-            Button("Link Selected (\(selectedCount))") { engine.setLinkedChains(engine.selectedChainIDs) }
+            Button("Link Selected (\(selectedCount))") { engine.quickLinkSelection() }
                 .disabled(selectedCount < 2)
-            Button("Select Linked Channels") { engine.selectLinkedChains() }
-                .disabled(!linked)
-            Button("Unlink All") { engine.setLinkedChains([]) }
-                .disabled(!linked)
+            Button("Clear All Links") { engine.clearAllLinkGroups() }
+                .disabled(active.isEmpty)
+        }
+        .popover(isPresented: $showLinkSettings, arrowEdge: .bottom) {
+            LinkSettingsPopover(engine: engine, selectedTab: $linkTab)
         }
     }
 

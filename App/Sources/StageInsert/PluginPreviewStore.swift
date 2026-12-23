@@ -7,8 +7,13 @@ final class PluginPreviewStore: ObservableObject {
     private let worker = DispatchQueue(label: "StageInsert.preview", qos: .utility)
     private var images: [UInt64: CGImage] = [:]
     private var order: [UInt64] = []
+    private var capturedIDs: Set<UInt64> = []
     private var generations: [UInt64: UUID] = [:]
     private var bytes = 0
+    private var fallbackByIdentifier: [String: CGImage] = [:]
+    private var fallbackOrder: [String] = []
+    private var fallbackBytes = 0
+    var onCapture: ((UInt64, CGImage) -> Void)?
     @Published private(set) var gpuCaptureRecommended = false
     @Published private(set) var screenCapturePermissionMissing = false
     @Published private(set) var lastCaptureDiagnostic: String?
@@ -36,8 +41,15 @@ final class PluginPreviewStore: ObservableObject {
         if gpuCaptureRecommended { gpuCaptureRecommended = false }
     }
 
-    func image(_ id: UInt64) -> CGImage? {
-        guard let image = images[id] else { return nil }
+    func image(_ id: UInt64, pluginIdentifier: String? = nil) -> CGImage? {
+        guard let image = images[id] else {
+            guard let pluginIdentifier, let fallback = fallbackByIdentifier[pluginIdentifier] else { return nil }
+            if fallbackOrder.last != pluginIdentifier {
+                fallbackOrder.removeAll { $0 == pluginIdentifier }
+                fallbackOrder.append(pluginIdentifier)
+            }
+            return fallback
+        }
         if order.last != id {
             order.removeAll { $0 == id }
             order.append(id)
@@ -45,12 +57,15 @@ final class PluginPreviewStore: ObservableObject {
         return image
     }
 
+    func hasCapturedFrame(_ id: UInt64) -> Bool { capturedIDs.contains(id) }
+
     func cancelCapture(_ id: UInt64) {
         generations[id] = nil
     }
 
     func invalidate(_ id: UInt64) {
         generations[id] = nil
+        capturedIDs.remove(id)
         guard let image = images.removeValue(forKey: id) else { return }
         bytes -= image.bytesPerRow * image.height
         order.removeAll { $0 == id }
@@ -62,14 +77,42 @@ final class PluginPreviewStore: ObservableObject {
         store(frame, target.instanceID)
     }
 
+    func remember(_ image: CGImage, pluginIdentifier: String?) {
+        guard let pluginIdentifier, !pluginIdentifier.isEmpty else { return }
+        if let old = fallbackByIdentifier.updateValue(image, forKey: pluginIdentifier) {
+            fallbackBytes -= old.bytesPerRow * old.height
+            fallbackOrder.removeAll { $0 == pluginIdentifier }
+        }
+        fallbackBytes += image.bytesPerRow * image.height
+        fallbackOrder.append(pluginIdentifier)
+        while fallbackOrder.count > 64 || fallbackBytes > 16 * 1024 * 1024 {
+            if let evicted = fallbackByIdentifier.removeValue(forKey: fallbackOrder.removeFirst()) {
+                fallbackBytes -= evicted.bytesPerRow * evicted.height
+            }
+        }
+    }
+
+    func storeShared(_ image: CGImage, for instanceID: UInt64, pluginIdentifier: String?) {
+        remember(image, pluginIdentifier: pluginIdentifier)
+        store(image, instanceID)
+    }
+
     private func store(_ image: CGImage, _ id: UInt64) {
-        invalidate(id)
-        images[id] = image
+        if let old = images.updateValue(image, forKey: id) {
+            bytes -= old.bytesPerRow * old.height
+            order.removeAll { $0 == id }
+        }
         order.append(id)
         bytes += image.bytesPerRow * image.height
         while order.count > 128 || bytes > 32 * 1024 * 1024 { invalidate(order[0]) }
-        resetGPURecommendation()
         objectWillChange.send()
+    }
+
+    private func storeCapture(_ image: CGImage, _ id: UInt64) {
+        store(image, id)
+        if images[id] != nil { capturedIDs.insert(id) }
+        resetGPURecommendation()
+        onCapture?(id, image)
     }
 
     func capture(_ id: UInt64, host: NSView, isClosing: Bool = false, completion: @escaping () -> Void = {}) {
@@ -84,7 +127,7 @@ final class PluginPreviewStore: ObservableObject {
         generations[id] = nil
         let deadline = ContinuousClock.now + .milliseconds(isClosing ? 1400 : 3500)
         if let frame = snapshot(host, rect) {
-            store(frame, id)
+            storeCapture(frame, id)
             completion()
             return
         }
@@ -141,7 +184,7 @@ final class PluginPreviewStore: ObservableObject {
                 screenCapturePermissionMissing = false
                 lastCaptureDiagnostic = nil
                 guard let frame = await thumbnail(shot, crop: crop), captureIsCurrent() else { return }
-                store(frame, id)
+                storeCapture(frame, id)
             } catch {
                 guard captureIsCurrent() else { return }
                 let failure = error as NSError

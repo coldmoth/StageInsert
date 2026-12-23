@@ -58,7 +58,26 @@ bool ParamChangeQueue::tryPush(uint64_t instanceId, int32_t paramIndex, float va
             return true;
         }
     }
-    lastOverflowInstance.store(instanceId, std::memory_order_relaxed);
+    bool recorded = false;
+    for (auto& slot : overflowInstances)
+    {
+        auto current = slot.load(std::memory_order_relaxed);
+        if (current == instanceId)
+        {
+            recorded = true;
+            break;
+        }
+        if (current == 0 && slot.compare_exchange_strong(current, instanceId, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+            recorded = true;
+            break;
+        }
+    }
+    if (!recorded)
+    {
+        const auto index = overflowWrite.fetch_add(1, std::memory_order_relaxed) & (overflowCapacity - 1);
+        overflowInstances[index].store(instanceId, std::memory_order_release);
+    }
     overflowed.store(true, std::memory_order_release);
     return false;
 }
@@ -78,7 +97,9 @@ void ParamChangeQueue::resetForNewGeneration() noexcept
 {
     generation.fetch_add(1, std::memory_order_acq_rel);
     overflowed.store(false, std::memory_order_release);
-    lastOverflowInstance.store(0, std::memory_order_relaxed);
+    for (auto& slot : overflowInstances)
+        slot.store(0, std::memory_order_relaxed);
+    overflowWrite.store(0, std::memory_order_relaxed);
     ParamEvent discard;
     while (tryPop(discard)) {}
 }

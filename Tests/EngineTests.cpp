@@ -739,6 +739,83 @@ void linkedParameters()
     near(unlinked->parameter->get(), 1.0f, "new group mirrors again");
 }
 
+void independentLinkGroups()
+{
+    SIEngine engine;
+    const auto a = si_engine_add_chain(&engine, "A", true, 0, 0);
+    const auto b = si_engine_add_chain(&engine, "B", true, 0, 0);
+    const auto c = si_engine_add_chain(&engine, "C", true, 0, 0);
+    const auto d = si_engine_add_chain(&engine, "D", true, 0, 0);
+    constexpr int lastSlot = SI_MAX_SLOTS_PER_CHAIN - 1;
+    static_assert(lastSlot == 15);
+    auto inject = [&](int32_t chain)
+    {
+        juce::String error;
+        auto processor = std::make_unique<ParamProcessor>();
+        auto* raw = processor.get();
+        require(engine.core.injectPlugin(chain, lastSlot, std::move(processor), error), "inject into slot 15");
+        return raw->parameter;
+    };
+    auto* aParam = inject(a);
+    auto* bParam = inject(b);
+    auto* cParam = inject(c);
+    auto* dParam = inject(d);
+    SISlotInfo slot{};
+    require(si_engine_get_slot_info(&engine, a, lastSlot, &slot) && slot.occupied, "slot 15 is occupied");
+    require(!si_engine_get_slot_info(&engine, a, SI_MAX_SLOTS_PER_CHAIN, &slot), "reject slot 16");
+
+    const int32_t ab[] = {a, b};
+    const int32_t cd[] = {c, d};
+    require(si_engine_set_link_group(&engine, 0, ab, 2, true), "configure group 0");
+    require(si_engine_set_link_group(&engine, 1, cd, 2, true), "configure group 1");
+    require(!si_engine_set_link_group(&engine, -1, ab, 2, true), "reject negative group index");
+    require(!si_engine_set_link_group(&engine, SI_MAX_LINK_GROUPS, ab, 2, true), "reject out-of-range group index");
+    require(!si_engine_set_link_group(&engine, 1, cd, -1, false), "reject negative group count");
+
+    aParam->setValueNotifyingHost(0.2f);
+    si_engine_pump_link_events(&engine);
+    near(bParam->get(), 0.2f, "group 0 mirrors to B");
+    near(cParam->get(), 0.0f, "group 0 does not change C");
+    near(dParam->get(), 0.0f, "group 0 does not change D");
+    cParam->setValueNotifyingHost(0.3f);
+    si_engine_pump_link_events(&engine);
+    near(dParam->get(), 0.3f, "group 1 mirrors to D");
+    near(aParam->get(), 0.2f, "group 1 does not change A");
+    near(bParam->get(), 0.2f, "group 1 does not change B");
+
+    aParam->setValueNotifyingHost(0.4f);
+    require(si_engine_set_link_group(&engine, 0, ab, 2, false), "disable group 0 parameter sync");
+    aParam->setValueNotifyingHost(0.5f);
+    cParam->setValueNotifyingHost(0.6f);
+    si_engine_pump_link_events(&engine);
+    near(bParam->get(), 0.2f, "disabled group discards queued and new events");
+    near(dParam->get(), 0.6f, "group 1 still mirrors");
+
+    for (uint32_t i = 0; i < si::ParamChangeQueue::capacity; ++i)
+        cParam->setValueNotifyingHost(0.7f);
+    cParam->setValueNotifyingHost(0.8f);
+    si_engine_pump_link_events(&engine);
+    near(dParam->get(), 0.8f, "overflow resync reaches group 1 peer");
+    near(aParam->get(), 0.5f, "overflow resync leaves A untouched");
+    near(bParam->get(), 0.2f, "overflow resync leaves B untouched");
+
+    require(si_engine_set_linked_chains(&engine, ab, 2), "compatibility API re-enables group 0");
+    aParam->setValueNotifyingHost(0.1f);
+    si_engine_pump_link_events(&engine);
+    near(bParam->get(), 0.1f, "compatibility API restores group 0 mirroring");
+
+    const int32_t bcd[] = {b, c, d};
+    require(si_engine_set_link_group(&engine, 1, bcd, 3, true), "move B from group 0 to group 1");
+    aParam->setValueNotifyingHost(0.4f);
+    si_engine_pump_link_events(&engine);
+    near(bParam->get(), 0.1f, "A no longer mirrors to B after group 0 shrinks");
+    bParam->setValueNotifyingHost(0.9f);
+    si_engine_pump_link_events(&engine);
+    near(cParam->get(), 0.9f, "B mirrors to C in its new group");
+    near(dParam->get(), 0.9f, "B mirrors to D in its new group");
+    near(aParam->get(), 0.4f, "B no longer mirrors to A");
+}
+
 void bridge()
 {
     const std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
@@ -908,6 +985,7 @@ int main()
     test("Async Apple Audio Unit", asyncAppleAU);
     test("C ABI", bridge);
     test("Linked plugin parameters", linkedParameters);
+    test("Independent channel link groups", independentLinkGroups);
     test("Device capabilities", deviceCapabilities);
     test("Scanner manifest and blacklist", scannerManifestAndBlacklist);
     return failures == 0 ? 0 : 1;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioGraph.h"
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -29,6 +30,7 @@ public:
 
     int32_t addChain(const char* name, bool stereo, int input, int output);
     bool removeChain(int32_t id);
+    bool setLinkGroup(int32_t groupIndex, const int32_t* chainIds, int32_t count, bool syncPluginParams);
     bool setLinkedChains(const int32_t* chainIds, int32_t count);
     void pumpLinkEvents();
     bool routeChain(int32_t id, bool stereo, int input, int output);
@@ -62,6 +64,8 @@ public:
     PluginHost plugins;
 
 private:
+    bool anyParamLinkActive() const;
+    void resetParamLinks();
     void runPluginLoader();
     void publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot);
     int cloneSlot(const Slot&, std::shared_ptr<Slot>&);
@@ -89,8 +93,14 @@ private:
         std::chrono::steady_clock::time_point expires;
     };
 
+    struct LinkGroup
+    {
+        std::vector<int32_t> chains;
+        bool syncPluginParams = true;
+    };
+
     const std::shared_ptr<ParamChangeQueue> paramQueue = std::make_shared<ParamChangeQueue>();
-    std::vector<int32_t> linkedChains;
+    std::array<LinkGroup, SI_MAX_LINK_GROUPS> linkGroups;
     std::map<std::pair<uint64_t, int32_t>, EchoRecord> recentMirrors;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::mutex loaderMutex;

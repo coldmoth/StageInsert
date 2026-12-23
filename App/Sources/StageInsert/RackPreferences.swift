@@ -131,9 +131,9 @@ struct RackCommands: Commands {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             Button("Plugins & Scanner…") { engine.openPluginManager() }
             Divider()
-            Button("Link / Unlink Selected Channels") { engine.toggleLinkSelection() }
+            Button("Link / Unlink Selected Channels") { engine.quickLinkSelection() }
                 .keyboardShortcut("l", modifiers: .command)
-                .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && engine.linkedChainIDs.count < 2))
+                .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
         }
         CommandMenu("Channel") {
             Button("Mute / Unmute Selected") {

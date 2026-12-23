@@ -7,7 +7,9 @@ struct ChainStripView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
-    let isLinked: Bool
+    let linkGroup: ChannelLinkGroup?
+    let selectedCount: Int
+    let loadingSlots: [SlotAddress: String]
     let inputs: Int32
     let outputs: Int32
 
@@ -35,49 +37,70 @@ struct ChainStripView: View {
                   resetAll: { engine.resetAllPeaks() })
     }
 
-    private var levels: some View {
-        VStack(spacing: 8) {
-            ChainLevelsView(chain: chain, engine: engine)
-            ChainSwitchesView(chain: chain, engine: engine)
+    private var consoleBay: some View {
+        Group {
+            if width < 252 {
+                VStack(spacing: 4) {
+                    meter(true)
+                    DeskDivider()
+                    ChainLevelsView(chain: chain, engine: engine)
+                    DeskDivider()
+                    ChainSwitchesView(chain: chain, engine: engine)
+                    DeskDivider()
+                    meter(false)
+                }
+            } else {
+                HStack(spacing: 4) {
+                    meter(true)
+                        .padding(.trailing, 4)
+                        .overlay(alignment: .trailing) { Desk.border.frame(width: Desk.hairline) }
+                    VStack(spacing: 5) {
+                        ChainLevelsView(chain: chain, engine: engine, separated: true)
+                        DeskDivider()
+                        ChainSwitchesView(chain: chain, engine: engine)
+                    }
+                    .frame(maxWidth: .infinity)
+                    meter(false)
+                        .padding(.leading, 4)
+                        .overlay(alignment: .leading) { Desk.border.frame(width: Desk.hairline) }
+                }
+            }
         }
+        .padding(4)
+        .background(Desk.canvas.opacity(0.45))
+        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false))
     }
 
     var body: some View {
         let selected = isSelected && !reorderDropTarget
+        let visibleSlots = chain.visibleSlotCount(loadingSlots: loadingSlots)
         VStack(spacing: 4) {
             ChainHeaderView(chain: chain, position: position, engine: engine,
-                            isSelected: selected, isLinked: isLinked,
+                            isSelected: selected,
                             renameRequest: renameRequest, isRenaming: $isRenaming,
                             nameSize: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
-            ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: width < 208)
+            ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs,
+                             isSelected: isSelected, selectedCount: selectedCount, compact: width < 208)
                 .frame(maxWidth: .infinity, alignment: .leading)
             DeskDivider()
             ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest, isDropTarget: $insertsDropTarget)
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical) {
                 VStack(spacing: 3) {
-                    ForEach(chain.slots.indices, id: \.self) { index in
+                    ForEach(0..<visibleSlots, id: \.self) { index in
                         PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: width)
                     }
                 }
             }
+            .scrollIndicators(.automatic)
             .frame(maxHeight: .infinity, alignment: .top)
             DeskDivider()
-            Spacer(minLength: 4).frame(height: 4)
-            if width < 252 {
-                meter(true)
-                levels
-                meter(false)
-            } else {
-                HStack(spacing: 5) {
-                    meter(true)
-                    levels
-                    meter(false)
-                }
-            }
+            consoleBay
             DeskDivider()
             HStack {
                 ChainLatencyView(chain: chain)
-                Spacer()
+                Spacer(minLength: 4)
+                ChannelLinkButton(chain: chain, engine: engine, linkGroup: linkGroup,
+                                  isSelected: isSelected, selectedCount: selectedCount)
             }
         }
         .padding(.horizontal, inset)
@@ -131,7 +154,6 @@ struct ChainHeaderView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
-    let isLinked: Bool
     let renameRequest: Int
     @Binding var isRenaming: Bool
     let nameSize: CGFloat
@@ -148,19 +170,6 @@ struct ChainHeaderView: View {
                 }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
                           isEditing: $isRenaming, size: nameSize)
-            Color.clear.frame(width: 19, height: 17)
-                .overlay {
-                    if isLinked {
-                        Image(systemName: "link")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Desk.amber)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Desk.control)
-                            .overlay(Rectangle().strokeBorder(Desk.amber, lineWidth: Desk.hairline))
-                            .accessibilityLabel("Linked channel")
-                            .help("Linked channel — controls, inserts & plugin parameters sync")
-                    }
-                }
             ChannelDeleteButton(chain: chain, engine: engine)
         }
         .overlay {
@@ -235,6 +244,8 @@ struct ChainRoutingView: View {
     let engine: EngineController
     let inputs: Int32
     let outputs: Int32
+    let isSelected: Bool
+    let selectedCount: Int
     var compact = false
     @State private var hoveredMenu: String?
 
@@ -250,11 +261,11 @@ struct ChainRoutingView: View {
             .buttonStyle(DeskButton())
             .fixedSize()
             .help("Channel format: \(chain.stereo ? "Stereo" : "Mono") — click to toggle")
-            channelMenu("IN", current: chain.input, count: inputs) {
+            channelMenu("IN", direction: .input, current: chain.input, count: inputs) {
                 engine.route(chain, stereo: chain.stereo, input: $0, output: chain.output)
             }
             Text("→").font(Desk.label).foregroundStyle(Desk.secondary)
-            channelMenu("OUT", current: chain.output, count: outputs) {
+            channelMenu("OUT", direction: .output, current: chain.output, count: outputs) {
                 engine.route(chain, stereo: chain.stereo, input: chain.input, output: $0)
             }
         }
@@ -262,15 +273,42 @@ struct ChainRoutingView: View {
 
     private func maxStart(_ count: Int32, _ stereo: Bool) -> Int32 { max(0, count - (stereo ? 2 : 1)) }
 
-    private func channelMenu(_ label: String, current: Int32, count: Int32, select: @escaping (Int32) -> Void) -> some View {
+    private func channelMenu(_ label: String, direction: RoutingDirection, current: Int32,
+                             count: Int32, select: @escaping (Int32) -> Void) -> some View {
         let available = count >= (chain.stereo ? 2 : 1)
         let end = maxStart(count, chain.stereo)
         return Menu {
-            ForEach(0...end, id: \.self) { index in
-                Button(channelLabel(index)) { select(index) }
+            if isSelected && selectedCount >= 2 {
+                let ascending = engine.ascendingStartOptions(direction: direction, channelCount: count)
+                let stereo = engine.selectedChainsOrdered.contains(where: \.stereo)
+                Menu("Assign Ascending (\(selectedCount) ch)") {
+                    if ascending.isEmpty {
+                        Button("Not enough channels") {}.disabled(true)
+                    }
+                    ForEach(ascending, id: \.start) { option in
+                        Button(option.label) { engine.routeSelectedAscending(direction: direction, startChannel: option.start) }
+                    }
+                }
+                Menu("Assign Same to All (\(selectedCount) ch)") {
+                    if count >= (stereo ? 2 : 1) {
+                        ForEach(0...maxStart(count, stereo), id: \.self) { index in
+                            Button(channelRoutingLabel(index, stereo: stereo)) {
+                                engine.routeSelectedSame(direction: direction, channel: index)
+                            }
+                        }
+                    } else {
+                        Button("Not enough channels") {}.disabled(true)
+                    }
+                }
+                Divider()
+            }
+            if available {
+                ForEach(0...end, id: \.self) { index in
+                    Button(channelRoutingLabel(index, stereo: chain.stereo)) { select(index) }
+                }
             }
         } label: {
-            Text(channelLabel(current))
+            Text(channelRoutingLabel(current, stereo: chain.stereo))
                 .font(.system(size: compact ? 11 : 12).monospacedDigit())
                 .foregroundStyle(available && current <= end ? Desk.text : Desk.amber)
                 .lineLimit(1)
@@ -287,10 +325,6 @@ struct ChainRoutingView: View {
         .disabled(!available)
         .help(available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device")
     }
-
-    private func channelLabel(_ index: Int32) -> String {
-        chain.stereo ? "\(index + 1)–\(index + 2)" : "\(index + 1)"
-    }
 }
 
 struct ChainLevelsView: View {
@@ -298,6 +332,7 @@ struct ChainLevelsView: View {
     let engine: EngineController
     var compact = false
     var input: Bool? = nil
+    var separated = false
 
     var body: some View {
         VStack(spacing: compact ? 0 : 6) {
@@ -308,6 +343,7 @@ struct ChainLevelsView: View {
                     engine.setParams(chain, trim: (value * 10).rounded() / 10)
                 }
             }
+            if separated { DeskDivider() }
             if input != true {
                 let mix = chain.mix * 100
                 level("MIX", value: mix, display: String(format: "%.0f%%", mix),
@@ -324,10 +360,20 @@ struct ChainLevelsView: View {
     private func level(_ label: String, value: Float, display: String, raw: String, unit: String,
                        range: ClosedRange<Float>, defaultValue: Float,
                        set: @escaping (Float) -> Void) -> some View {
-        let slider = LevelSlider(label: label, value: value, range: range, defaultValue: defaultValue, set: set)
+        let slider = DeskLevelFader(value: value, range: range, defaultValue: defaultValue, set: set)
+            .accessibilityLabel(label)
+            .accessibilityValue(display)
+            .accessibilityAdjustableAction { direction in
+                let step: Float = range.lowerBound < 0 ? 0.1 : 1
+                switch direction {
+                case .increment: set(min(range.upperBound, value + step))
+                case .decrement: set(max(range.lowerBound, value - step))
+                @unknown default: break
+                }
+            }
             .frame(maxWidth: .infinity)
             .frame(height: 28)
-            .help("Shift-drag for fine adjustment. Option-click or double-click to reset.")
+            .help("Shift-drag for fine adjustment. Option-click, Command-click or double-click to reset.")
         return VStack(spacing: 0) {
             HStack(spacing: 3) {
                 Text(label)
@@ -350,88 +396,131 @@ private func isResetClick(_ modifiers: NSEvent.ModifierFlags) -> Bool {
     !modifiers.intersection([.command, .option]).isEmpty
 }
 
-private struct LevelSlider: NSViewRepresentable {
-    let label: String
+private struct DeskLevelFader: NSViewRepresentable {
     let value: Float
     let range: ClosedRange<Float>
     let defaultValue: Float
     let set: (Float) -> Void
 
-    func makeNSView(context: Context) -> ResettableSlider {
-        let slider = ResettableSlider()
-        slider.controlSize = .mini
-        slider.numberOfTickMarks = 0
-        slider.isContinuous = true
-        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        slider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        slider.setAccessibilityLabel(label)
-        slider.target = slider
-        slider.action = #selector(ResettableSlider.valueChanged)
-        return slider
+    func makeNSView(context: Context) -> LevelFaderView {
+        LevelFaderView()
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ResettableSlider, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: LevelFaderView, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 80, height: 28)
     }
 
-    func updateNSView(_ slider: ResettableSlider, context: Context) {
-        slider.minValue = Double(range.lowerBound)
-        slider.maxValue = Double(range.upperBound)
-        if abs(slider.doubleValue - Double(value)) > 0.0001 {
-            slider.applyVisualValue(Double(value))
-        }
-        slider.defaultValue = defaultValue
-        slider.set = set
+    func updateNSView(_ view: LevelFaderView, context: Context) {
+        view.value = value
+        view.range = range
+        view.defaultValue = defaultValue
+        view.set = set
     }
 }
 
-private final class ResettableSlider: NSSlider {
-    var defaultValue: Float = 0
+private final class LevelFaderView: NSView {
+    var value: Float = 0 { didSet { if value != oldValue { needsDisplay = true } } }
+    var range: ClosedRange<Float> = 0...100 { didSet { if range != oldValue { needsDisplay = true } } }
+    var defaultValue: Float = 100
     var set: ((Float) -> Void)?
+    private var tracking: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
+    private var drag: (startX: CGFloat, startValue: Float, fine: Bool)? { didSet { needsDisplay = true } }
+    private var travel: CGFloat { max(1, bounds.width - 6) }
+    private let start: CGFloat = 3
 
-    func applyVisualValue(_ target: Double) {
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0
-            context.allowsImplicitAnimation = false
-            self.doubleValue = target
-            (self.cell as? NSSliderCell)?.doubleValue = target
-        }
-        needsLayout = true
-        needsDisplay = true
-        layoutSubtreeIfNeeded()
-        displayIfNeeded()
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
     }
 
-    private func resetToDefault() {
-        let target = Double(defaultValue)
-        applyVisualValue(target)
-        valueChanged()
-        // Re-apply on the next runloop turn to override any deferred AppKit knob layout from click 1.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.applyVisualValue(target)
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let scale = window?.backingScaleFactor ?? 1
+        let pixel = 1 / scale
+        let center = (bounds.midY * scale).rounded() / scale
+        let trim = range.lowerBound < 0
+        let thumb = (position(value) * scale).rounded() / scale
+        let origin = (position(trim ? 0 : range.lowerBound) * scale).rounded() / scale
+
+        let track = CGRect(x: start - pixel, y: center - 3, width: travel + 2 * pixel, height: 6)
+        context.setFillColor(NSColor(Desk.border).cgColor)
+        context.fill(track)
+        context.setFillColor(NSColor(Desk.canvas).cgColor)
+        context.fill(track.insetBy(dx: pixel, dy: pixel))
+        context.setFillColor(NSColor(Desk.blue.opacity(trim ? 0.75 : 0.65)).cgColor)
+        context.fill(CGRect(x: min(origin, thumb), y: center - 3 + pixel,
+                            width: abs(thumb - origin), height: 6 - 2 * pixel))
+        if trim {
+            context.setFillColor(NSColor(Desk.secondary).cgColor)
+            context.fill(CGRect(x: origin, y: center - 5, width: pixel, height: 10))
         }
+
+        let cap = CGRect(x: thumb - 2, y: center - 7, width: 4, height: 14)
+        context.setFillColor(NSColor(Desk.canvas).cgColor)
+        context.fill(cap)
+        context.setFillColor((hovered || drag != nil ? NSColor.white : NSColor(Desk.text)).cgColor)
+        context.fill(cap.insetBy(dx: pixel, dy: pixel))
     }
 
     override func mouseDown(with event: NSEvent) {
         if isResetClick(event.modifierFlags) || event.clickCount >= 2 {
-            resetToDefault()
+            apply(defaultValue)
+            displayIfNeeded()
             return
         }
-        if event.modifierFlags.contains(.shift), let window {
-            let start = doubleValue
-            let scale = (maxValue - minValue) / (10 * max(1, bounds.width - 10))
-            while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-                if next.type == .leftMouseUp { break }
-                doubleValue = min(maxValue, max(minValue, start + (next.locationInWindow.x - event.locationInWindow.x) * scale))
-                valueChanged()
-            }
-            return
-        }
-        super.mouseDown(with: event)
+        window?.makeFirstResponder(self)
+        let x = convert(event.locationInWindow, from: nil).x
+        let fine = event.modifierFlags.contains(.shift)
+        drag = (x, value, fine)
+        if !fine { apply(value(at: x)) }
     }
 
-    @objc func valueChanged() { set?(floatValue) }
+    override func mouseDragged(with event: NSEvent) {
+        guard let drag else { return }
+        let x = convert(event.locationInWindow, from: nil).x
+        if drag.fine {
+            apply(drag.startValue + Float((x - drag.startX) / (travel * 10)) * span)
+        } else {
+            apply(value(at: x))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) { drag = nil }
+
+    override func keyDown(with event: NSEvent) {
+        let step: Float = range.lowerBound < 0 ? 0.1 : 1
+        switch event.specialKey {
+        case .leftArrow, .downArrow: apply(value - step)
+        case .rightArrow, .upArrow: apply(value + step)
+        default: super.keyDown(with: event)
+        }
+    }
+
+    private var span: Float { range.upperBound - range.lowerBound }
+
+    private func position(_ value: Float) -> CGFloat {
+        start + travel * CGFloat((value - range.lowerBound) / span)
+    }
+
+    private func value(at x: CGFloat) -> Float {
+        range.lowerBound + Float((x - start) / travel) * span
+    }
+
+    private func apply(_ target: Float) {
+        value = min(range.upperBound, max(range.lowerBound, target))
+        set?(value)
+    }
 }
 
 private struct EditableNumericValue: View {
@@ -513,15 +602,21 @@ struct ChainSwitchesView: View {
     let engine: EngineController
 
     var body: some View {
-        HStack(spacing: 2) {
-            Button("Ø") { engine.setParams(chain, inverted: !chain.inverted) }
+        HStack(spacing: 3) {
+            Button { engine.setParams(chain, inverted: !chain.inverted) } label: {
+                Text("Ø").frame(maxWidth: .infinity)
+            }
                 .buttonStyle(DeskButton(signal: chain.inverted ? Desk.blue : nil)).help("Invert polarity")
-            Button("BYP") { engine.setParams(chain, bypassed: !chain.bypassed) }
+            Button { engine.setParams(chain, bypassed: !chain.bypassed) } label: {
+                Text("BYP").frame(maxWidth: .infinity)
+            }
                 .buttonStyle(DeskButton(signal: chain.bypassed ? Desk.amber : nil)).help("Bypass chain")
-            Button("MUTE") { engine.setParams(chain, muted: !chain.muted) }
+            Button { engine.setParams(chain, muted: !chain.muted) } label: {
+                Text("MUTE").frame(maxWidth: .infinity)
+            }
                 .buttonStyle(MuteDeskButton(active: chain.muted))
                 .help("Mute chain")
-        }.fixedSize()
+        }
     }
 }
 

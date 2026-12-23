@@ -163,7 +163,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
                 try? await Task.sleep(until: opened + .milliseconds(delay))
                 guard !Task.isCancelled, let self, let editor, self.editors[id] === editor,
                       !editor.pendingClose else { return }
-                if delay != 500, self.engine.previews.image(id) != nil { return }
+                if delay != 500, self.engine.previews.hasCapturedFrame(id) { return }
                 guard editor.state == .idle, editor.isCapturable else { continue }
                 self.engine.previews.capture(id, host: editor.host)
             }

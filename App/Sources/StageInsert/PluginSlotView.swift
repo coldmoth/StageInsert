@@ -24,7 +24,7 @@ struct PluginSlotView: View {
     private var list: Bool { stripWidth == nil }
     private var address: SlotAddress { SlotAddress(chain: chain.id, index: Int32(index)) }
     private var slot: Slot? { chain.slots[index] }
-    private var image: CGImage? { previews ? slot.flatMap { store.image($0.instanceID) } : nil }
+    private var image: CGImage? { previews ? slot.flatMap { store.image($0.instanceID, pluginIdentifier: $0.pluginIdentifier) } : nil }
 
     private func height(_ image: CGImage?) -> CGFloat {
         guard let width = stripWidth else { return listSlotHeight ?? 92 }
