@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @MainActor
@@ -9,12 +10,272 @@ func confirmReplacement(_ message: String, action: String = "Replace") -> Bool {
     return alert.runModal() == .alertFirstButtonReturn
 }
 
+private enum ChainInsertsDragState {
+    @MainActor static var isDragging = false
+}
+
+private struct ChainInsertsDragPayload: Codable {
+    let sessionUUID: UUID
+    let sourceChainID: Int32
+    let graphRevision: UInt64
+}
+
+/// Studio One-style `INSERTS` header bar: drag onto another channel to copy all inserts,
+/// or click the corner triangle `▾` for channel actions.
+struct ChainInsertsHeader: View {
+    @ObservedObject var chain: Chain
+    let engine: EngineController
+    @Binding var renameRequest: Int
+    @Binding var isDropTarget: Bool
+    var compact = false
+
+    private var occupiedCount: Int { chain.slots.compactMap { $0 }.count }
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 4) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(occupiedCount > 0 ? Desk.secondary : Desk.muted)
+                Text(occupiedCount > 0 ? "INSERTS · \(occupiedCount)" : "INSERTS")
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(occupiedCount > 0 ? Desk.text : Desk.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 22)
+
+            ChainInsertsDragSurface(chain: chain, engine: engine, isDropTarget: $isDropTarget)
+                .padding(.trailing, 20)
+                .help(occupiedCount > 0
+                      ? "Drag onto another channel to copy all inserts"
+                      : "Drop another channel's INSERTS header here to copy plugins")
+
+            HStack {
+                Spacer(minLength: 0)
+                ChainActionsMenu(chain: chain, engine: engine, renameRequest: $renameRequest)
+            }
+        }
+        .frame(height: compact ? 20 : 22)
+        .background(isDropTarget ? Desk.blue.opacity(0.22) : Desk.control)
+        .overlay(Rectangle().strokeBorder(isDropTarget ? Desk.blue : Desk.border, lineWidth: Desk.hairline))
+    }
+}
+
+struct ChainInsertsDropOverlay: NSViewRepresentable {
+    let chain: Chain
+    let engine: EngineController
+    @Binding var isDropTarget: Bool
+
+    func makeNSView(context: Context) -> DropReceiver { DropReceiver(self) }
+    func updateNSView(_ view: DropReceiver, context: Context) { view.owner = self }
+
+    final class DropReceiver: NSView {
+        static let pasteboardType = NSPasteboard.PasteboardType("org.stageinsert.chain-inserts")
+        var owner: ChainInsertsDropOverlay
+
+        init(_ owner: ChainInsertsDropOverlay) {
+            self.owner = owner
+            super.init(frame: .zero)
+            registerForDraggedTypes([Self.pasteboardType])
+        }
+        required init?(coder: NSCoder) { nil }
+
+        // Pass all normal mouse events through; intercept only while an INSERTS header is being dragged.
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard ChainInsertsDragState.isDragging else { return nil }
+            return super.hitTest(point)
+        }
+
+        private func resolveSource(_ sender: NSDraggingInfo) -> Chain? {
+            guard let data = sender.draggingPasteboard.data(forType: Self.pasteboardType),
+                  let payload = try? JSONDecoder().decode(ChainInsertsDragPayload.self, from: data),
+                  payload.sessionUUID == owner.engine.sessionUUID,
+                  payload.graphRevision == owner.engine.graphRevision,
+                  payload.sourceChainID != owner.chain.id,
+                  let source = owner.engine.chains.first(where: { $0.id == payload.sourceChainID }),
+                  source.slots.contains(where: { $0 != nil })
+            else { return nil }
+            return source
+        }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+
+        override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+            let valid = resolveSource(sender) != nil
+            if owner.isDropTarget != valid { owner.isDropTarget = valid }
+            return valid ? .copy : []
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) {
+            if owner.isDropTarget { owner.isDropTarget = false }
+        }
+
+        override func draggingEnded(_ sender: NSDraggingInfo) {
+            if owner.isDropTarget { owner.isDropTarget = false }
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            owner.isDropTarget = false
+            guard let source = resolveSource(sender) else { return false }
+            let target = owner.chain
+            let engine = owner.engine
+            let revision = engine.graphRevision
+            let existingCount = target.slots.compactMap { $0 }.count
+            if existingCount == 0 {
+                return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
+            }
+            DispatchQueue.main.async {
+                guard engine.graphRevision == revision,
+                      confirmReplacement("Replace \(existingCount) plugins on \"\(target.name)\" with inserts from \"\(source.name)\"?"),
+                      engine.graphRevision == revision else { return }
+                engine.copyChainSlots(from: source, to: target, replaceExisting: true)
+            }
+            return true
+        }
+    }
+}
+
+private struct ChainInsertsDragSurface: NSViewRepresentable {
+    let chain: Chain
+    let engine: EngineController
+    @Binding var isDropTarget: Bool
+
+    func makeNSView(context: Context) -> DragSurface { DragSurface(self) }
+    func updateNSView(_ view: DragSurface, context: Context) { view.owner = self }
+
+    final class DragSurface: NSView, NSDraggingSource {
+        private static let type = ChainInsertsDropOverlay.DropReceiver.pasteboardType
+        var owner: ChainInsertsDragSurface
+        private var startEvent: NSEvent?
+
+        init(_ owner: ChainInsertsDragSurface) {
+            self.owner = owner
+            super.init(frame: .zero)
+            registerForDraggedTypes([Self.type])
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func resetCursorRects() {
+            if owner.chain.slots.contains(where: { $0 != nil }) {
+                addCursorRect(bounds, cursor: .openHand)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            startEvent = event
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            startEvent = nil
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start = startEvent else { return }
+            let count = owner.chain.slots.compactMap { $0 }.count
+            guard count > 0 else { return }
+            let p = start.locationInWindow, q = event.locationInWindow
+            guard hypot(p.x - q.x, p.y - q.y) >= 4 else { return }
+            startEvent = nil
+
+            let payload = ChainInsertsDragPayload(
+                sessionUUID: owner.engine.sessionUUID,
+                sourceChainID: owner.chain.id,
+                graphRevision: owner.engine.graphRevision
+            )
+            let item = NSPasteboardItem()
+            guard let data = try? JSONEncoder().encode(payload), item.setData(data, forType: Self.type) else { return }
+            let drag = NSDraggingItem(pasteboardWriter: item)
+
+            let badgeText = "\(owner.chain.name) · \(count) inserts"
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            let textSize = (badgeText as NSString).size(withAttributes: attrs)
+            let size = NSSize(width: min(200, textSize.width + 16), height: 24)
+            let image = NSImage(size: size)
+            image.lockFocus()
+            NSColor(calibratedRed: 0.12, green: 0.14, blue: 0.17, alpha: 0.95).setFill()
+            NSRect(origin: .zero, size: size).fill()
+            NSColor(calibratedRed: 0.29, green: 0.62, blue: 1.0, alpha: 1.0).setStroke()
+            let borderPath = NSBezierPath(rect: NSRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5))
+            borderPath.stroke()
+            (badgeText as NSString).draw(at: NSPoint(x: 8, y: (size.height - textSize.height) / 2), withAttributes: attrs)
+            image.unlockFocus()
+
+            let local = convert(q, from: nil)
+            drag.setDraggingFrame(NSRect(x: local.x + 6, y: local.y - size.height / 2, width: size.width, height: size.height),
+                                  contents: image)
+            ChainInsertsDragState.isDragging = true
+            beginDraggingSession(with: [drag], event: event, source: self)
+        }
+
+        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            context == .withinApplication ? .copy : []
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            ChainInsertsDragState.isDragging = false
+        }
+
+        private func resolveSource(_ sender: NSDraggingInfo) -> Chain? {
+            guard let data = sender.draggingPasteboard.data(forType: Self.type),
+                  let payload = try? JSONDecoder().decode(ChainInsertsDragPayload.self, from: data),
+                  payload.sessionUUID == owner.engine.sessionUUID,
+                  payload.graphRevision == owner.engine.graphRevision,
+                  payload.sourceChainID != owner.chain.id,
+                  let source = owner.engine.chains.first(where: { $0.id == payload.sourceChainID }),
+                  source.slots.contains(where: { $0 != nil })
+            else { return nil }
+            return source
+        }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+
+        override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+            let valid = resolveSource(sender) != nil
+            if owner.isDropTarget != valid { owner.isDropTarget = valid }
+            return valid ? .copy : []
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) {
+            if owner.isDropTarget { owner.isDropTarget = false }
+        }
+
+        override func draggingEnded(_ sender: NSDraggingInfo) {
+            if owner.isDropTarget { owner.isDropTarget = false }
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            owner.isDropTarget = false
+            guard let source = resolveSource(sender) else { return false }
+            let target = owner.chain
+            let engine = owner.engine
+            let revision = engine.graphRevision
+            let existingCount = target.slots.compactMap { $0 }.count
+            if existingCount == 0 {
+                return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
+            }
+            DispatchQueue.main.async {
+                guard engine.graphRevision == revision,
+                      confirmReplacement("Replace \(existingCount) plugins on \"\(target.name)\" with inserts from \"\(source.name)\"?"),
+                      engine.graphRevision == revision else { return }
+                engine.copyChainSlots(from: source, to: target, replaceExisting: true)
+            }
+            return true
+        }
+    }
+}
+
 struct ChainActionsMenu: View {
     @ObservedObject var chain: Chain
     let engine: EngineController
     @Binding var renameRequest: Int
 
     var body: some View {
+        let hasPlugins = chain.slots.contains { $0 != nil }
         Menu {
             Button("Rename…") { renameRequest += 1 }
             Menu("Channel Color") {
@@ -29,38 +290,55 @@ struct ChainActionsMenu: View {
                 }.pickerStyle(.inline).labelsHidden()
             }
             Divider()
-            Menu("Copy Inserts To") {
-                ForEach(engine.chains.filter { $0 !== chain }) { other in
-                    InsertDestination(source: chain, target: other, engine: engine)
-                }
-            }.disabled(engine.chains.count < 2)
             Button("Duplicate Channel") { engine.duplicateChain(chain) }
+            Button("Clear Inserts…") {
+                if confirmReplacement("Remove all plugins from \"\(chain.name)\"?", action: "Clear") {
+                    engine.clearSlots(in: chain)
+                }
+            }.disabled(!hasPlugins)
             Divider()
             Button("Delete Channel…", role: .destructive) {
-                if chain.slots.allSatisfy({ $0 == nil }) ||
-                    confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
-                    engine.remove(chain)
-                }
+                deleteChannel(chain, engine: engine)
             }
-        } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 24)
+        } label: {
+            Image(systemName: "arrowtriangle.down.fill")
+                .font(.system(size: 7))
+                .foregroundStyle(Desk.secondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 20)
         .help("Channel actions")
     }
 }
 
-private struct InsertDestination: View {
-    let source: Chain
-    @ObservedObject var target: Chain
+struct ChannelDeleteButton: View {
+    let chain: Chain
     let engine: EngineController
+    @State private var hovered = false
 
     var body: some View {
-        let count = target.slots.compactMap { $0 }.count
-        let label = String(format: "%02d", target.id) + " \(target.name) · \(count)/\(target.slots.count)"
-        Button(label) {
-            let revision = engine.graphRevision
-            guard count == 0 || confirmReplacement("Replace \(count) plugins on \"\(target.name)\"?"),
-                  revision == engine.graphRevision else { return }
-            engine.copyChainSlots(from: source, to: target, replaceExisting: count > 0)
+        Button { deleteChannel(chain, engine: engine) } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(hovered ? Desk.red : Desk.secondary)
+                .frame(width: 20, height: 20)
+                .background(hovered ? Desk.red.opacity(0.14) : Desk.control)
+                .overlay(Rectangle().strokeBorder(hovered ? Desk.red.opacity(0.75) : Desk.border, lineWidth: Desk.hairline))
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("Delete channel")
+    }
+}
+
+@MainActor
+func deleteChannel(_ chain: Chain, engine: EngineController) {
+    if chain.slots.allSatisfy({ $0 == nil }) ||
+        confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
+        engine.remove(chain)
     }
 }

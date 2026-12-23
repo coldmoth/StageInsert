@@ -101,6 +101,7 @@ final class EngineController: ObservableObject {
     private var scanRun: ScanRun?
     private var scanWatchdog: Timer?
     private var scanKillTask: Task<Void, Never>?
+    private var lastLiveScanReload: TimeInterval = 0
     let previews = PluginPreviewStore()
     let sessionUUID = UUID()
     private(set) var graphRevision: UInt64 = 0
@@ -113,11 +114,15 @@ final class EngineController: ObservableObject {
     @Published private(set) var audio = SIAudioStatus()
     @Published private(set) var bypassed = false
     @Published private(set) var scanning = false
+    @Published private(set) var scanCompleted = 0
+    @Published private(set) var scanTotal = 0
+    @Published private(set) var scanCurrentItem = ""
     @Published private(set) var scanStatus = ""
     @Published private(set) var blacklistedCount: Int32 = 0
     @Published private(set) var openEditors: Set<SlotAddress> = []
     @Published var error: String?
     @Published var picking: SlotAddress?
+    @Published var showingPluginManager = false
 
     var inputDevice: String { cString(audio.input_device) }
     var outputDevice: String { cString(audio.output_device) }
@@ -478,6 +483,24 @@ final class EngineController: ObservableObject {
         else { error = "Could not unload the plugin." }
     }
 
+    func clearSlots(in chain: Chain) {
+        guard let handle else { return }
+        windows.close(chain: chain.id)
+        for index in chain.slots.indices where chain.slots[index] != nil {
+            if let old = chain.slots[index] { previews.invalidate(old.instanceID) }
+            _ = si_engine_unload_plugin(handle, chain.id, Int32(index))
+        }
+        refreshSlots(chain)
+    }
+
+    func captureOpenPreviews() {
+        windows.captureVisibleEditors()
+    }
+
+    func openPluginManager() {
+        if picking == nil { showingPluginManager = true }
+    }
+
     func setSlotBypass(_ address: SlotAddress, chain: Chain, bypassed: Bool) {
         guard let handle else { return }
         if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) { refreshSlots(chain) }
@@ -560,10 +583,40 @@ final class EngineController: ObservableObject {
                 return
             }
             scanning = true
+            scanCompleted = 0
+            scanTotal = scanCandidates.count
+            scanCurrentItem = scanCandidateLabel(at: 0)
+            lastLiveScanReload = ProcessInfo.processInfo.systemUptime
             launchScanner(helper, at: 0)
         } catch {
             finishScan(error: error.localizedDescription)
         }
+    }
+
+    func stopScan() {
+        guard scanning else { return }
+        let done = scanCompleted
+        let total = scanTotal
+        let process = scanRun?.process
+        stopScanRun()
+        if let process, process.isRunning {
+            process.terminate()
+            let pid = process.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if process.isRunning { kill(pid, SIGKILL) }
+            }
+        }
+        if let handle { reloadScanResults(handle) }
+        finishScan(stoppedAt: (done, total))
+    }
+
+    private func scanCandidateLabel(at index: Int) -> String {
+        guard scanCandidates.indices.contains(index) else { return "" }
+        let candidate = scanCandidates[index]
+        let raw = candidate.identifier
+        let tail = (raw as NSString).lastPathComponent
+        let clean = tail.isEmpty ? raw : tail
+        return "\(formatName(candidate.format)): \(clean)"
     }
 
     private func launchScanner(_ helper: URL, at index: Int) {
@@ -588,7 +641,10 @@ final class EngineController: ObservableObject {
             }
         }
         scanRun = ScanRun(process: process, output: pipe, startIndex: index, completed: index)
-        scanStatus = "Scanning \(index)/\(scanCandidates.count)…"
+        scanCompleted = index
+        scanTotal = scanCandidates.count
+        scanCurrentItem = scanCandidateLabel(at: index)
+        scanStatus = "Scanning \(index)/\(scanCandidates.count)"
         do {
             try process.run()
             armScanWatchdog(for: process)
@@ -614,8 +670,16 @@ final class EngineController: ObservableObject {
         }
         scanRun = run
         if run.completed > previous {
-            scanStatus = "Scanning \(run.completed)/\(scanCandidates.count)…"
+            scanCompleted = run.completed
+            scanTotal = scanCandidates.count
+            scanCurrentItem = scanCandidateLabel(at: run.completed)
+            scanStatus = "Scanning \(run.completed)/\(scanCandidates.count)"
             armScanWatchdog(for: process)
+            let now = ProcessInfo.processInfo.systemUptime
+            if let handle, now - lastLiveScanReload >= 0.45 || run.completed == scanCandidates.count {
+                lastLiveScanReload = now
+                reloadScanResults(handle)
+            }
         }
     }
 
@@ -692,18 +756,23 @@ final class EngineController: ObservableObject {
         scanRun = nil
     }
 
-    private func finishScan(error message: String? = nil) {
+    private func finishScan(error message: String? = nil, stoppedAt: (Int, Int)? = nil) {
         if let scanDirectory { try? FileManager.default.removeItem(at: scanDirectory) }
         scanDirectory = nil
         scanCandidates = []
         scanning = false
+        scanCompleted = 0
+        scanTotal = 0
+        scanCurrentItem = ""
         if let message {
             scanStatus = "Scan failed."
             error = message
+        } else if let (done, total) = stoppedAt {
+            scanStatus = "Stopped at \(done)/\(total) — Scan New resumes"
         } else {
             scanStatus = blacklistedCount > 0
-                ? "\(plugins.count) effects (\(blacklistedCount) skipped)"
-                : "\(plugins.count) effects available"
+                ? "\(plugins.count) plugins (\(blacklistedCount) skipped)"
+                : "\(plugins.count) plugins ready"
         }
     }
 }

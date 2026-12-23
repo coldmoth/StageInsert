@@ -25,9 +25,15 @@ struct PluginSlotView: View {
     private var image: CGImage? { previews ? slot.flatMap { store.image($0.instanceID) } : nil }
 
     private func height(_ image: CGImage?) -> CGFloat {
-        guard let width = stripWidth else { return previews ? 84 : 72 }
-        guard image != nil else { return 30 }
-        return width < 208 ? 34 : width < 288 ? 54 : width < 352 ? 100 : 118
+        guard let width = stripWidth else { return previews ? 92 : 72 }
+        guard image != nil else { return 28 }
+        return width < 208 ? 68 : width < 288 ? 96 : width < 352 ? 116 : 132
+    }
+
+    private func slotTooltip(_ slot: Slot?) -> String {
+        guard let slot else { return "Add plugin" }
+        let lat = slot.latency > 0 ? " · \(Desk.ms(slot.latency))" : ""
+        return "\(slot.name) (\(slot.format)\(lat))"
     }
 
     var body: some View {
@@ -37,12 +43,14 @@ struct PluginSlotView: View {
                 if let slot {
                     content(slot, frame, proxy.size.width)
                 } else {
-                    Image(systemName: "plus").foregroundStyle(Desk.muted)
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Desk.muted)
                 }
                 PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
                     .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
-                    .help(slot?.name ?? "Add plugin")
-                if let slot { controls(slot) }
+                    .help(slotTooltip(slot))
+                if let slot { controls(slot, hasPreview: frame != nil) }
                 if let cue { feedback(cue).allowsHitTesting(false) }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -55,59 +63,119 @@ struct PluginSlotView: View {
         .onHover { hovered = $0 }
     }
 
-    private func thumbnail(_ frame: CGImage) -> some View {
-        Image(decorative: frame, scale: 1).resizable().aspectRatio(contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Desk.canvas)
-            .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+    private func previewBackdrop(_ frame: CGImage, slot: Slot) -> some View {
+        ZStack(alignment: .bottom) {
+            Image(decorative: frame, scale: 1)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Desk.canvas)
+
+            LinearGradient(
+                colors: [Color.clear, Desk.canvas.opacity(0.82), Desk.canvas.opacity(0.94)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 24)
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 4) {
+                    Text(slot.name)
+                        .font(.system(size: list ? 9.5 : 10, weight: .semibold))
+                        .foregroundStyle(Desk.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    if slot.latency > 0 {
+                        Text(String(format: "%.1fms", slot.latency))
+                            .font(.system(size: 8.5, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                            .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 5)
+                .padding(.bottom, 3)
+            }
+            .allowsHitTesting(false)
+        }
+        .clipped()
     }
 
     @ViewBuilder private func content(_ slot: Slot, _ frame: CGImage?, _ width: CGFloat) -> some View {
-        let title = Text(slot.name).lineLimit(1).truncationMode(.tail)
-        let format = Text(slot.format).foregroundStyle(Desk.secondary)
-        let latency = Text(String(format: "%.1f ms", slot.latency)).foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
-        if let stripWidth {
-            let header = HStack(spacing: 3) {
-                title.frame(maxWidth: .infinity, alignment: .leading)
-                if stripWidth >= 252 { format }
-                if frame == nil || stripWidth >= 288 { latency }
-            }.lineLimit(1).frame(height: 24).padding(.horizontal, 24)
-            if let frame, stripWidth >= 288 {
-                VStack(spacing: 1) { header; thumbnail(frame).padding(3) }
-            } else if let frame {
-                HStack(spacing: 3) {
-                    thumbnail(frame).frame(width: stripWidth < 208 ? 44 : 84, height: stripWidth < 208 ? 28 : 48)
-                    VStack(alignment: .leading, spacing: 1) {
-                        title
-                        if stripWidth >= 208 { HStack(spacing: 2) { format; latency }.lineLimit(1).minimumScaleFactor(0.7) }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(.horizontal, 24)
-            } else { header }
+        if let frame {
+            previewBackdrop(frame, slot: slot)
         } else {
-            VStack(spacing: 1) {
-                title
-                if width >= 72 { HStack(spacing: 2) { format; latency }.lineLimit(1).minimumScaleFactor(0.7) }
-                if let frame { thumbnail(frame).frame(height: 32) }
-            }.padding(.horizontal, 2).padding(.bottom, 24)
+            let title = Text(slot.name).lineLimit(1).truncationMode(.tail)
+            let latency = Text(String(format: "%.1fms", slot.latency))
+                .font(.system(size: 9, design: .monospaced).monospacedDigit())
+                .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+            if stripWidth != nil {
+                HStack(spacing: 4) {
+                    title.frame(maxWidth: .infinity, alignment: .leading)
+                    if slot.latency > 0 { latency.fixedSize() }
+                }
+                .lineLimit(1)
+                .padding(.leading, 22)
+                .padding(.trailing, hovered ? 22 : 6)
+            } else {
+                VStack(spacing: 2) {
+                    title.font(.system(size: 10, weight: .semibold))
+                    if slot.latency > 0 {
+                        latency
+                    } else if width >= 64 {
+                        Text(slot.format).font(.system(size: 9)).foregroundStyle(Desk.muted)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.top, 16)
+            }
         }
     }
 
-    private func controls(_ slot: Slot) -> some View {
+    private func controls(_ slot: Slot, hasPreview: Bool) -> some View {
         HStack(spacing: 0) {
             Button {
                 engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed)
             } label: {
-                Circle().fill(slot.bypassed ? Desk.amber : Desk.green).frame(width: 6, height: 6)
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-            }.help(slot.bypassed ? "Enable plugin" : "Bypass plugin")
+                ZStack {
+                    if hasPreview {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Desk.canvas.opacity(0.76))
+                            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Desk.border.opacity(0.8), lineWidth: Desk.hairline))
+                            .frame(width: 16, height: 16)
+                    }
+                    Circle()
+                        .fill(slot.bypassed ? Desk.amber : Desk.green)
+                        .frame(width: 6, height: 6)
+                }
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+            }
+            .help(slot.bypassed ? "Enable plugin" : "Bypass plugin")
+
             Spacer(minLength: 0)
+
             if hovered {
                 Button { engine.unload(address, chain: chain) } label: {
-                    Image(systemName: "xmark").foregroundStyle(Desk.red).frame(width: 24, height: 24).contentShape(Rectangle())
-                }.help("Remove plugin")
+                    ZStack {
+                        if hasPreview {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Desk.canvas.opacity(0.84))
+                                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Desk.border.opacity(0.8), lineWidth: Desk.hairline))
+                                .frame(width: 16, height: 16)
+                        }
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Desk.red)
+                    }
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+                }
+                .help("Remove plugin")
             }
-        }.buttonStyle(.plain)
-        .frame(maxHeight: .infinity, alignment: list ? .bottom : (stripWidth ?? 0) >= 288 ? .top : .center)
+        }
+        .buttonStyle(.plain)
+        .padding(hasPreview ? 2 : 0)
+        .frame(maxHeight: .infinity, alignment: (hasPreview || list) ? .top : .center)
     }
 
     @ViewBuilder private func feedback(_ cue: SlotCue) -> some View {

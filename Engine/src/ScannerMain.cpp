@@ -2,18 +2,51 @@
 
 #include <cerrno>
 #include <charconv>
+#include <csignal>
 #include <cstdio>
+#include <exception>
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace
 {
+alignas(16) unsigned char gAltSignalStack[65536];
+
+void crashSignalHandler(int sig)
+{
+    _exit(128 + (sig & 0x7f));
+}
+
+void installCrashGuards()
+{
+    rlimit coreLimit{0, 0};
+    setrlimit(RLIMIT_CORE, &coreLimit);
+
+    stack_t altStack{};
+    altStack.ss_sp = gAltSignalStack;
+    altStack.ss_size = sizeof(gAltSignalStack);
+    altStack.ss_flags = 0;
+    sigaltstack(&altStack, nullptr);
+
+    struct sigaction sa{};
+    sa.sa_handler = crashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+
+    constexpr int kCrashSignals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+    for (int sig : kCrashSignals)
+        sigaction(sig, &sa, nullptr);
+
+    std::set_terminate([]() { _exit(128 + SIGABRT); });
+}
+
 bool writeProgress(const char* path, const char* state, size_t index)
 {
     const auto marker = std::string(state) + " " + std::to_string(index) + "\n";
@@ -55,6 +88,7 @@ bool writeProgress(const char* path, const char* state, size_t index)
 
 int main(int argc, char* argv[])
 {
+    installCrashGuards();
     size_t start = 0;
     if (argc != 5 || std::string_view(argv[1]) != "--scan-range")
     {
@@ -107,6 +141,7 @@ int main(int argc, char* argv[])
             std::fputs("Could not persist TRY marker\n", stderr);
             return 1;
         }
+        installCrashGuards();
         if (si_engine_scan_single_plugin(engine.get(), format.c_str(), candidate.c_str()) < 0)
         {
             writeProgress(argv[4], "ERR", idx);

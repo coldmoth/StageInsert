@@ -12,7 +12,7 @@ struct TopBarView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            toolbar(compact: proxy.size.width < 1180)
+            toolbar(compact: proxy.size.width < 1140)
         }.frame(height: 48)
     }
 
@@ -30,19 +30,38 @@ struct TopBarView: View {
                  ? "\(Desk.rate(engine.audio.sample_rate)) · \(Desk.samples(engine.audio.buffer_size))"
                  : "Audio stopped")
             .foregroundStyle(engine.audio.is_running ? Desk.text : Desk.red)
+            .fixedSize()
             Text(String(format: "CPU %.1f%%", engine.audio.cpu_load * 100))
+                .fixedSize()
             Button("XRUN \(engine.audio.dropout_count)") { engine.resetDropouts() }
                 .buttonStyle(DeskButton(signal: engine.audio.dropout_count > 0 ? Desk.red : nil))
                 .fixedSize()
                 .help("Audio dropouts (XRUN) — click to reset")
-            Button("Reset Peaks") { engine.resetAllPeaks() }.buttonStyle(DeskButton())
             Spacer(minLength: 4)
             if engine.scanning {
-                ProgressView().controlSize(.small).accessibilityLabel("Scanning AU and VST3")
-                Text(engine.scanStatus).frame(maxWidth: compact ? 48 : 100)
-                    .font(Desk.number.monospacedDigit())
-                    .foregroundStyle(Desk.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Button { engine.openPluginManager() } label: {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
+                            Text("Scanning \(engine.scanCompleted)/\(engine.scanTotal)")
+                                .font(Desk.number.monospacedDigit())
+                                .foregroundStyle(Desk.text)
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 24)
+                        .background(Desk.control)
+                        .overlay(Rectangle().strokeBorder(Desk.blue, lineWidth: Desk.hairline))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Plugins & Scanner window")
+
+                    Button("Stop") { engine.stopScan() }
+                        .buttonStyle(DeskButton(signal: Desk.red))
+                        .fixedSize()
+                        .help("Stop plugin scan now — scanned plugins are kept")
+                }
             }
             Picker("Layout", selection: prefs.$layout) {
                 ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -54,41 +73,116 @@ struct TopBarView: View {
                 Menu("View") {
                     WidthCommands(shortcuts: false)
                     Toggle("Show Plugin Previews", isOn: prefs.$previews)
+                    Divider()
+                    Button("Reset All Peaks") { engine.resetAllPeaks() }
                 }.fixedSize()
             } else {
                 if prefs.layout == .strips {
-                    Text("Width")
-                    Slider(value: prefs.$width, in: 168...384, step: 2)
-                        .controlSize(.small).frame(width: 92)
-                        .simultaneousGesture(TapGesture(count: 2).onEnded { prefs.width = 252 })
-                        .help("Double-click to reset strip width")
-                }
-                Toggle("Previews", isOn: prefs.$previews).toggleStyle(.button)
-            }
-            Button("+ Chain") { engine.addChain() }.buttonStyle(DeskButton())
-            if compact {
-                Menu {
-                    Button("Scan") { engine.scan() }
-                    Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
-                } label: { Image(systemName: "ellipsis") }.fixedSize().disabled(engine.scanning)
-            } else {
-                Button("Scan") { engine.scan() }
-                    .buttonStyle(DeskButton())
-                    .disabled(engine.scanning)
-                    .contextMenu {
-                        Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
-                            .disabled(engine.scanning)
+                    HStack(spacing: 5) {
+                        Text("WIDTH")
+                            .font(Desk.label)
+                            .foregroundStyle(Desk.secondary)
+                        ProFlatSlider(value: prefs.$width, range: 168...384, step: 2, defaultValue: 252)
+                            .frame(width: 96, height: 22)
+                            .help("Channel strip width — double-click or Option-click to reset")
                     }
-                    .help(engine.scanStatus.isEmpty ? "Scan All AU & VST3" : engine.scanStatus)
+                }
+                Button("Previews") { prefs.previews.toggle() }
+                    .buttonStyle(DeskButton(signal: prefs.previews ? Desk.blue : nil))
+                    .fixedSize()
+                    .help("Toggle static plugin slot previews")
+            }
+            if !engine.scanning {
+                Menu {
+                    Button("Scan New (Resume)") { engine.scan(rescanAll: false) }
+                    Button("Full Rescan (Clear Blacklist)") { engine.scan(rescanAll: true) }
+                    Divider()
+                    Button("Plugins & Scanner… (\(engine.plugins.count))") { engine.openPluginManager() }
+                } label: {
+                    Text(compact ? "Plugins" : "Plugins (\(engine.plugins.count))")
+                        .font(Desk.label.monospacedDigit())
+                        .foregroundStyle(Desk.text)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 24)
+                        .background(Desk.control)
+                        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Scan new plugins, full rescan, or browse plugin library")
             }
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
+                .fixedSize()
         }
         .font(Desk.number.monospacedDigit())
         .padding(.horizontal, 10)
         .frame(height: 48)
         .background(Desk.surface)
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
+    }
+}
+
+private struct ProFlatSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let defaultValue: Double
+    @State private var hovered = false
+    @State private var dragging = false
+
+    private var normalized: Double {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return 0 }
+        return min(1, max(0, (value - range.lowerBound) / span))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(1, proxy.size.width)
+            let thumbW: CGFloat = 8
+            let trackW = max(1, width - thumbW)
+            let thumbX = CGFloat(normalized) * trackW
+
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Desk.canvas)
+                    .frame(height: 4)
+                    .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+
+                Rectangle()
+                    .fill(dragging || hovered ? Desk.blue : Desk.blue.opacity(0.65))
+                    .frame(width: thumbX + thumbW / 2, height: 4)
+
+                Rectangle()
+                    .fill(dragging ? Desk.blue : hovered ? Desk.text : Desk.secondary)
+                    .frame(width: thumbW, height: 14)
+                    .overlay(Rectangle().strokeBorder(Desk.canvas, lineWidth: Desk.hairline))
+                    .offset(x: thumbX)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        if NSEvent.modifierFlags.intersection([.option, .command]).isEmpty == false {
+                            value = defaultValue
+                            return
+                        }
+                        dragging = true
+                        let frac = min(1, max(0, (gesture.location.x - thumbW / 2) / trackW))
+                        let raw = range.lowerBound + Double(frac) * (range.upperBound - range.lowerBound)
+                        let snapped = step > 0 ? (raw / step).rounded() * step : raw
+                        value = min(range.upperBound, max(range.lowerBound, snapped))
+                    }
+                    .onEnded { _ in dragging = false }
+            )
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded { value = defaultValue }
+            )
+            .onHover { hovered = $0 }
+        }
     }
 }
 

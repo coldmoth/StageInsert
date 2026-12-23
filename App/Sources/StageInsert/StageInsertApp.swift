@@ -14,7 +14,7 @@ struct StageInsertApp: App {
                 .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1120, height: 680)
-        .commands { RackCommands(focus: focus) }
+        .commands { RackCommands(focus: focus, engine: delegate.engine) }
         .windowResizability(.contentMinSize)
     }
 }
@@ -77,7 +77,7 @@ private struct RackView: View {
                                 LazyVStack(spacing: 3) {
                                     ForEach(engine.chains) { chain in
                                         ChainRowView(chain: chain, engine: engine, inputs: engine.audio.input_channels,
-                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1206)
+                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1226)
                                             .id(chain.id)
                                     }
                                     Button { engine.addChain() } label: {
@@ -109,7 +109,11 @@ private struct RackView: View {
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
         .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }
-        .engineAlert(engine, when: engine.picking == nil)
+        .sheet(isPresented: $engine.showingPluginManager) { PluginPickerSheet(engine: engine, address: nil) }
+        .onChange(of: prefs.previews) { _, enabled in
+            if enabled { engine.captureOpenPreviews() }
+        }
+        .engineAlert(engine, when: engine.picking == nil && !engine.showingPluginManager)
     }
 }
 

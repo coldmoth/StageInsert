@@ -19,25 +19,34 @@ struct RackEmptyArea: NSViewRepresentable {
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard !occupied.contains(convert(point, from: superview)),
-                  let event = NSApp.currentEvent, event.type == .leftMouseDown,
-                  event.clickCount == 2, event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
-            else { return nil }
-            return super.hitTest(point)
+            let local = convert(point, from: superview)
+            guard bounds.contains(local), !occupied.contains(local) else { return nil }
+            return self
         }
 
         override func mouseDown(with event: NSEvent) {
-            guard event.type == .leftMouseDown, event.clickCount == 2,
-                  event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty else { return }
-            add?()
+            let local = convert(event.locationInWindow, from: nil)
+            guard !occupied.contains(local) else { return }
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard modifiers.isEmpty else { return }
+            if event.clickCount == 1 {
+                window?.makeFirstResponder(nil)
+            } else if event.clickCount == 2 {
+                add?()
+            }
         }
     }
 
     func makeNSView(context: Context) -> Background {
         let view = Background()
         view.focus = focus
+        view.occupied = occupied
+        view.add = add
         return view
     }
 
-    func updateNSView(_ view: Background, context: Context) { view.add = add }
+    func updateNSView(_ view: Background, context: Context) {
+        view.occupied = occupied
+        view.add = add
+    }
 }

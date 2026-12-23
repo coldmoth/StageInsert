@@ -54,7 +54,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
             defer { start = nil }
             guard start != nil, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
             if slot == nil { engine.picking = address }
-            else { engine.openEditorIfAvailable(address) }
+            else { engine.toggleEditor(address, chain: chain) }
         }
 
         override func mouseDragged(with event: NSEvent) {
@@ -149,7 +149,8 @@ struct PluginDragCoordinator: NSViewRepresentable {
             }
             menu.autoenablesItems = false
             if let slot {
-                add("Open Editor", #selector(openEditor)).isEnabled = slot.hasEditor
+                let isOpen = engine.openEditors.contains(address)
+                add(isOpen ? "Hide Editor" : "Open Editor", #selector(toggleEditor)).isEnabled = slot.hasEditor
                 add("Bypass", #selector(bypass)).state = slot.bypassed ? .on : .off
                 _ = add("Duplicate", #selector(duplicateSlot))
                 menu.addItem(.separator())
@@ -158,7 +159,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
             return menu
         }
         @objc private func addPlugin() { engine.picking = address }
-        @objc private func openEditor() { engine.openEditorIfAvailable(address) }
+        @objc private func toggleEditor() { engine.toggleEditor(address, chain: chain) }
         @objc private func removeSlot() { engine.unload(address, chain: chain) }
         @objc private func bypass() {
             if let slot { engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed) }

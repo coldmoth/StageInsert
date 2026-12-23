@@ -9,17 +9,21 @@ struct ChainRowView: View {
     let scrollInserts: Bool
     @AppStorage("rack.showPreviews") private var previews = true
     @State private var renameRequest = 0
+    @State private var insertsDropTarget = false
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 7) {
+            VStack(spacing: 3) {
                 HStack(spacing: 3) {
                     ChannelColorPicker(chain: chain)
                     Text(String(chain.id)).font(Desk.label.monospacedDigit())
-                    ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: 15)
+                    ChainNameView(chain: chain, engine: engine, renameRequest: renameRequest, size: 14)
+                    ChannelDeleteButton(chain: chain, engine: engine)
                 }
-                ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs)
-            }.padding(.horizontal, 8).frame(width: 176)
+                ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: true)
+                ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest,
+                                   isDropTarget: $insertsDropTarget, compact: true)
+            }.padding(.horizontal, 8).frame(width: 196)
             io(true)
             GeometryReader { proxy in
                 if scrollInserts {
@@ -29,19 +33,35 @@ struct ChainRowView: View {
                 } else {
                     inserts
                 }
-            }.frame(height: previews ? 84 : 72)
+            }.frame(height: previews ? 92 : 72)
             io(false)
             VStack(spacing: 8) {
                 ChainSwitchesView(chain: chain, engine: engine)
-                HStack(spacing: 3) {
-                    ChainLatencyView(chain: chain)
-                    ChainActionsMenu(chain: chain, engine: engine, renameRequest: $renameRequest)
-                }
+                ChainLatencyView(chain: chain)
             }.padding(.horizontal, 6).frame(width: 150)
         }
         .frame(height: previews ? 116 : 84)
         .background(Desk.surface)
         .overlay(alignment: .leading) { chain.accent.frame(width: 4) }
+        .overlay {
+            ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
+        }
+        .overlay {
+            if insertsDropTarget {
+                Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
+                    .overlay {
+                        Text("Copy Inserts")
+                            .font(Desk.label)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Desk.canvas)
+                            .overlay(Rectangle().strokeBorder(Desk.blue, lineWidth: Desk.hairline))
+                            .foregroundStyle(Desk.blue)
+                    }
+                    .allowsHitTesting(false)
+            } else {
+                Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false)
+            }
+        }
     }
 
     private var inserts: some View {
@@ -56,9 +76,11 @@ struct ChainRowView: View {
     private func io(_ input: Bool) -> some View {
         VStack(spacing: 7) {
             MeterView(state: input ? chain.inputMeter : chain.outputMeter, label: input ? "IN" : "OUT",
-                      stereo: chain.stereo, horizontal: true) {
-                engine.resetChainPeak(chainId: chain.id, mask: UInt32(input ? SI_PEAK_RESET_IN : SI_PEAK_RESET_OUT))
-            }.frame(height: 28)
+                      stereo: chain.stereo, horizontal: true,
+                      reset: {
+                          engine.resetChainPeak(chainId: chain.id, mask: UInt32(input ? SI_PEAK_RESET_IN : SI_PEAK_RESET_OUT))
+                      },
+                      resetAll: { engine.resetAllPeaks() }).frame(height: 28)
             ChainLevelsView(chain: chain, engine: engine, compact: true, input: input).frame(height: 28)
         }
         .padding(.top, 10).padding(.horizontal, 6)

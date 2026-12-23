@@ -37,6 +37,7 @@ struct MeterView: View {
     let stereo: Bool
     var horizontal = false
     let reset: () -> Void
+    var resetAll: (() -> Void)? = nil
     private let ticks = [-6, -12, -24, -48]
 
     var body: some View {
@@ -71,7 +72,13 @@ struct MeterView: View {
         let db = state.maximum > 0 ? 20 * log10(state.maximum) : -Float.infinity
         let clip = state.clipped || db >= 0
         let value = db.isFinite ? String(format: db > 0 ? "+%.1f" : "%.1f", db) : "−∞"
-        return Button(action: reset) {
+        return Button {
+            if NSEvent.modifierFlags.contains(.option), let resetAll {
+                resetAll()
+            } else {
+                reset()
+            }
+        } label: {
             VStack(spacing: 0) {
                 Text(value).font(.system(size: 12, weight: .medium).monospacedDigit())
                 Text("CLIP").font(.system(size: 9, weight: .bold)).opacity(clip ? 1 : 0)
@@ -81,7 +88,7 @@ struct MeterView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Reset \(label) peak, \(value) dBFS")
-        .help("Reset \(label) peak hold (dBFS)")
+        .help("Click to reset \(label) peak. Option-click to reset all peaks.")
     }
 
     private var bars: some View {

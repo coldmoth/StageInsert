@@ -104,7 +104,24 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.center()
         fit(editor, width, height, centerOnly: true)
         panel.makeKeyAndOrderFront(nil)
+        scheduleInitialCapture(for: id)
         return true
+    }
+
+    func captureVisibleEditors() {
+        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.panel.isVisible && editor.host.displayed {
+            onBeforeCloseEditor?(id, editor.host, {})
+        }
+    }
+
+    private func scheduleInitialCapture(for id: UInt64) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard let self, let editor = self.editors[id],
+                  editor.state == .idle, !editor.pendingClose,
+                  editor.panel.isVisible, editor.host.displayed else { return }
+            self.onBeforeCloseEditor?(id, editor.host, {})
+        }
     }
 
     func registerCallback(_ handle: OpaquePointer) {

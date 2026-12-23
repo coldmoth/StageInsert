@@ -38,6 +38,7 @@ final class RackFocus: ObservableObject {
 
 struct RackCommands: Commands {
     @ObservedObject var focus: RackFocus
+    @ObservedObject var engine: EngineController
     var prefs = RackPreferences()
 
     var body: some Commands {
@@ -45,7 +46,11 @@ struct RackCommands: Commands {
             WidthCommands().disabled(!focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
-            Toggle("Enhanced GPU Preview Capture (Screen Recording)", isOn: prefs.$enhanced)
+            Toggle("GPU Plugin Snapshots (Uses macOS Screen Permission)", isOn: prefs.$enhanced)
+            Divider()
+            Button("Reset All Peaks") { engine.resetAllPeaks() }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            Button("Plugins & Scanner…") { engine.openPluginManager() }
         }
     }
 }

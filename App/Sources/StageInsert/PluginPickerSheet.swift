@@ -2,29 +2,56 @@ import SwiftUI
 
 struct PluginPickerSheet: View {
     @ObservedObject var engine: EngineController
-    let address: SlotAddress
+    let address: SlotAddress?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var searchFocused: Bool
     @State private var search = ""
     @State private var format = "All"
     @State private var selection: Plugin.ID?
 
+    private var formatFiltered: [Plugin] {
+        format == "All" ? engine.plugins : engine.plugins.filter { $0.format == format }
+    }
+
     private var matches: [Plugin] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return engine.plugins.filter { plugin in
-            (format == "All" || plugin.format == format) &&
-                (query.isEmpty || plugin.name.localizedStandardContains(query) ||
-                 plugin.manufacturer.localizedStandardContains(query))
+        guard !query.isEmpty else { return formatFiltered }
+        let scored: [(plugin: Plugin, score: Int)] = formatFiltered.compactMap { plugin in
+            guard let score = PluginFuzzyMatcher.score(query: query, name: plugin.name,
+                                                       manufacturer: plugin.manufacturer, format: plugin.format)
+            else { return nil }
+            return (plugin, score)
         }
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.plugin.name.localizedStandardCompare(rhs.plugin.name) == .orderedAscending
+        }.map(\.plugin)
+    }
+
+    private var countSummary: String {
+        let total = engine.plugins.count
+        let shown = matches.count
+        var parts = shown == total ? "\(total) plugins" : "\(shown) of \(total) plugins"
+        if engine.blacklistedCount > 0 {
+            parts += " · \(engine.blacklistedCount) skipped"
+        }
+        return parts
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Add Plugin").font(.system(size: 13, weight: .semibold))
+            HStack(alignment: .firstTextBaseline) {
+                Text(address != nil ? "Add Plugin" : "Plugins & Scanner")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(countSummary)
+                    .font(Desk.number.monospacedDigit())
+                    .foregroundStyle(Desk.secondary)
+            }
             HStack {
-                TextField("Search plugins", text: $search)
+                TextField("Search plugins (typo-tolerant)…", text: $search)
                     .focused($searchFocused)
-                    .onSubmit(addSelection)
+                    .onSubmit { if address != nil { addSelection() } }
                 Picker("Format", selection: $format) {
                     ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
                 }
@@ -46,30 +73,69 @@ struct PluginPickerSheet: View {
             .background(Desk.canvas)
             .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
             .overlay {
-                if matches.isEmpty { Text("No matching plugins").foregroundStyle(Desk.secondary).allowsHitTesting(false) }
+                if matches.isEmpty {
+                    Text(engine.scanning ? "Scanning plugins…" : "No matching plugins")
+                        .foregroundStyle(Desk.secondary)
+                        .allowsHitTesting(false)
+                }
             }
-            HStack {
-                Button("Scan") { engine.scan() }.buttonStyle(DeskButton()).disabled(engine.scanning)
-                Button("Full Rescan") { engine.scan(rescanAll: true) }
-                    .buttonStyle(DeskButton()).disabled(engine.scanning)
-                    .help("Clear blacklist and rescan all AU and VST3 plugins")
-                if engine.scanning { ProgressView().controlSize(.small) }
-                Text(engine.scanStatus).foregroundStyle(Desk.secondary)
+            if engine.scanning {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        ProgressView(value: Double(engine.scanCompleted), total: Double(max(1, engine.scanTotal)))
+                            .progressViewStyle(.linear)
+                            .tint(Desk.blue)
+                        Text("\(engine.scanCompleted)/\(engine.scanTotal)")
+                            .font(Desk.number.monospacedDigit())
+                            .foregroundStyle(Desk.text)
+                            .fixedSize()
+                    }
+                    if !engine.scanCurrentItem.isEmpty {
+                        Text(engine.scanCurrentItem)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Desk.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                if engine.scanning {
+                    Button("Stop Scan") { engine.stopScan() }
+                        .buttonStyle(DeskButton(signal: Desk.red))
+                        .help("Stop scanning now — already scanned plugins are kept")
+                } else {
+                    Button("Scan New") { engine.scan(rescanAll: false) }
+                        .buttonStyle(DeskButton())
+                        .help("Resume / scan only new plugins not yet cached")
+                    Button("Full Rescan") { engine.scan(rescanAll: true) }
+                        .buttonStyle(DeskButton())
+                        .help("Clear blacklist and rescan all AU and VST3 plugins from scratch")
+                    if !engine.scanStatus.isEmpty {
+                        Text(engine.scanStatus)
+                            .font(Desk.number.monospacedDigit())
+                            .foregroundStyle(Desk.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
                 Spacer()
                 Button(engine.scanning ? "Hide" : "Close") { dismiss() }
                     .buttonStyle(DeskButton())
                     .keyboardShortcut(.cancelAction)
-                    .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close plugin picker")
-                Button("Add") { addSelection() }
-                    .buttonStyle(DeskButton(signal: Desk.blue))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!matches.contains { $0.id == selection })
+                    .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close window")
+                if address != nil {
+                    Button("Add") { addSelection() }
+                        .buttonStyle(DeskButton(signal: Desk.blue))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!matches.contains { $0.id == selection })
+                }
             }
         }
         .font(.system(size: 12).monospacedDigit())
         .foregroundStyle(Desk.text)
         .padding(12)
-        .frame(width: 610, height: 430)
+        .frame(width: 640, height: 460)
         .background(Desk.surface)
         .defaultFocus($searchFocused, true)
         .onAppear(perform: selectFirstMatchIfNeeded)
@@ -83,7 +149,9 @@ struct PluginPickerSheet: View {
         Text(text)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { add(plugin) }
+            .onTapGesture(count: 2) {
+                if address != nil { add(plugin) }
+            }
     }
 
     private func selectFirstMatchIfNeeded() {
@@ -98,12 +166,175 @@ struct PluginPickerSheet: View {
     }
 
     private func add(_ plugin: Plugin) {
-        guard engine.load(plugin, into: address) else { return }
+        guard let address, engine.load(plugin, into: address) else { return }
         dismiss()
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
             engine.openEditorIfAvailable(address)
         }
+    }
+}
+
+enum PluginFuzzyMatcher {
+    static func score(query: String, name: String, manufacturer: String, format: String) -> Int? {
+        let normQuery = normalize(query)
+        let tokens = normQuery.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return 0 }
+
+        let normName = normalize(name)
+        let normMaker = normalize(manufacturer)
+        let normFormat = normalize(format)
+        let compactName = compact(normName)
+        let compactMaker = compact(normMaker)
+        let compactFull = compactName + compactMaker
+        let nameWords = splitWords(normName)
+        let makerWords = splitWords(normMaker)
+
+        var total = 0
+        for token in tokens {
+            let compactToken = compact(token)
+            guard let best = scoreToken(token, compactToken: compactToken,
+                                        normName: normName, normMaker: normMaker, normFormat: normFormat,
+                                        compactName: compactName, compactMaker: compactMaker, compactFull: compactFull,
+                                        nameWords: nameWords, makerWords: makerWords) else {
+                return nil
+            }
+            total += best
+        }
+        // Bonus when the full query is a direct prefix or substring of the plugin name.
+        if normName.hasPrefix(normQuery) { total += 40 }
+        else if normName.contains(normQuery) { total += 20 }
+        return total
+    }
+
+    private static func scoreToken(
+        _ token: String, compactToken: String,
+        normName: String, normMaker: String, normFormat: String,
+        compactName: String, compactMaker: String, compactFull: String,
+        nameWords: [String], makerWords: [String]
+    ) -> Int? {
+        if normName.hasPrefix(token) { return 120 }
+        if nameWords.contains(where: { $0.hasPrefix(token) }) { return 110 }
+        if normName.contains(token) { return 95 }
+        if !compactToken.isEmpty && compactName.contains(compactToken) { return 90 }
+        if normMaker.hasPrefix(token) || makerWords.contains(where: { $0.hasPrefix(token) }) { return 85 }
+        if normMaker.contains(token) || (!compactToken.isEmpty && compactMaker.contains(compactToken)) { return 75 }
+        if normFormat == token { return 70 }
+        if !compactToken.isEmpty && compactFull.contains(compactToken) { return 68 }
+
+        // Ordered subsequence match (e.g. "pq3" -> "proq3", "176" -> "1176")
+        if compactToken.count >= 2 {
+            if let gap = subsequenceGap(needle: compactToken, haystack: compactName) {
+                return max(48, 66 - gap)
+            }
+            if let gap = subsequenceGap(needle: compactToken, haystack: compactFull) {
+                return max(40, 56 - gap)
+            }
+        }
+
+        // Typo-tolerant Damerau-Levenshtein match on words and compact tokens
+        let qChars = Array(compactToken.isEmpty ? token : compactToken)
+        guard qChars.count >= 3 else { return nil }
+        let maxDist = qChars.count >= 5 ? 2 : 1
+
+        var bestDist = Int.max
+        var inName = false
+        for word in nameWords {
+            let wChars = Array(word)
+            let d = minEditDistance(qChars, wChars, maxDist: maxDist)
+            if d < bestDist { bestDist = d; inName = true }
+            if bestDist == 1 && inName { break }
+        }
+        if bestDist > 1 {
+            let cChars = Array(compactName)
+            let d = minEditDistance(qChars, cChars, maxDist: maxDist)
+            if d < bestDist { bestDist = d; inName = true }
+        }
+        if bestDist > 1 {
+            for word in makerWords {
+                let wChars = Array(word)
+                let d = minEditDistance(qChars, wChars, maxDist: maxDist)
+                if d < bestDist { bestDist = d; inName = false }
+            }
+        }
+        guard bestDist <= maxDist else { return nil }
+        let base = inName ? 44 : 34
+        return base - bestDist * 8
+    }
+
+    private static func normalize(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    private static func compact(_ text: String) -> String {
+        String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private static func splitWords(_ text: String) -> [String] {
+        text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+
+    private static func subsequenceGap(needle: String, haystack: String) -> Int? {
+        var nIdx = needle.startIndex
+        var hIdx = haystack.startIndex
+        var firstMatch: String.Index?
+        var lastMatch: String.Index?
+        while nIdx < needle.endIndex && hIdx < haystack.endIndex {
+            if needle[nIdx] == haystack[hIdx] {
+                if firstMatch == nil { firstMatch = hIdx }
+                lastMatch = hIdx
+                nIdx = needle.index(after: nIdx)
+            }
+            hIdx = haystack.index(after: hIdx)
+        }
+        guard nIdx == needle.endIndex, let firstMatch, let lastMatch else { return nil }
+        let span = haystack.distance(from: firstMatch, to: lastMatch) + 1
+        return max(0, span - needle.count)
+    }
+
+    /// Computes Damerau-Levenshtein distance against the whole word or its matching-length prefix.
+    private static func minEditDistance(_ a: [Character], _ b: [Character], maxDist: Int) -> Int {
+        guard !b.isEmpty else { return Int.max }
+        var best = Int.max
+        if abs(a.count - b.count) <= maxDist {
+            best = min(best, damerauLevenshtein(a, b, limit: maxDist))
+        }
+        if b.count > a.count {
+            let prefixLen = min(b.count, a.count + maxDist)
+            let d1 = damerauLevenshtein(a, Array(b.prefix(a.count)), limit: maxDist)
+            best = min(best, d1)
+            if prefixLen > a.count {
+                let d2 = damerauLevenshtein(a, Array(b.prefix(prefixLen)), limit: maxDist)
+                best = min(best, d2)
+            }
+        }
+        return best
+    }
+
+    private static func damerauLevenshtein(_ a: [Character], _ b: [Character], limit: Int) -> Int {
+        let m = a.count, n = b.count
+        if abs(m - n) > limit { return limit + 1 }
+        if m == 0 { return n }
+        if n == 0 { return m }
+
+        var d = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in 0...m { d[i][0] = i }
+        for j in 0...n { d[0][j] = j }
+
+        for i in 1...m {
+            var rowMin = Int.max
+            for j in 1...n {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                var value = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    value = min(value, d[i - 2][j - 2] + 1)
+                }
+                d[i][j] = value
+                if value < rowMin { rowMin = value }
+            }
+            if rowMin > limit { return limit + 1 }
+        }
+        return d[m][n]
     }
 }
 
