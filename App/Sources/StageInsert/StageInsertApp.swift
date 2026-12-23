@@ -64,6 +64,8 @@ private struct RackView: View {
     private var prefs = RackPreferences()
     @State private var anchor: Int32?
 
+    private var isPluginSheetPresented: Bool { engine.picking != nil || engine.showingPluginManager }
+
     var body: some View {
         VStack(spacing: 0) {
             TopBarView(engine: engine)
@@ -71,52 +73,12 @@ private struct RackView: View {
                 ScrollViewReader { reader in
                     Group {
                         if prefs.layout == .strips {
-                            let height = max(604, proxy.size.height - 20)
-                            ScrollView([.horizontal, .vertical]) {
-                                LazyHStack(alignment: .top, spacing: 5) {
-                                    ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
-                                        ChainStripView(chain: chain, position: index + 1, engine: engine, inputs: engine.audio.input_channels,
-                                                       outputs: engine.audio.output_channels, height: height, width: prefs.stripWidth)
-                                            .id(chain.id)
-                                    }
-                                    AddChainCard(height: height) { engine.addChain() }
+                            strips(viewport: proxy.size)
+                                .onChange(of: prefs.stripWidth) { _, _ in
+                                    if let anchor { reader.scrollTo(anchor, anchor: .leading) }
                                 }
-                                .scrollTargetLayout()
-                                .padding(10)
-                                .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .topLeading)
-                                .background {
-                                    let occupiedWidth = CGFloat(engine.chains.count) * (prefs.stripWidth + 5) + 136
-                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height),
-                                                  clearSelection: engine.clearSelection) {
-                                        engine.addChain()
-                                    }
-                                }
-                            }
-                            .scrollPosition(id: $anchor, anchor: .leading)
-                            .onChange(of: prefs.stripWidth) { _, _ in
-                                if let anchor { reader.scrollTo(anchor, anchor: .leading) }
-                            }
                         } else {
-                            let rowHeight = CGFloat(prefs.listRowHeight)
-                            ScrollView {
-                                LazyVStack(spacing: 3) {
-                                    ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
-                                        ChainRowView(chain: chain, position: index + 1, engine: engine, inputs: engine.audio.input_channels,
-                                                     outputs: engine.audio.output_channels, scrollInserts: proxy.size.width < 1226,
-                                                     rowHeight: rowHeight)
-                                            .id(chain.id)
-                                    }
-                                    AddChainRow { engine.addChain() }
-                                }.padding(8)
-                                .frame(minHeight: proxy.size.height, alignment: .top)
-                                .background {
-                                    let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
-                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: proxy.size.width - 16, height: occupiedHeight),
-                                                  clearSelection: engine.clearSelection) {
-                                        engine.addChain()
-                                    }
-                                }
-                            }
+                            rows(viewport: proxy.size)
                         }
                     }
                     .onChange(of: engine.chains.map(\.id)) { old, ids in
@@ -133,17 +95,80 @@ private struct RackView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in focus.update() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didUpdateNotification)) { _ in focus.update() }
+        .onReceive(NotificationCenter.default.publisher(for: NSText.didBeginEditingNotification)) { _ in focus.update() }
+        .onReceive(NotificationCenter.default.publisher(for: NSText.didEndEditingNotification)) { _ in
+            DispatchQueue.main.async { focus.update() }
+        }
         .onAppear { syncWindowTitle() }
         .onChange(of: engine.sessionURL) { _, _ in syncWindowTitle() }
         .onChange(of: engine.isDirty) { _, _ in syncWindowTitle() }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
+        .onChange(of: isPluginSheetPresented, initial: true) { _, presented in
+            engine.windows.setModalSheetPresented(presented)
+            focus.update()
+            DispatchQueue.main.async { focus.update() }
+        }
         .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }
         .sheet(isPresented: $engine.showingPluginManager) { PluginPickerSheet(engine: engine, address: nil) }
         .onChange(of: prefs.previews) { _, enabled in
             if enabled { engine.captureOpenPreviews() }
         }
         .engineAlert(engine, when: engine.picking == nil && !engine.showingPluginManager)
+    }
+
+    private func strips(viewport: CGSize) -> some View {
+        let height = max(420, viewport.height - 20)
+        let width = CGFloat(prefs.stripWidth)
+        let occupiedWidth = CGFloat(engine.chains.count) * (width + 5) + 136
+        return ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: 5) {
+                ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
+                    ChainStripView(chain: chain, position: index + 1, engine: engine,
+                                   isSelected: engine.selectedChainIDs.contains(chain.id),
+                                   isLinked: engine.linkedChainIDs.contains(chain.id), inputs: engine.audio.input_channels,
+                                   outputs: engine.audio.output_channels, height: height, width: width)
+                        .id(chain.id)
+                }
+                AddChainCard(height: height) { engine.addChain() }
+            }
+            .scrollTargetLayout()
+            .padding(10)
+            .frame(minWidth: viewport.width, alignment: .leading)
+            .frame(height: viewport.height, alignment: .topLeading)
+            .background {
+                RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height),
+                              clearSelection: engine.clearSelection) {
+                    engine.addChain()
+                }
+            }
+        }
+        .scrollPosition(id: $anchor, anchor: .leading)
+    }
+
+    private func rows(viewport: CGSize) -> some View {
+        let rowHeight = CGFloat(prefs.listRowHeight)
+        return ScrollView {
+            LazyVStack(spacing: 3) {
+                ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
+                    ChainRowView(chain: chain, position: index + 1, engine: engine,
+                                 isSelected: engine.selectedChainIDs.contains(chain.id),
+                                 isLinked: engine.linkedChainIDs.contains(chain.id), inputs: engine.audio.input_channels,
+                                 outputs: engine.audio.output_channels, scrollInserts: viewport.width < 1226,
+                                 rowHeight: rowHeight)
+                        .id(chain.id)
+                }
+                AddChainRow { engine.addChain() }
+            }.padding(8)
+            .frame(minHeight: viewport.height, alignment: .top)
+            .background {
+                let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
+                RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: viewport.width - 16, height: occupiedHeight),
+                              clearSelection: engine.clearSelection) {
+                    engine.addChain()
+                }
+            }
+        }
     }
 
     private func syncWindowTitle() {

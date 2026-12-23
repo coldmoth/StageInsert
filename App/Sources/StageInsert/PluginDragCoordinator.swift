@@ -49,6 +49,8 @@ struct PluginDragCoordinator: NSViewRepresentable {
         }
         required init?(coder: NSCoder) { nil }
 
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func mouseDown(with event: NSEvent) { start = event }
         override func mouseUp(with event: NSEvent) {
             defer { start = nil }

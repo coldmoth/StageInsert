@@ -18,16 +18,17 @@ struct ChainReorderDragSource: NSViewRepresentable {
     let position: Int
     let engine: EngineController
     let enabled: Bool
+    var showHandCursor = true
     let onSelect: (NSEvent.ModifierFlags) -> Void
     var onDoubleClick: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> DragSurface { DragSurface(self) }
 
     func updateNSView(_ view: DragSurface, context: Context) {
-        let wasEnabled = view.owner.enabled
+        let cursorChanged = view.owner.enabled != enabled || view.owner.showHandCursor != showHandCursor
         view.owner = self
         view.toolTip = onDoubleClick == nil ? nil : chain.name
-        if wasEnabled != enabled { view.window?.invalidateCursorRects(for: view) }
+        if cursorChanged { view.window?.invalidateCursorRects(for: view) }
     }
 
     final class DragSurface: NSView, NSDraggingSource {
@@ -45,8 +46,10 @@ struct ChainReorderDragSource: NSViewRepresentable {
             owner.enabled ? super.hitTest(point) : nil
         }
 
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func resetCursorRects() {
-            if owner.enabled { addCursorRect(bounds, cursor: .openHand) }
+            if owner.enabled && owner.showHandCursor { addCursorRect(bounds, cursor: .openHand) }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -74,7 +77,7 @@ struct ChainReorderDragSource: NSViewRepresentable {
         override func mouseDragged(with event: NSEvent) {
             guard owner.enabled, let startPoint else { return }
             let point = event.locationInWindow
-            guard hypot(startPoint.x - point.x, startPoint.y - point.y) >= 4 else { return }
+            guard hypot(startPoint.x - point.x, startPoint.y - point.y) >= 5 else { return }
             self.startPoint = nil
 
             let payload = ChainReorderPayload(sessionUUID: owner.engine.sessionUUID, sourceChainID: owner.chain.id,

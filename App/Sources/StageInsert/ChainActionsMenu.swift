@@ -5,7 +5,9 @@ import SwiftUI
 func confirmReplacement(_ message: String, action: String = "Replace") -> Bool {
     let alert = NSAlert()
     alert.messageText = message
-    alert.addButton(withTitle: action).hasDestructiveAction = true
+    let confirmButton = alert.addButton(withTitle: action)
+    confirmButton.hasDestructiveAction = true
+    confirmButton.keyEquivalent = "\r"
     alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
     return alert.runModal() == .alertFirstButtonReturn
 }
@@ -334,4 +336,18 @@ func deleteChannel(_ chain: Chain, engine: EngineController) {
         confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
         engine.remove(chain)
     }
+}
+
+@MainActor
+func deleteSelectedChannels(engine: EngineController) {
+    let targets = engine.selectedChainsOrdered
+    guard let first = targets.first else { return }
+    if targets.contains(where: { $0.slots.contains { $0 != nil } }) {
+        let revision = engine.graphRevision
+        let message = targets.count == 1
+            ? "Delete channel \"\(first.name)\" and its plugins?"
+            : "Delete \(targets.count) channels and their plugins?"
+        guard confirmReplacement(message, action: "Delete"), engine.graphRevision == revision else { return }
+    }
+    for chain in targets { engine.remove(chain) }
 }

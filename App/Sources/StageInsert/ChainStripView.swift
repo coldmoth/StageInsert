@@ -6,6 +6,8 @@ struct ChainStripView: View {
     @ObservedObject var chain: Chain
     let position: Int
     let engine: EngineController
+    let isSelected: Bool
+    let isLinked: Bool
     let inputs: Int32
     let outputs: Int32
 
@@ -41,21 +43,26 @@ struct ChainStripView: View {
     }
 
     var body: some View {
+        let selected = isSelected && !reorderDropTarget
         VStack(spacing: 4) {
             ChainHeaderView(chain: chain, position: position, engine: engine,
+                            isSelected: selected, isLinked: isLinked,
                             renameRequest: renameRequest, isRenaming: $isRenaming,
                             nameSize: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
             ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: width < 208)
                 .frame(maxWidth: .infinity, alignment: .leading)
             DeskDivider()
             ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest, isDropTarget: $insertsDropTarget)
-            VStack(spacing: 3) {
-                ForEach(chain.slots.indices, id: \.self) { index in
-                    PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: width)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 3) {
+                    ForEach(chain.slots.indices, id: \.self) { index in
+                        PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: width)
+                    }
                 }
             }
+            .frame(maxHeight: .infinity, alignment: .top)
             DeskDivider()
-            Spacer(minLength: 10)
+            Spacer(minLength: 4).frame(height: 4)
             if width < 252 {
                 meter(true)
                 levels
@@ -75,7 +82,7 @@ struct ChainStripView: View {
         }
         .padding(.horizontal, inset)
         .padding(.vertical, 9)
-        .frame(width: width).frame(minHeight: height)
+        .frame(width: width, height: height)
         .overlay(alignment: .top) {
             chain.accent.frame(height: 4)
                 .overlay {
@@ -84,9 +91,12 @@ struct ChainStripView: View {
                 }
         }
         .background {
-            Desk.surface.contentShape(Rectangle()).onTapGesture {
-                engine.selectChain(chain, modifiers: NSEvent.modifierFlags)
-            }
+            Desk.surface
+                .overlay { Desk.blue.opacity(selected ? 0.09 : 0).allowsHitTesting(false) }
+                .overlay {
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           showHandCursor: false, onSelect: { engine.selectChain(chain, modifiers: $0) })
+                }
         }
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
@@ -104,14 +114,15 @@ struct ChainStripView: View {
                     }
                     .allowsHitTesting(false)
             } else {
-                let selected = engine.selectedChainIDs.contains(chain.id) && !reorderDropTarget
-                Rectangle().strokeBorder(selected ? Desk.blue : Desk.border, lineWidth: selected ? 1.5 : Desk.hairline)
+                Rectangle().strokeBorder(selected ? Desk.blue.opacity(0.8) : Desk.border,
+                                         lineWidth: selected ? 1.5 : Desk.hairline)
                     .allowsHitTesting(false)
             }
         }
         .overlay {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal, isDropTarget: $reorderDropTarget)
         }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
     }
 }
 
@@ -119,6 +130,8 @@ struct ChainHeaderView: View {
     @ObservedObject var chain: Chain
     let position: Int
     let engine: EngineController
+    let isSelected: Bool
+    let isLinked: Bool
     let renameRequest: Int
     @Binding var isRenaming: Bool
     let nameSize: CGFloat
@@ -137,7 +150,7 @@ struct ChainHeaderView: View {
                           isEditing: $isRenaming, size: nameSize)
             Color.clear.frame(width: 19, height: 17)
                 .overlay {
-                    if engine.linkedChainIDs.contains(chain.id) {
+                    if isLinked {
                         Image(systemName: "link")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Desk.amber)
@@ -151,9 +164,7 @@ struct ChainHeaderView: View {
             ChannelDeleteButton(chain: chain, engine: engine)
         }
         .overlay {
-            if engine.selectedChainIDs.contains(chain.id) {
-                Desk.blue.opacity(0.08).allowsHitTesting(false)
-            }
+            Desk.blue.opacity(isSelected ? 0.14 : 0).allowsHitTesting(false)
         }
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import SwiftUI
 
@@ -68,8 +69,14 @@ final class RackFocus: ObservableObject {
     @Published var acceptsCommands = false
     weak var rack: NSWindow?
 
+    var canHandleCommands: Bool {
+        guard let rack, rack.isKeyWindow, rack.attachedSheet == nil else { return false }
+        let responder = rack.firstResponder
+        return !(responder is NSText || responder is NSTextField)
+    }
+
     func update() {
-        let enabled = rack?.isKeyWindow == true && !(rack?.firstResponder is NSText)
+        let enabled = canHandleCommands
         if enabled != acceptsCommands { acceptsCommands = enabled }
     }
 }
@@ -78,6 +85,17 @@ struct RackCommands: Commands {
     @ObservedObject var focus: RackFocus
     @ObservedObject var engine: EngineController
     var prefs = RackPreferences()
+
+    private var hasSelectionOutsideSheet: Bool {
+        engine.picking == nil && !engine.showingPluginManager && !engine.selectedChainIDs.isEmpty
+    }
+
+    private var selectionCommandsEnabled: Bool { focus.acceptsCommands && hasSelectionOutsideSheet }
+
+    private func performSelectionCommand(_ action: () -> Void) {
+        guard focus.canHandleCommands, hasSelectionOutsideSheet else { return }
+        action()
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -116,9 +134,34 @@ struct RackCommands: Commands {
             Button("Link / Unlink Selected Channels") { engine.toggleLinkSelection() }
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && engine.linkedChainIDs.count < 2))
-            Button("Clear Channel Selection") { engine.clearSelection() }
-                .keyboardShortcut(.escape, modifiers: [])
-                .disabled(!focus.acceptsCommands)
+        }
+        CommandMenu("Channel") {
+            Button("Mute / Unmute Selected") {
+                performSelectionCommand(engine.toggleMuteSelected)
+            }
+            .keyboardShortcut("m", modifiers: [])
+            .disabled(!selectionCommandsEnabled)
+            Button("Bypass / Unbypass Selected") {
+                performSelectionCommand(engine.toggleBypassSelected)
+            }
+            .keyboardShortcut("b", modifiers: [])
+            .disabled(!selectionCommandsEnabled)
+            Button("Duplicate Selected") {
+                performSelectionCommand(engine.duplicateSelectedChains)
+            }
+            .keyboardShortcut("d", modifiers: [])
+            .disabled(!selectionCommandsEnabled)
+            Button("Delete Selected") {
+                performSelectionCommand { deleteSelectedChannels(engine: engine) }
+            }
+            .keyboardShortcut(.delete, modifiers: [])
+            .disabled(!selectionCommandsEnabled)
+            Divider()
+            Button("Clear Channel Selection") {
+                performSelectionCommand(engine.clearSelection)
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+            .disabled(!selectionCommandsEnabled)
         }
     }
 }

@@ -26,7 +26,8 @@
   - [x] GPU Preview Capture & Permission UX (full-window ScreenCaptureKit capture + CoreGraphics crop, explicit permission request & amber warning, slower GPU editor retries, optional stable local cert `StageInsert Local Dev` in `scripts/build.sh`).
   - [x] Header Drag-to-Reorder & Sequential Channel Numbering (`1, 2, 3…` position numbering, double-click rename, drag header to reorder in Strips & List, removed redundant `Channel Color` menu).
   - [x] Multi-Select & Channel Link / Plugin Ganging (`Shift+Click` range / `⌘+Click` toggle, single shared Link group via TopBar `Link` / `⌘L`, relative `TRIM`/`MIX` + absolute `Ø`/`BYP`/`MUTE` + safe slot add/remove/bypass sync + RT-safe lock-free parameter ganging with overflow resync & echo suppression, saved in `.stageinsert`).
-  - [ ] Remaining Phase 2: Buses & I/O Matrix.
+  - [x] Stage 1 UX & Windowing Polish: reactive `isSelected`/`isLinked` strip/row rendering, smooth selection tint + single-click deselect toggle, horizontal-only Strips scroll with local insert slot scroll (no vertical bounce or 10-channel overflow), body-background drag-to-reorder, `acceptsFirstMouse` 1-click slot editor toggle, child-window non-floating plugin panels with modal sheet hide/restore (never over Plugin Scanner or other apps), `Return` delete confirmation, and text-safe channel shortcuts (`M`/`B`/`D`/`Backspace`).
+  - [ ] Remaining Phase 2: Stage 2 UX (multi-group Link 1–4 + scope toggles, Ascending/Same batch routing, 16 dynamic insert slots, linked preview sharing, bottom strip redesign), Stage 3 slow-plugin load diagnostics (CLA-76), Buses & I/O Matrix.
 - [ ] Phase 3: PFL/Listen bus, Global Snapshots, CoreAudio Audio Workgroups multicore scheduling.
 - [ ] Phase 4: Crash recovery, Show Mode, GitHub Actions DMG/release.
 

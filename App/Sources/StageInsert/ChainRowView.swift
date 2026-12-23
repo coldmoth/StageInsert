@@ -5,6 +5,8 @@ struct ChainRowView: View {
     @ObservedObject var chain: Chain
     let position: Int
     let engine: EngineController
+    let isSelected: Bool
+    let isLinked: Bool
     let inputs: Int32
     let outputs: Int32
     let scrollInserts: Bool
@@ -15,10 +17,12 @@ struct ChainRowView: View {
     @State private var reorderDropTarget = false
 
     var body: some View {
+        let selected = isSelected && !reorderDropTarget
         let slotHeight = max(60, rowHeight - 24)
         HStack(spacing: 0) {
             VStack(spacing: 3) {
                 ChainHeaderView(chain: chain, position: position, engine: engine,
+                                isSelected: selected, isLinked: isLinked,
                                 renameRequest: renameRequest, isRenaming: $isRenaming,
                                 nameSize: 14)
                 ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs, compact: true)
@@ -43,9 +47,12 @@ struct ChainRowView: View {
         }
         .frame(height: rowHeight)
         .background {
-            Desk.surface.contentShape(Rectangle()).onTapGesture {
-                engine.selectChain(chain, modifiers: NSEvent.modifierFlags)
-            }
+            Desk.surface
+                .overlay { Desk.blue.opacity(selected ? 0.09 : 0).allowsHitTesting(false) }
+                .overlay {
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           showHandCursor: false, onSelect: { engine.selectChain(chain, modifiers: $0) })
+                }
         }
         .overlay(alignment: .leading) {
             chain.accent.frame(width: 4)
@@ -70,14 +77,15 @@ struct ChainRowView: View {
                     }
                     .allowsHitTesting(false)
             } else {
-                let selected = engine.selectedChainIDs.contains(chain.id) && !reorderDropTarget
-                Rectangle().strokeBorder(selected ? Desk.blue : Desk.border, lineWidth: selected ? 1.5 : Desk.hairline)
+                Rectangle().strokeBorder(selected ? Desk.blue.opacity(0.8) : Desk.border,
+                                         lineWidth: selected ? 1.5 : Desk.hairline)
                     .allowsHitTesting(false)
             }
         }
         .overlay {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical, isDropTarget: $reorderDropTarget)
         }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
     }
 
     private func inserts(height: CGFloat) -> some View {

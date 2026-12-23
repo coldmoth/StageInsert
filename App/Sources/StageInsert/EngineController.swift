@@ -438,13 +438,16 @@ final class EngineController: ObservableObject {
 
     func selectChain(_ chain: Chain, modifiers: NSEvent.ModifierFlags) {
         guard let index = chains.firstIndex(where: { $0.id == chain.id }) else { return }
-        if modifiers.contains(.shift),
-           let anchor = chains.firstIndex(where: { $0.id == selectionAnchorID }) {
+        if modifiers.contains(.shift) {
+            let anchor = chains.firstIndex(where: { $0.id == selectionAnchorID }) ?? index
+            selectionAnchorID = chains[anchor].id
             let range = Set(chains[min(anchor, index)...max(anchor, index)].map(\.id))
             selectedChainIDs = modifiers.contains(.command) ? selectedChainIDs.union(range) : range
-        } else if modifiers.contains(.command) && !modifiers.contains(.shift) {
+        } else if modifiers.contains(.command) {
             if selectedChainIDs.remove(chain.id) == nil { selectedChainIDs.insert(chain.id) }
             selectionAnchorID = chain.id
+        } else if selectedChainIDs == [chain.id] {
+            clearSelection()
         } else {
             selectedChainIDs = [chain.id]
             selectionAnchorID = chain.id

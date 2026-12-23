@@ -45,6 +45,10 @@ final class PluginPreviewStore: ObservableObject {
         return image
     }
 
+    func cancelCapture(_ id: UInt64) {
+        generations[id] = nil
+    }
+
     func invalidate(_ id: UInt64) {
         generations[id] = nil
         guard let image = images.removeValue(forKey: id) else { return }

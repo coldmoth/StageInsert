@@ -12,6 +12,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         var address: SlotAddress
         var closeFailsafe: DispatchWorkItem?
         var pendingClose = false
+        var pinned = false
+        var hiddenForSheet = false
         var edges: Edge.Set = []
 
         init(_ address: SlotAddress, _ panel: NSPanel, _ host: NSView, _ bar: NSHostingView<PluginEditorBar>) {
@@ -22,7 +24,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         }
 
         var isCapturable: Bool {
-            panel.isVisible && host.bounds.width > 0 && host.bounds.height > 0 && !host.subviews.isEmpty
+            !hiddenForSheet && panel.isVisible && host.bounds.width > 0 && host.bounds.height > 0 && !host.subviews.isEmpty
         }
 
         let panel: NSPanel
@@ -32,6 +34,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
 
     private unowned let engine: EngineController
     private var editors: [UInt64: Editor] = [:]
+    private weak var rackWindow: NSWindow?
+    private var modalSheetPresented = false
     private let barHeight: CGFloat = 28
 
     init(engine: EngineController) {
@@ -39,25 +43,62 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(willHidePanels),
             name: NSApplication.willHideNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(willHidePanels),
-            name: NSApplication.willResignActiveNotification, object: nil)
     }
 
     @objc private func willHidePanels(_ notification: Notification) {
-        for (id, editor) in editors where editor.state == .idle && !editor.pendingClose && editor.isCapturable {
-            if notification.name == NSApplication.willHideNotification || editor.panel.hidesOnDeactivate {
-                engine.previews.capture(id, host: editor.host)
+        captureVisibleEditors()
+    }
+
+    func setModalSheetPresented(_ presented: Bool) {
+        guard modalSheetPresented != presented else { return }
+        modalSheetPresented = presented
+        for (id, editor) in editors where editor.state != .closing {
+            if presented {
+                hideForSheet(id, editor)
+            } else if editor.hiddenForSheet {
+                editor.hiddenForSheet = false
+                guard !editor.pendingClose else { continue }
+                show(editor)
+                scheduleInitialCapture(for: id)
             }
         }
+    }
+
+    private func hideForSheet(_ id: UInt64, _ editor: Editor) {
+        editor.hiddenForSheet = true
+        engine.previews.cancelCapture(id)
+        let panel = editor.panel
+        panel.parent?.removeChildWindow(panel)
+        panel.level = .normal
+        panel.orderOut(nil)
+    }
+
+    private func show(_ editor: Editor) {
+        let panel = editor.panel
+        if editor.pinned {
+            panel.parent?.removeChildWindow(panel)
+            panel.level = .floating
+        } else {
+            panel.level = .normal
+            if rackWindow == nil {
+                rackWindow = NSApp.windows.first { !($0 is NSPanel) && $0.isVisible && $0.sheetParent == nil }
+                    ?? NSApp.mainWindow
+            }
+            if let rackWindow, rackWindow !== panel, panel.parent !== rackWindow {
+                rackWindow.addChildWindow(panel, ordered: .above)
+            }
+        }
+        panel.orderFront(nil)
     }
 
     func open(_ address: SlotAddress, chain: Chain) -> Bool {
         guard let handle = engine.handle, let slot = chain.slots[Int(address.index)], slot.hasEditor else { return false }
         let id = si_engine_get_slot_instance_id(handle, address.chain, address.index)
         guard id != 0, id == slot.instanceID else { return false }
+        let hideForModal = modalSheetPresented || engine.picking != nil || engine.showingPluginManager
         if let editor = editors[id] {
-            guard editor.state != .closing else { return false }
-            editor.panel.makeKeyAndOrderFront(nil)
+            guard editor.state != .closing, !editor.pendingClose else { return false }
+            if hideForModal { hideForSheet(id, editor) } else { show(editor) }
             return true
         }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
@@ -66,12 +107,12 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.title = slot.name
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = true
-        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.level = .normal
 
         guard let content = panel.contentView else { return false }
         let host = NSView()
-        let bar = NSHostingView(rootView: editorBar(for: address, chain: chain, panel: panel))
+        let bar = NSHostingView(rootView: editorBar(for: address, chain: chain, id: id))
         bar.sizingOptions = []
         for view in [host, bar] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -99,8 +140,12 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.center()
         fit(editor, width, height, centerOnly: true)
-        panel.makeKeyAndOrderFront(nil)
-        scheduleInitialCapture(for: id)
+        if hideForModal {
+            hideForSheet(id, editor)
+        } else {
+            show(editor)
+            scheduleInitialCapture(for: id)
+        }
         return true
     }
 
@@ -182,17 +227,21 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
                 let address = SlotAddress(chain: chain.id, index: Int32(index))
                 guard address != editor.address else { continue }
                 editor.address = address
-                editor.bar.rootView = editorBar(for: address, chain: chain, panel: editor.panel)
+                editor.bar.rootView = editorBar(for: address, chain: chain, id: slot.instanceID)
             }
         }
         engine.updateOpenEditors(Set(editors.values.map(\.address)))
     }
 
-    private func editorBar(for address: SlotAddress, chain: Chain, panel: NSPanel) -> PluginEditorBar {
+    private func editorBar(for address: SlotAddress, chain: Chain, id: UInt64) -> PluginEditorBar {
         PluginEditorBar(chain: chain, index: Int(address.index),
             setBypass: { [weak engine] bypassed in engine?.setSlotBypass(address, chain: chain, bypassed: bypassed) },
-            setPinned: { [weak panel] pinned in panel?.hidesOnDeactivate = !pinned },
-            pinned: !panel.hidesOnDeactivate)
+            setPinned: { [weak self] pinned in
+                guard let self, let editor = self.editors[id], !editor.pendingClose else { return }
+                editor.pinned = pinned
+                if !editor.hiddenForSheet { self.show(editor) }
+            },
+            pinned: editors[id]?.pinned ?? false)
     }
 
     func closeInteractive(_ address: SlotAddress) {
@@ -238,6 +287,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         guard let panel = notification.object as? NSWindow,
               let (id, editor) = editors.first(where: { $0.value.panel === panel }), editor.state != .closing else { return }
         editor.state = .closing
+        panel.parent?.removeChildWindow(panel)
         editor.closeFailsafe?.cancel()
         editor.closeFailsafe = nil
         if let handle = engine.handle {

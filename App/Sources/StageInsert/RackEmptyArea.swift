@@ -26,15 +26,16 @@ struct RackEmptyArea: NSViewRepresentable {
             return self
         }
 
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func mouseDown(with event: NSEvent) {
             let local = convert(event.locationInWindow, from: nil)
             guard !occupied.contains(local) else { return }
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control, .function])
-            guard modifiers.isEmpty else { return }
             if event.clickCount == 1 {
                 window?.makeFirstResponder(nil)
                 clearSelection?()
-            } else if event.clickCount == 2 {
+            } else if event.clickCount == 2, modifiers.isEmpty {
                 add?()
             }
         }
