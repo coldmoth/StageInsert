@@ -1,0 +1,120 @@
+#ifndef STAGE_INSERT_ENGINE_H
+#define STAGE_INSERT_ENGINE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SIEngine SIEngine;
+enum { SI_MAX_SLOTS_PER_CHAIN = 8 };
+
+typedef struct {
+    char name[128];
+    int32_t input_channels;
+    int32_t output_channels;
+} SIAudioDeviceInfo;
+
+typedef struct {
+    int32_t sample_rate_count;
+    double sample_rates[16];
+    int32_t buffer_size_count;
+    int32_t buffer_sizes[16];
+} SIAudioDeviceCapabilities;
+
+typedef struct {
+    bool is_running;
+    char input_device[128];
+    char output_device[128];
+    double sample_rate;
+    int32_t buffer_size;
+    int32_t input_channels;
+    int32_t output_channels;
+    float cpu_load;
+    uint64_t dropout_count;
+} SIAudioStatus;
+
+typedef struct {
+    char identifier[256];
+    char name[128];
+    char manufacturer[128];
+    char format[16];
+    char category[64];
+    bool is_instrument;
+} SIPluginInfo;
+
+typedef struct {
+    bool occupied;
+    char plugin_name[128];
+    char format[16];
+    bool bypassed;
+    int32_t latency_samples;
+    float latency_ms;
+    bool has_editor;
+} SISlotInfo;
+
+typedef struct {
+    float in_peak_l;
+    float in_peak_r;
+    float out_peak_l;
+    float out_peak_r;
+    bool in_clip;
+    bool out_clip;
+    int32_t total_latency_samples;
+    float total_latency_ms;
+} SIChainMeter;
+
+/* Call the control API on the macOS main thread. Creating an engine does not open a device. */
+SIEngine* si_engine_create(void);
+void si_engine_destroy(SIEngine* engine);
+int32_t si_engine_get_device_count(SIEngine* engine);
+bool si_engine_get_device_info(SIEngine* engine, int32_t index, SIAudioDeviceInfo* out_info);
+bool si_engine_start_default_device(SIEngine* engine);
+/* NULL selects the default for that direction, and an empty string disables that direction.
+   Use zero for the device's default rate or buffer size. */
+bool si_engine_select_device(SIEngine* engine, const char* input_device_name, const char* output_device_name,
+                             double sample_rate, int32_t buffer_size);
+/* Uses the same device names as si_engine_select_device and does not open a device. */
+bool si_engine_get_device_capabilities(SIEngine* engine, const char* input_device_name,
+                                       const char* output_device_name, SIAudioDeviceCapabilities* out_caps);
+bool si_engine_get_audio_status(SIEngine* engine, SIAudioStatus* out_status);
+void si_engine_reset_dropouts(SIEngine* engine);
+void si_engine_set_global_bypass(SIEngine* engine, bool bypassed);
+bool si_engine_get_global_bypass(SIEngine* engine);
+int32_t si_engine_load_cached_plugins(SIEngine* engine);
+int32_t si_engine_scan_apple_aus_fast(SIEngine* engine);
+int32_t si_engine_scan_plugins(SIEngine* engine, bool include_au, bool include_vst3);
+/* Manifest and single-plugin scan return a count, or -1 on error. */
+int32_t si_engine_write_scan_manifest(SIEngine* engine, bool include_au, bool include_vst3,
+                                      bool include_cached, const char* manifest_path);
+int32_t si_engine_scan_single_plugin(SIEngine* engine, const char* format_name, const char* candidate_id);
+bool si_engine_blacklist_plugin(SIEngine* engine, const char* format_name, const char* candidate_id);
+int32_t si_engine_get_blacklist_count(SIEngine* engine);
+bool si_engine_clear_plugin_blacklist(SIEngine* engine);
+int32_t si_engine_get_plugin_count(SIEngine* engine);
+bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* out_info);
+/* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor. */
+int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool is_stereo, int32_t input_channel, int32_t output_channel);
+bool si_engine_remove_chain(SIEngine* engine, int32_t chain_id);
+bool si_engine_set_chain_routing(SIEngine* engine, int32_t chain_id, bool is_stereo, int32_t input_channel, int32_t output_channel);
+bool si_engine_set_chain_params(SIEngine* engine, int32_t chain_id, float trim_db, bool invert_phase, bool muted, bool bypassed, float wet_dry);
+bool si_engine_set_chain_name(SIEngine* engine, int32_t chain_id, const char* name);
+/* Returns zero on success. A supplied error buffer is always NUL terminated. */
+int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index, const char* plugin_identifier,
+                              char* err_buf, int32_t err_buf_size);
+bool si_engine_unload_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index);
+bool si_engine_set_slot_bypass(SIEngine* engine, int32_t chain_id, int32_t slot_index, bool bypassed);
+bool si_engine_get_slot_info(SIEngine* engine, int32_t chain_id, int32_t slot_index, SISlotInfo* out_info);
+bool si_engine_open_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slot_index, void* parent_ns_view,
+                                int32_t* out_width, int32_t* out_height);
+void si_engine_close_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slot_index);
+void si_engine_resize_slot_editor(SIEngine* engine, int32_t chain_id, int32_t slot_index, int32_t width, int32_t height);
+bool si_engine_poll_chain_meter(SIEngine* engine, int32_t chain_id, SIChainMeter* out_meter);
+void si_engine_reset_chain_clips(SIEngine* engine, int32_t chain_id);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

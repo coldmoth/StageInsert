@@ -1,0 +1,4 @@
+module CStageInsertEngine {
+    header "StageInsertEngine.h"
+    export *
+}

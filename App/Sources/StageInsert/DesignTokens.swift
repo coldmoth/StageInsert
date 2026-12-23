@@ -1,0 +1,53 @@
+import SwiftUI
+
+enum Desk {
+    static let canvas = color(0x0E1013)
+    static let surface = color(0x16191E)
+    static let control = color(0x1F232A)
+    static let active = color(0x282D36)
+    static let border = color(0x2A2F38)
+    static let text = color(0xE6E9EF)
+    static let muted = color(0x555D6B)
+    static let secondary = color(0x8B93A1)
+    static let green = color(0x2FD170)
+    static let amber = color(0xF0B429)
+    static let red = color(0xF2495C)
+    static let blue = color(0x4A9EFF)
+    static let label = Font.system(size: 10, weight: .semibold)
+    static let number = Font.system(size: 10, design: .monospaced)
+    static let hairline = 1 / max(NSScreen.main?.backingScaleFactor ?? 1, 1)
+
+    private static func color(_ rgb: UInt32) -> Color {
+        Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+              blue: Double(rgb & 255) / 255)
+    }
+
+    static func db(_ value: Float) -> String { String(format: "%+.1f dB", value) }
+    static func ms(_ value: Float) -> String { String(format: "%.2f ms", value) }
+    static func samples(_ value: Int32) -> String { "\(value) smp" }
+    static func rate(_ value: Double) -> String {
+        let frequency = (value / 1000).formatted(.number.precision(.fractionLength(1...3)).grouping(.never))
+        return "\(frequency) kHz"
+    }
+}
+
+struct DeskButton: ButtonStyle {
+    var signal: Color? = nil
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Desk.label.monospacedDigit())
+            .foregroundStyle(signal ?? Desk.text)
+            .padding(.horizontal, 7)
+            .frame(minHeight: 22)
+            .background(configuration.isPressed ? Desk.active : Desk.control)
+            .overlay(Rectangle().strokeBorder(signal ?? Desk.border, lineWidth: Desk.hairline))
+            .contentShape(Rectangle())
+    }
+}
+
+struct DeskDivider: View {
+    var body: some View {
+        Rectangle().fill(Desk.border).frame(height: Desk.hairline)
+    }
+}

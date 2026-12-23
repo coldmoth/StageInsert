@@ -1,0 +1,25 @@
+# Build outputs
+build/
+.build/
+dist/
+*.xcarchive
+*.dmg
+*.app/
+.DS_Store
+
+# CMake / Xcode / SwiftPM
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Third-party fetched deps
+third_party/JUCE/
+_deps/
+
+# Logs & temporary captures
+*.log
+/tmp/

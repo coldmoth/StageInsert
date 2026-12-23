@@ -1,0 +1,200 @@
+#include "ChainProcessor.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+namespace si
+{
+namespace
+{
+constexpr double fadeSeconds = 0.010;
+constexpr int midiCapacityBytes = 65536;
+
+float finiteOrZero(float value) noexcept
+{
+    return std::isfinite(value) ? value : 0.0f;
+}
+
+int wetPrefix(const juce::SmoothedValue<float>& ramp, int samples) noexcept
+{
+    return ramp.getTargetValue() == 0.0f ? std::min(samples, ramp.getNumSamplesToReachTarget()) : samples;
+}
+}
+
+float sanitize(float sample) noexcept
+{
+    return std::isfinite(sample) ? std::clamp(sample, -4.0f, 4.0f) : 0.0f;
+}
+
+Slot::Slot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String pluginFormat, int channels,
+           double rate, int blockSize)
+    : processor(std::move(plugin)), name(processor->getName()), format(std::move(pluginFormat)),
+      width(channels), hasEditor(processor->hasEditor()), buffer(wetChannels.data(), width, maxBlockSize)
+{
+    midi.ensureSize(midiCapacityBytes);
+    prepare(rate, blockSize);
+}
+
+Slot::~Slot()
+{
+    closeEditor();
+    if (prepared)
+        processor->releaseResources();
+}
+
+void Slot::closeEditor()
+{
+    if (editor)
+    {
+        editor->removeFromDesktop();
+        editor.reset();
+    }
+}
+
+void Slot::prepare(double rate, int blockSize)
+{
+    if (prepared)
+        processor->releaseResources();
+    prepared = false;
+    processor->setRateAndBufferSizeDetails(rate, blockSize);
+    processor->prepareToPlay(rate, blockSize);
+    prepared = true;
+    latency = std::max(0, processor->getLatencySamples());
+    mix.reset(rate, fadeSeconds);
+}
+
+void Slot::process(Scratch& signal, int channels, int samples)
+{
+    mix.setTargetValue(bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
+    samples = wetPrefix(mix, samples);
+    if (samples == 0)
+        return;
+
+    for (int i = 0; i < samples; ++i)
+    {
+        const auto left = finiteOrZero(signal[0][i]);
+        const auto right = finiteOrZero(signal[channels - 1][i]);
+        wet[0][i] = width == 1 && channels == 2 ? std::midpoint(left, right) : left;
+        if (width == 2)
+            wet[1][i] = right;
+    }
+
+    buffer.setDataToReferTo(wetChannels.data(), width, samples);
+    midi.clear();
+    try
+    {
+        processor->processBlock(buffer, midi);
+    }
+    catch (...)
+    {
+        // Preserve the dry signal and keep a throwing plugin out of later callbacks.
+        bypassed.store(true, std::memory_order_relaxed);
+        mix.setCurrentAndTargetValue(0.0f);
+        return;
+    }
+
+    for (int i = 0; i < samples; ++i)
+    {
+        const auto amount = mix.getNextValue();
+        for (int c = 0; c < channels; ++c)
+        {
+            auto* channel = buffer.getReadPointer(std::min(c, width - 1));
+            const float processed = width == 2 && channels == 1
+                ? std::midpoint(finiteOrZero(channel[i]), finiteOrZero(buffer.getReadPointer(1)[i])) : channel[i];
+            signal[c][i] = amount == 1.0f ? processed : std::lerp(finiteOrZero(signal[c][i]), finiteOrZero(processed), amount);
+        }
+    }
+}
+
+ChainState::ChainState(double rate)
+{
+    prepare(rate);
+}
+
+void ChainState::prepare(double rate)
+{
+    for (auto* ramp : {&trimRamp, &polarityRamp, &muteRamp, &wetDryRamp, &bypassRamp})
+        ramp->reset(rate, fadeSeconds);
+}
+
+int Slot::currentLatency() const noexcept
+{
+    return processor ? std::max(0, processor->getLatencySamples()) : latency;
+}
+
+int Chain::latency() const
+{
+    int64_t total = 0;
+    for (const auto& slot : slots)
+        if (slot)
+            total += slot->currentLatency();
+    return static_cast<int>(std::min<int64_t>(total, std::numeric_limits<int>::max()));
+}
+
+void Chain::process(const float* const* inputs, int inputCount, float* const* outputs, int outputCount,
+                    int offset, int samples, bool globalBypass) const
+{
+    auto& s = *state;
+    s.trimRamp.setTargetValue(s.trim.load(std::memory_order_relaxed));
+    s.polarityRamp.setTargetValue(s.polarity.load(std::memory_order_relaxed));
+    s.muteRamp.setTargetValue(s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
+    s.wetDryRamp.setTargetValue(s.wetDry.load(std::memory_order_relaxed));
+    s.bypassRamp.setTargetValue(globalBypass || s.bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
+
+    std::array<float, 2> inPeak{}, outPeak{};
+    const float* source[2]{};
+    float* target[2]{};
+    for (int c = 0; c < width; ++c)
+    {
+        if (input + c < inputCount)
+            source[c] = inputs[input + c];
+        if (output + c < outputCount)
+            target[c] = outputs[output + c];
+    }
+
+    for (int i = 0; i < samples; ++i)
+    {
+        auto gain = s.trimRamp.getNextValue() * s.polarityRamp.getNextValue();
+        for (int c = 0; c < width; ++c)
+        {
+            const auto raw = source[c] ? source[c][offset + i] : 0.0f;
+            if (std::isfinite(raw))
+                inPeak[c] = std::max(inPeak[c], std::abs(raw));
+            s.dry[c][i] = s.wet[c][i] = finiteOrZero(raw * gain);
+        }
+    }
+
+    const auto wetSamples = wetPrefix(s.bypassRamp, samples);
+    if (wetSamples > 0)
+        for (const auto& slot : slots)
+            if (slot)
+                slot->process(s.wet, width, wetSamples);
+
+    for (int i = 0; i < samples; ++i)
+    {
+        auto mix = s.wetDryRamp.getNextValue() * s.bypassRamp.getNextValue();
+        auto mute = s.muteRamp.getNextValue();
+        for (int c = 0; c < width; ++c)
+        {
+            const auto wet = s.wet[c][i];
+            const auto dry = s.dry[c][i];
+            const auto raw = (mix == 1.0f ? wet : std::lerp(dry, finiteOrZero(wet), mix)) * mute;
+            if (std::isfinite(raw))
+                outPeak[c] = std::max(outPeak[c], std::abs(raw));
+            if (target[c])
+                target[c][offset + i] += sanitize(raw);
+        }
+    }
+
+    for (size_t c = 0; c < 2; ++c)
+    {
+        s.inPeak[c].store(inPeak[c], std::memory_order_relaxed);
+        s.outPeak[c].store(outPeak[c], std::memory_order_relaxed);
+    }
+    if (std::max(inPeak[0], inPeak[1]) >= 1.0f)
+        s.inClip.store(true, std::memory_order_relaxed);
+    if (std::max(outPeak[0], outPeak[1]) >= 1.0f)
+        s.outClip.store(true, std::memory_order_relaxed);
+}
+}
