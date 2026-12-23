@@ -112,6 +112,13 @@ struct RackCommands: Commands {
             Button("Reset All Peaks") { engine.resetAllPeaks() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
             Button("Plugins & Scanner…") { engine.openPluginManager() }
+            Divider()
+            Button("Link / Unlink Selected Channels") { engine.toggleLinkSelection() }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && engine.linkedChainIDs.count < 2))
+            Button("Clear Channel Selection") { engine.clearSelection() }
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(!focus.acceptsCommands)
         }
     }
 }

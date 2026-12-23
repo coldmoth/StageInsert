@@ -99,6 +99,10 @@ bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* ou
 /* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor. */
 int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool is_stereo, int32_t input_channel, int32_t output_channel);
 bool si_engine_remove_chain(SIEngine* engine, int32_t chain_id);
+/* Configures the active shared Channel Link group (pass NULL or count < 2 to clear). */
+bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chain_ids, int32_t count);
+/* Message thread only. Mirrors queued linked plugin parameter changes to matching peer slots. */
+void si_engine_pump_link_events(SIEngine* engine);
 bool si_engine_set_chain_routing(SIEngine* engine, int32_t chain_id, bool is_stereo, int32_t input_channel, int32_t output_channel);
 bool si_engine_set_chain_params(SIEngine* engine, int32_t chain_id, float trim_db, bool invert_phase, bool muted, bool bypassed, float wet_dry);
 bool si_engine_set_chain_name(SIEngine* engine, int32_t chain_id, const char* name);

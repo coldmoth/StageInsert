@@ -86,7 +86,8 @@ private struct RackView: View {
                                 .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .topLeading)
                                 .background {
                                     let occupiedWidth = CGFloat(engine.chains.count) * (prefs.stripWidth + 5) + 136
-                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height)) {
+                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height),
+                                                  clearSelection: engine.clearSelection) {
                                         engine.addChain()
                                     }
                                 }
@@ -110,7 +111,8 @@ private struct RackView: View {
                                 .frame(minHeight: proxy.size.height, alignment: .top)
                                 .background {
                                     let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
-                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: proxy.size.width - 16, height: occupiedHeight)) {
+                                    RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: proxy.size.width - 16, height: occupiedHeight),
+                                                  clearSelection: engine.clearSelection) {
                                         engine.addChain()
                                     }
                                 }

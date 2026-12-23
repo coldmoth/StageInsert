@@ -48,7 +48,7 @@ bool setLayout(juce::AudioProcessor& plugin, int width)
 
 std::shared_ptr<Slot> prepareSlot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String format,
                                   juce::String identifier, int width, double rate, int blockSize,
-                                  juce::String& error)
+                                  juce::String& error, const std::shared_ptr<ParamChangeQueue>& queue)
 {
     if (!setLayout(*plugin, width))
     {
@@ -59,10 +59,22 @@ std::shared_ptr<Slot> prepareSlot(std::unique_ptr<juce::AudioProcessor> plugin, 
             return {};
         }
     }
-    auto slot = std::make_shared<Slot>(std::move(plugin), std::move(format), width, rate, blockSize);
+    auto slot = std::make_shared<Slot>(std::move(plugin), std::move(format), width, rate, blockSize, queue);
     slot->pluginIdentifier = std::move(identifier);
     return slot;
 }
+
+struct ScopedParamSyncSuppression
+{
+    ScopedParamSyncSuppression(Slot& slot, int32_t paramIndex) : suppressed(slot.suppressedParamIndex)
+    {
+        suppressed.store(paramIndex, std::memory_order_release);
+    }
+
+    ~ScopedParamSyncSuppression() { suppressed.store(-1, std::memory_order_release); }
+
+    std::atomic<int32_t>& suppressed;
+};
 }
 
 EngineCore::EngineCore()
@@ -73,6 +85,7 @@ EngineCore::EngineCore()
 EngineCore::~EngineCore()
 {
     alive->store(false);
+    paramQueue->active.store(false, std::memory_order_relaxed);
     {
         std::lock_guard lock(loaderMutex);
         stopping = true;
@@ -404,7 +417,153 @@ bool EngineCore::removeChain(int32_t id)
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     next->chains.erase(findChainById(next->chains, id));
     graph.publish(std::move(next));
+    const auto removedLink = std::erase(linkedChains, id);
+    if (removedLink > 0)
+    {
+        if (linkedChains.size() < 2)
+            linkedChains.clear();
+        paramQueue->active.store(linkedChains.size() >= 2, std::memory_order_relaxed);
+        paramQueue->resetForNewGeneration();
+        recentMirrors.clear();
+    }
     return true;
+}
+
+bool EngineCore::setLinkedChains(const int32_t* chainIds, int32_t count)
+{
+    std::lock_guard lock(controlMutex);
+    if (count < 0)
+        return false;
+
+    std::vector<int32_t> validIds;
+    if (chainIds && count >= 2)
+    {
+        for (int32_t i = 0; i < count; ++i)
+        {
+            const auto id = chainIds[i];
+            if (findChain(id) && std::find(validIds.begin(), validIds.end(), id) == validIds.end())
+                validIds.push_back(id);
+        }
+    }
+    if (validIds.size() < 2)
+        validIds.clear();
+    if (validIds != linkedChains)
+    {
+        paramQueue->active.store(false, std::memory_order_relaxed);
+        paramQueue->resetForNewGeneration();
+        recentMirrors.clear();
+        linkedChains = std::move(validIds);
+        paramQueue->active.store(linkedChains.size() >= 2, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+void EngineCore::pumpLinkEvents()
+{
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(controlMutex);
+    for (auto it = recentMirrors.begin(); it != recentMirrors.end();)
+        it = (now > it->second.expires) ? recentMirrors.erase(it) : std::next(it);
+
+    const auto expectedGen = paramQueue->generation.load(std::memory_order_acquire);
+
+    auto findLinkedSource = [&](uint64_t instanceId, const Chain*& outChain, const Slot*& outSlot, int& outSlotIndex) -> bool
+    {
+        for (const auto id : linkedChains)
+        {
+            const auto* chain = findChain(id);
+            if (!chain)
+                continue;
+            const auto& slots = chain->slots;
+            const auto found = std::find_if(slots.begin(), slots.end(), [&](const auto& slot)
+            {
+                return slot && slot->instanceID == instanceId;
+            });
+            if (found != slots.end())
+            {
+                outChain = chain;
+                outSlot = found->get();
+                outSlotIndex = static_cast<int>(found - slots.begin());
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto mirrorParam = [&](const Chain& sourceChain, const Slot& sourceSlot, int slotIndex, int32_t paramIndex, float value)
+    {
+        for (const auto id : linkedChains)
+        {
+            if (id == sourceChain.id)
+                continue;
+            auto* peerSlot = findSlot(id, slotIndex);
+            if (!peerSlot)
+                continue;
+            const bool matches = sourceSlot.pluginIdentifier.isNotEmpty()
+                ? sourceSlot.pluginIdentifier == peerSlot->pluginIdentifier
+                : sourceSlot.name == peerSlot->name;
+            if (!matches)
+                continue;
+
+            const auto& params = peerSlot->processor->getParameters();
+            if (paramIndex < 0 || paramIndex >= params.size())
+                continue;
+            if (std::abs(params[paramIndex]->getValue() - value) <= 1e-5f)
+                continue;
+            recentMirrors[{peerSlot->instanceID, paramIndex}] = {value, now + std::chrono::milliseconds(300)};
+            const ScopedParamSyncSuppression suppress(*peerSlot, paramIndex);
+            try
+            {
+                params[paramIndex]->setValueNotifyingHost(value);
+            }
+            catch (...)
+            {
+                // A failed plugin write must not interrupt delivery to other peers.
+            }
+        }
+    };
+
+    ParamEvent event;
+    for (uint32_t i = 0; i < ParamChangeQueue::capacity && paramQueue->tryPop(event); ++i)
+    {
+        if (linkedChains.size() < 2 || event.generation != expectedGen
+            || event.paramIndex < 0 || !std::isfinite(event.value))
+            continue;
+
+        const auto value = std::clamp(event.value, 0.0f, 1.0f);
+        if (const auto echo = recentMirrors.find({event.instanceId, event.paramIndex}); echo != recentMirrors.end())
+        {
+            const bool isEcho = now <= echo->second.expires && std::abs(echo->second.value - value) <= 1e-3f;
+            recentMirrors.erase(echo);
+            if (isEcho)
+                continue;
+        }
+
+        const Chain* sourceChain = nullptr;
+        const Slot* sourceSlot = nullptr;
+        int slotIndex = 0;
+        if (!findLinkedSource(event.instanceId, sourceChain, sourceSlot, slotIndex))
+            continue;
+        mirrorParam(*sourceChain, *sourceSlot, slotIndex, event.paramIndex, value);
+    }
+
+    if (paramQueue->overflowed.exchange(false, std::memory_order_acq_rel) && linkedChains.size() >= 2)
+    {
+        const auto overflowId = paramQueue->lastOverflowInstance.exchange(0, std::memory_order_relaxed);
+        const Chain* sourceChain = nullptr;
+        const Slot* sourceSlot = nullptr;
+        int slotIndex = 0;
+        if (overflowId != 0 && findLinkedSource(overflowId, sourceChain, sourceSlot, slotIndex))
+        {
+            const auto& params = sourceSlot->processor->getParameters();
+            for (int p = 0; p < params.size(); ++p)
+            {
+                const float value = std::clamp(params[p]->getValue(), 0.0f, 1.0f);
+                if (std::isfinite(value))
+                    mirrorParam(*sourceChain, *sourceSlot, slotIndex, p, value);
+            }
+        }
+    }
 }
 
 bool EngineCore::routeChain(int32_t id, bool stereo, int input, int output)
@@ -552,7 +711,7 @@ bool EngineCore::loadPluginAsync(int32_t id, int index, const char* identifier, 
                 {
                     if (auto plugin = plugins.createDirectAU(description, rate, size, error))
                         slot = prepareSlot(std::move(plugin), description.pluginFormatName, identifier,
-                                           width, rate, size, error);
+                                           width, rate, size, error, paramQueue);
                 }
                 catch (...)
                 {
@@ -611,7 +770,7 @@ bool EngineCore::injectPlugin(int32_t id, int index, std::unique_ptr<juce::Audio
         return false;
     }
     auto slot = prepareSlot(std::move(plugin), std::move(format), std::move(identifier),
-                            chain->width, sampleRate, blockSize, error);
+                            chain->width, sampleRate, blockSize, error, paramQueue);
     if (!slot)
         return false;
     publishSlot(id, index, std::move(slot));
@@ -697,7 +856,7 @@ int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
     const auto layout = source.processor->getBusesLayout();
     if (!processor->setBusesLayout(layout))
         return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
-    auto clone = std::make_shared<Slot>(std::move(processor), source.format, source.width, sampleRate, blockSize);
+    auto clone = std::make_shared<Slot>(std::move(processor), source.format, source.width, sampleRate, blockSize, paramQueue);
     if (state.getSize())
         clone->processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
     if (clone->processor->getBusesLayout() != layout)

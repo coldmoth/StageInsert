@@ -12,6 +12,7 @@ struct ChainRowView: View {
     @State private var renameRequest = 0
     @State private var isRenaming = false
     @State private var insertsDropTarget = false
+    @State private var reorderDropTarget = false
 
     var body: some View {
         let slotHeight = max(60, rowHeight - 24)
@@ -41,11 +42,16 @@ struct ChainRowView: View {
             }.padding(.horizontal, 6).frame(width: 150)
         }
         .frame(height: rowHeight)
-        .background(Desk.surface)
+        .background {
+            Desk.surface.contentShape(Rectangle()).onTapGesture {
+                engine.selectChain(chain, modifiers: NSEvent.modifierFlags)
+            }
+        }
         .overlay(alignment: .leading) {
             chain.accent.frame(width: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
                 }
         }
         .overlay {
@@ -64,11 +70,13 @@ struct ChainRowView: View {
                     }
                     .allowsHitTesting(false)
             } else {
-                Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false)
+                let selected = engine.selectedChainIDs.contains(chain.id) && !reorderDropTarget
+                Rectangle().strokeBorder(selected ? Desk.blue : Desk.border, lineWidth: selected ? 1.5 : Desk.hairline)
+                    .allowsHitTesting(false)
             }
         }
         .overlay {
-            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical)
+            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical, isDropTarget: $reorderDropTarget)
         }
     }
 

@@ -3,12 +3,14 @@ import SwiftUI
 struct RackEmptyArea: NSViewRepresentable {
     let focus: RackFocus
     let occupied: CGRect
+    let clearSelection: () -> Void
     let add: () -> Void
 
     final class Background: NSView {
         override var isFlipped: Bool { true }
         var occupied = CGRect.zero
         var add: (() -> Void)?
+        var clearSelection: (() -> Void)?
         weak var focus: RackFocus?
 
         override func viewDidMoveToWindow() {
@@ -27,10 +29,11 @@ struct RackEmptyArea: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             let local = convert(event.locationInWindow, from: nil)
             guard !occupied.contains(local) else { return }
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control, .function])
             guard modifiers.isEmpty else { return }
             if event.clickCount == 1 {
                 window?.makeFirstResponder(nil)
+                clearSelection?()
             } else if event.clickCount == 2 {
                 add?()
             }
@@ -40,13 +43,13 @@ struct RackEmptyArea: NSViewRepresentable {
     func makeNSView(context: Context) -> Background {
         let view = Background()
         view.focus = focus
-        view.occupied = occupied
-        view.add = add
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: Background, context: Context) {
         view.occupied = occupied
+        view.clearSelection = clearSelection
         view.add = add
     }
 }

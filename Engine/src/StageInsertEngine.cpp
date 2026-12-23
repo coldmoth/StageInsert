@@ -165,6 +165,24 @@ bool si_engine_remove_chain(SIEngine* engine, int32_t id)
     return withEngine(engine, [&](auto& core) { return core.removeChain(id); });
 }
 
+bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chainIds, int32_t count)
+{
+    return withEngine(engine, [&](auto& core) { return core.setLinkedChains(chainIds, count); });
+}
+
+void si_engine_pump_link_events(SIEngine* engine)
+{
+    try
+    {
+        if (engine)
+            engine->core.pumpLinkEvents();
+    }
+    catch (...)
+    {
+        // C callers cannot handle C++ exceptions.
+    }
+}
+
 bool si_engine_set_chain_routing(SIEngine* engine, int32_t id, bool stereo, int32_t input, int32_t output)
 {
     return withEngine(engine, [&](auto& core) { return core.routeChain(id, stereo, input, output); });

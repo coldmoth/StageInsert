@@ -4,6 +4,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -12,6 +13,44 @@ namespace si
 {
 constexpr int maxBlockSize = 4096;
 using Scratch = std::array<std::array<float, maxBlockSize>, 2>;
+
+struct ParamEvent
+{
+    uint64_t instanceId;
+    int32_t paramIndex;
+    float value;
+    uint32_t generation;
+};
+
+class ParamChangeQueue
+{
+public:
+    static constexpr uint32_t capacity = 512;
+
+    ParamChangeQueue() noexcept;
+    bool tryPush(uint64_t instanceId, int32_t paramIndex, float value) noexcept;
+    bool tryPop(ParamEvent& out) noexcept;
+    void resetForNewGeneration() noexcept;
+
+    std::atomic<bool> active{false};
+    std::atomic<uint32_t> generation{1};
+    std::atomic<bool> overflowed{false};
+    std::atomic<uint64_t> lastOverflowInstance{0};
+
+private:
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    struct Entry
+    {
+        std::atomic<uint32_t> seq{0};
+        ParamEvent event{};
+    };
+
+    std::array<Entry, capacity> entries;
+    std::atomic<uint32_t> writeIndex{0};
+    uint32_t readIndex = 0;
+};
 
 class DryDelayLine
 {
@@ -35,7 +74,8 @@ private:
 
 struct Slot
 {
-    Slot(std::unique_ptr<juce::AudioProcessor>, juce::String format, int channels, double rate, int blockSize);
+    Slot(std::unique_ptr<juce::AudioProcessor>, juce::String format, int channels, double rate, int blockSize,
+         std::shared_ptr<ParamChangeQueue> queue = {});
     ~Slot();
     void prepare(double rate, int blockSize);
     void process(Scratch&, int channels, int samples);
@@ -57,8 +97,22 @@ struct Slot
     const bool hasEditor;
     int latency = 0;
     std::atomic<bool> bypassed{false};
+    std::atomic<int32_t> suppressedParamIndex{-1};
 
 private:
+    struct ParamListener final : juce::AudioProcessorListener
+    {
+        ParamListener(Slot& slot, std::shared_ptr<ParamChangeQueue> queue)
+            : slot(slot), queue(std::move(queue)) {}
+
+        void audioProcessorParameterChanged(juce::AudioProcessor*, int paramIndex, float newValue) noexcept override;
+        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+
+        Slot& slot;
+        const std::shared_ptr<ParamChangeQueue> queue;
+    };
+
+    ParamListener paramListener;
     DryDelayLine dryDelay;
     Scratch delayedDry{};
     juce::AudioBuffer<float> wet;

@@ -20,7 +20,7 @@ struct TopBarView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            toolbar(compact: proxy.size.width < 1140)
+            toolbar(compact: proxy.size.width < 1180)
         }
         .frame(height: 48)
         .onChange(of: prefs.previews) { _, enabled in
@@ -46,7 +46,9 @@ struct TopBarView: View {
     }
 
     private func toolbar(compact: Bool) -> some View {
-        HStack(spacing: compact ? 5 : 8) {
+        let dropouts = engine.audio.dropout_count
+        let dropoutTitle = compact && dropouts > 99_999 ? "XRUN 99999+" : "XRUN \(dropouts)"
+        return HStack(spacing: compact ? 5 : 8) {
             Button("Audio Device") {
                 engine.refreshDevices()
                 showDevice.toggle()
@@ -62,10 +64,11 @@ struct TopBarView: View {
             .fixedSize()
             Text(String(format: "CPU %.1f%%", engine.audio.cpu_load * 100))
                 .fixedSize()
-            Button("XRUN \(engine.audio.dropout_count)") { engine.resetDropouts() }
-                .buttonStyle(DeskButton(signal: engine.audio.dropout_count > 0 ? Desk.red : nil))
+            Button(dropoutTitle) { engine.resetDropouts() }
+                .buttonStyle(DeskButton(signal: dropouts > 0 ? Desk.red : nil))
                 .fixedSize()
-                .help("Audio dropouts (XRUN) — click to reset")
+                .accessibilityLabel("Audio dropouts (XRUN): \(dropouts)")
+                .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
             Spacer(minLength: 4)
             Picker("Layout", selection: prefs.$layout) {
                 ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -106,6 +109,7 @@ struct TopBarView: View {
             }
             pluginTools(compact: compact)
                 .frame(width: 176, alignment: .leading)
+            linkControl
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
                 .fixedSize()
@@ -117,20 +121,45 @@ struct TopBarView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
     }
 
+    private var linkControl: some View {
+        let selectedCount = engine.selectedChainIDs.count
+        let linkedCount = engine.linkedChainIDs.count
+        let linked = linkedCount >= 2
+        return Button {
+            engine.toggleLinkSelection()
+        } label: {
+            Label(linked ? "LINK \(linkedCount)" : "Link", systemImage: "link")
+                .frame(minWidth: 56)
+        }
+        .buttonStyle(DeskButton(signal: linked ? Desk.amber : (selectedCount >= 2 ? Desk.blue : nil)))
+        .fixedSize()
+        .disabled(!linked && selectedCount < 2)
+        .contextMenu {
+            Button("Link Selected (\(selectedCount))") { engine.setLinkedChains(engine.selectedChainIDs) }
+                .disabled(selectedCount < 2)
+            Button("Select Linked Channels") { engine.selectLinkedChains() }
+                .disabled(!linked)
+            Button("Unlink All") { engine.setLinkedChains([]) }
+                .disabled(!linked)
+        }
+    }
+
     @ViewBuilder private func pluginTools(compact: Bool) -> some View {
         if engine.scanning {
+            let progress = "\(engine.scanCompleted)/\(engine.scanTotal)"
             HStack(spacing: 4) {
                 Button { engine.openPluginManager() } label: {
                     PluginToolLabel(border: Desk.blue, hovered: scanningHovered) {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
-                            Text("Scanning \(engine.scanCompleted)/\(engine.scanTotal)")
+                            Text(compact ? progress : "Scanning \(progress)")
                                 .font(Desk.number.monospacedDigit())
                                 .lineLimit(1)
                         }
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Scanning plugins: \(progress)")
                 .onHover { scanningHovered = $0 }
                 .onDisappear { scanningHovered = false }
                 .help("Open Plugins & Scanner window")

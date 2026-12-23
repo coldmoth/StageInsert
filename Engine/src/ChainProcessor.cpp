@@ -28,18 +28,85 @@ float sanitize(float sample) noexcept
     return std::isfinite(sample) ? std::clamp(sample, -4.0f, 4.0f) : 0.0f;
 }
 
+ParamChangeQueue::ParamChangeQueue() noexcept
+{
+    for (uint32_t i = 0; i < capacity; ++i)
+        entries[i].seq.store(i, std::memory_order_relaxed);
+}
+
+bool ParamChangeQueue::tryPush(uint64_t instanceId, int32_t paramIndex, float value) noexcept
+{
+    const auto gen = generation.load(std::memory_order_acquire);
+    auto position = writeIndex.load(std::memory_order_relaxed);
+    // Bound producer work on the audio thread even if other producers keep winning.
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        auto& entry = entries[position & (capacity - 1)];
+        const auto seq = entry.seq.load(std::memory_order_acquire);
+        const auto difference = static_cast<int32_t>(seq - position);
+        if (difference < 0)
+            break;
+        if (difference > 0)
+        {
+            position = writeIndex.load(std::memory_order_relaxed);
+            continue;
+        }
+        if (writeIndex.compare_exchange_strong(position, position + 1, std::memory_order_relaxed))
+        {
+            entry.event = {instanceId, paramIndex, value, gen};
+            entry.seq.store(position + 1, std::memory_order_release);
+            return true;
+        }
+    }
+    lastOverflowInstance.store(instanceId, std::memory_order_relaxed);
+    overflowed.store(true, std::memory_order_release);
+    return false;
+}
+
+bool ParamChangeQueue::tryPop(ParamEvent& out) noexcept
+{
+    auto& entry = entries[readIndex & (capacity - 1)];
+    if (entry.seq.load(std::memory_order_acquire) != readIndex + 1)
+        return false;
+    out = entry.event;
+    entry.seq.store(readIndex + capacity, std::memory_order_release);
+    ++readIndex;
+    return true;
+}
+
+void ParamChangeQueue::resetForNewGeneration() noexcept
+{
+    generation.fetch_add(1, std::memory_order_acq_rel);
+    overflowed.store(false, std::memory_order_release);
+    lastOverflowInstance.store(0, std::memory_order_relaxed);
+    ParamEvent discard;
+    while (tryPop(discard)) {}
+}
+
+void Slot::ParamListener::audioProcessorParameterChanged(juce::AudioProcessor*, int paramIndex, float newValue) noexcept
+{
+    if (!queue || !queue->active.load(std::memory_order_relaxed)
+               || slot.suppressedParamIndex.load(std::memory_order_acquire) == paramIndex)
+        return;
+    queue->tryPush(slot.instanceID, paramIndex, newValue);
+}
+
 Slot::Slot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String pluginFormat, int channels,
-           double rate, int blockSize)
+           double rate, int blockSize, std::shared_ptr<ParamChangeQueue> queue)
     : processor(std::move(plugin)), instanceID(nextInstance.fetch_add(1)),
       name(processor->getName()), format(std::move(pluginFormat)),
-      width(channels), hasEditor(processor->hasEditor())
+      width(channels), hasEditor(processor->hasEditor()), paramListener(*this, std::move(queue))
 {
     midi.ensureSize(midiCapacityBytes);
     prepare(rate, blockSize);
+    if (paramListener.queue)
+        processor->addListener(&paramListener);
 }
 
 Slot::~Slot()
 {
+    if (paramListener.queue)
+        processor->removeListener(&paramListener);
     closeEditor();
     if (prepared)
         processor->releaseResources();

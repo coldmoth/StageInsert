@@ -12,6 +12,7 @@ struct ChainStripView: View {
     @State private var renameRequest = 0
     @State private var isRenaming = false
     @State private var insertsDropTarget = false
+    @State private var reorderDropTarget = false
     let height: CGFloat
     let width: CGFloat
     private var inset: CGFloat {
@@ -78,10 +79,15 @@ struct ChainStripView: View {
         .overlay(alignment: .top) {
             chain.accent.frame(height: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
                 }
         }
-        .background(Desk.surface)
+        .background {
+            Desk.surface.contentShape(Rectangle()).onTapGesture {
+                engine.selectChain(chain, modifiers: NSEvent.modifierFlags)
+            }
+        }
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
@@ -98,11 +104,13 @@ struct ChainStripView: View {
                     }
                     .allowsHitTesting(false)
             } else {
-                Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false)
+                let selected = engine.selectedChainIDs.contains(chain.id) && !reorderDropTarget
+                Rectangle().strokeBorder(selected ? Desk.blue : Desk.border, lineWidth: selected ? 1.5 : Desk.hairline)
+                    .allowsHitTesting(false)
             }
         }
         .overlay {
-            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal)
+            ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal, isDropTarget: $reorderDropTarget)
         }
     }
 }
@@ -122,11 +130,30 @@ struct ChainHeaderView: View {
                 .font(Desk.label.monospacedDigit())
                 .frame(minHeight: 27)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
                 }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
                           isEditing: $isRenaming, size: nameSize)
+            Color.clear.frame(width: 19, height: 17)
+                .overlay {
+                    if engine.linkedChainIDs.contains(chain.id) {
+                        Image(systemName: "link")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Desk.amber)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Desk.control)
+                            .overlay(Rectangle().strokeBorder(Desk.amber, lineWidth: Desk.hairline))
+                            .accessibilityLabel("Linked channel")
+                            .help("Linked channel — controls, inserts & plugin parameters sync")
+                    }
+                }
             ChannelDeleteButton(chain: chain, engine: engine)
+        }
+        .overlay {
+            if engine.selectedChainIDs.contains(chain.id) {
+                Desk.blue.opacity(0.08).allowsHitTesting(false)
+            }
         }
     }
 }
@@ -167,6 +194,7 @@ struct ChainNameView: View {
         .overlay {
             if !isEditing {
                 ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: true,
+                                       onSelect: { engine.selectChain(chain, modifiers: $0) },
                                        onDoubleClick: beginEditing)
             }
         }

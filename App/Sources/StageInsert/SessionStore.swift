@@ -10,6 +10,7 @@ struct StageInsertSession: Codable {
     let audio: SessionAudio?
     let ui: SessionUI?
     let chains: [SessionChain]
+    let linkedChainIndices: [Int]?
 }
 
 struct SessionAudio: Codable, Equatable {
@@ -240,7 +241,10 @@ extension EngineController {
             globalBypass: bypassed,
             audio: audioSnapshot,
             ui: SessionUI.current,
-            chains: sessionChains
+            chains: sessionChains,
+            linkedChainIndices: linkedChainIDs.count >= 2
+                ? chains.indices.filter { linkedChainIDs.contains(chains[$0].id) }
+                : nil
         )
     }
 
@@ -364,7 +368,9 @@ extension EngineController {
 
         setGlobalBypass(session.globalBypass)
 
-        for savedChain in session.chains {
+        let linkedIndices = Set(session.linkedChainIndices ?? [])
+        var restoredLinks = Set<Int32>()
+        for (index, savedChain) in session.chains.enumerated() {
             let safeInput = max(0, savedChain.input)
             let safeOutput = max(0, savedChain.output)
             let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Insert" : savedChain.name
@@ -394,6 +400,7 @@ extension EngineController {
             }
 
             appendSessionChain(chain)
+            if linkedIndices.contains(index) { restoredLinks.insert(chain.id) }
 
             for savedSlot in savedChain.slots {
                 guard savedSlot.index >= 0, savedSlot.index < Int32(SI_MAX_SLOTS_PER_CHAIN) else { continue }
@@ -427,6 +434,7 @@ extension EngineController {
             refreshSlots(chain)
         }
 
+        setLinkedChains(restoredLinks, markSessionDirty: false)
         nextColorIndex = max(chains.count, (chains.map(\.colorIndex).max() ?? -1) + 1)
         sessionURL = url
         isDirty = false

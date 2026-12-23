@@ -43,15 +43,19 @@ private final class AsyncLoadBox {
     let address: SlotAddress
     let pluginName: String
     let oldInstanceID: UInt64?
+    let oldPluginIdentifier: String?
+    let propagatePlugin: Plugin?
     let openEditor: Bool
     let token = UUID()
 
     init(engine: EngineController, address: SlotAddress, pluginName: String,
-         oldInstanceID: UInt64?, openEditor: Bool) {
+         oldInstanceID: UInt64?, oldPluginIdentifier: String?, propagatePlugin: Plugin?, openEditor: Bool) {
         self.engine = engine
         self.address = address
         self.pluginName = pluginName
         self.oldInstanceID = oldInstanceID
+        self.oldPluginIdentifier = oldPluginIdentifier
+        self.propagatePlugin = propagatePlugin
         self.openEditor = openEditor
     }
 }
@@ -128,6 +132,9 @@ final class EngineController: ObservableObject {
     private var latencyTick = 0
     private(set) lazy var windows = PluginWindowManager(engine: self)
     @Published private(set) var chains: [Chain] = []
+    @Published private(set) var selectedChainIDs: Set<Int32> = []
+    private var selectionAnchorID: Int32?
+    @Published private(set) var linkedChainIDs: Set<Int32> = []
     @Published private(set) var devices: [AudioDevice] = []
     @Published private(set) var plugins: [Plugin] = []
     @Published private(set) var audio = SIAudioStatus()
@@ -215,6 +222,7 @@ final class EngineController: ObservableObject {
 
     private func poll() {
         guard let handle else { return }
+        if linkedChainIDs.count >= 2 { si_engine_pump_link_events(handle) }
         var status = SIAudioStatus()
         if si_engine_get_audio_status(handle, &status) { audio = status }
         let now = ProcessInfo.processInfo.systemUptime
@@ -344,6 +352,8 @@ final class EngineController: ObservableObject {
 
     func clearAllChainsForSession() {
         guard let handle else { return }
+        clearSelection()
+        if !linkedChainIDs.isEmpty { setLinkedChains([], markSessionDirty: false) }
         activeLoadTokens.removeAll()
         loadingSlots.removeAll()
         windows.closeAll()
@@ -418,7 +428,68 @@ final class EngineController: ObservableObject {
         graphRevision &+= 1
         chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
+        selectedChainIDs.remove(chain.id)
+        if selectionAnchorID == chain.id { selectionAnchorID = nil }
+        if linkedChainIDs.contains(chain.id) {
+            setLinkedChains(linkedChainIDs.subtracting([chain.id]), markSessionDirty: false)
+        }
         markDirty()
+    }
+
+    func selectChain(_ chain: Chain, modifiers: NSEvent.ModifierFlags) {
+        guard let index = chains.firstIndex(where: { $0.id == chain.id }) else { return }
+        if modifiers.contains(.shift),
+           let anchor = chains.firstIndex(where: { $0.id == selectionAnchorID }) {
+            let range = Set(chains[min(anchor, index)...max(anchor, index)].map(\.id))
+            selectedChainIDs = modifiers.contains(.command) ? selectedChainIDs.union(range) : range
+        } else if modifiers.contains(.command) && !modifiers.contains(.shift) {
+            if selectedChainIDs.remove(chain.id) == nil { selectedChainIDs.insert(chain.id) }
+            selectionAnchorID = chain.id
+        } else {
+            selectedChainIDs = [chain.id]
+            selectionAnchorID = chain.id
+        }
+    }
+
+    func clearSelection() {
+        selectedChainIDs = []
+        selectionAnchorID = nil
+    }
+
+    func setLinkedChains(_ ids: Set<Int32>, markSessionDirty: Bool = true) {
+        guard let handle else { return }
+        let ordered = chains.map(\.id).filter { ids.contains($0) }
+        let members = ordered.count >= 2 ? ordered : []
+        let updated = Set(members)
+        guard updated != linkedChainIDs else { return }
+        let applied = members.isEmpty ? si_engine_set_linked_chains(handle, nil, 0) :
+            members.withUnsafeBufferPointer {
+                si_engine_set_linked_chains(handle, $0.baseAddress, Int32($0.count))
+            }
+        guard applied else {
+            error = "Could not change channel links."
+            return
+        }
+        linkedChainIDs = updated
+        if markSessionDirty { markDirty() }
+    }
+
+    func toggleLinkSelection() {
+        if selectedChainIDs.count >= 2 {
+            setLinkedChains(selectedChainIDs == linkedChainIDs ? [] : selectedChainIDs)
+        } else if linkedChainIDs.count >= 2 {
+            setLinkedChains([])
+        }
+    }
+
+    func selectLinkedChains() {
+        selectedChainIDs = linkedChainIDs
+        selectionAnchorID = chains.first { linkedChainIDs.contains($0.id) }?.id
+    }
+
+    private func linkedPeers(of chain: Chain) -> [Chain] {
+        guard linkedChainIDs.count >= 2, linkedChainIDs.contains(chain.id) else { return [] }
+        return chains.filter { $0.id != chain.id && linkedChainIDs.contains($0.id) }
     }
 
     func moveChain(sourceID: Int32, targetID: Int32, insertAfter: Bool) -> Bool {
@@ -469,8 +540,10 @@ final class EngineController: ObservableObject {
     }
 
     func setParams(_ chain: Chain, trim: Float? = nil, mix: Float? = nil, inverted: Bool? = nil,
-                   bypassed: Bool? = nil, muted: Bool? = nil) {
+                   bypassed: Bool? = nil, muted: Bool? = nil, propagateLink: Bool = true) {
         guard let handle else { return }
+        let oldTrim = chain.trim
+        let oldMix = chain.mix
         guard si_engine_set_chain_params(handle, chain.id, trim ?? chain.trim, inverted ?? chain.inverted,
                                          muted ?? chain.muted, bypassed ?? chain.bypassed, mix ?? chain.mix) else {
             error = "Could not change chain controls."
@@ -482,6 +555,14 @@ final class EngineController: ObservableObject {
         if let bypassed { chain.bypassed = bypassed }
         if let muted { chain.muted = muted }
         markDirty()
+        if propagateLink {
+            for peer in linkedPeers(of: chain) {
+                let peerTrim = trim.map { (min(12, max(-24, peer.trim + ($0 - oldTrim))) * 10).rounded() / 10 }
+                let peerMix = mix.map { (min(1, max(0, peer.mix + ($0 - oldMix))) * 100).rounded() / 100 }
+                setParams(peer, trim: peerTrim, mix: peerMix, inverted: inverted,
+                          bypassed: bypassed, muted: muted, propagateLink: false)
+            }
+        }
     }
 
     func resetChainPeak(chainId: Int32, mask: UInt32) {
@@ -574,15 +655,18 @@ final class EngineController: ObservableObject {
         return true
     }
 
-    func loadAsync(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool = true) {
+    func loadAsync(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool = true,
+                   propagateLink: Bool = true) {
         guard let handle, loadingSlots[address] == nil,
               let chain = chains.first(where: { $0.id == address.chain }),
               chain.slots.indices.contains(Int(address.index)) else { return }
 
-        let oldInstanceID = chain.slots[Int(address.index)]?.instanceID
+        let oldSlot = chain.slots[Int(address.index)]
+        let oldInstanceID = oldSlot?.instanceID
         if oldInstanceID != nil { windows.close(address) }
         let box = AsyncLoadBox(engine: self, address: address, pluginName: plugin.name,
-                               oldInstanceID: oldInstanceID, openEditor: openEditor)
+                               oldInstanceID: oldInstanceID, oldPluginIdentifier: oldSlot?.pluginIdentifier,
+                               propagatePlugin: propagateLink ? plugin : nil, openEditor: openEditor)
         let context = Unmanaged.passRetained(box).toOpaque()
         activeLoadTokens[address] = box.token
         pendingLoadContexts[box.token] = context
@@ -602,6 +686,7 @@ final class EngineController: ObservableObject {
             activeLoadTokens.removeValue(forKey: address)
             loadingSlots.removeValue(forKey: address)
             error = "Could not start loading \(plugin.name)."
+            return
         }
     }
 
@@ -619,6 +704,19 @@ final class EngineController: ObservableObject {
         guard let chain = chains.first(where: { $0.id == box.address.chain }) else { return }
         refreshSlots(chain)
         markDirty()
+        if let plugin = box.propagatePlugin {
+            let slotIndex = Int(box.address.index)
+            for peer in linkedPeers(of: chain) {
+                guard peer.slots.indices.contains(slotIndex) else { continue }
+                let peerSlot = peer.slots[slotIndex]
+                // Never overwrite an unrelated occupied plugin on a linked peer without confirmation.
+                let canPropagate = peerSlot == nil || (box.oldPluginIdentifier != nil && peerSlot?.pluginIdentifier == box.oldPluginIdentifier)
+                if canPropagate {
+                    loadAsync(plugin, into: SlotAddress(chain: peer.id, index: box.address.index),
+                              openEditor: false, propagateLink: false)
+                }
+            }
+        }
         if box.openEditor { openEditorIfAvailable(box.address) }
     }
 
@@ -640,13 +738,20 @@ final class EngineController: ObservableObject {
         return true
     }
 
-    func unload(_ address: SlotAddress, chain: Chain) {
-        guard let handle, loadingSlots[address] == nil else { return }
+    func unload(_ address: SlotAddress, chain: Chain, propagateLink: Bool = true) {
+        let index = Int(address.index)
+        guard let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index) else { return }
+        let removed = chain.slots[index]
         windows.close(address)
         if si_engine_unload_plugin(handle, address.chain, address.index) {
-            if let old = chain.slots[Int(address.index)] { previews.invalidate(old.instanceID) }
+            if let removed { previews.invalidate(removed.instanceID) }
             refreshSlots(chain)
             markDirty()
+            if propagateLink, let removedID = removed?.pluginIdentifier {
+                for peer in linkedPeers(of: chain) where peer.slots[index]?.pluginIdentifier == removedID {
+                    unload(SlotAddress(chain: peer.id, index: address.index), chain: peer, propagateLink: false)
+                }
+            }
         }
         else { error = "Could not unload the plugin." }
     }
@@ -669,11 +774,19 @@ final class EngineController: ObservableObject {
         if picking == nil { showingPluginManager = true }
     }
 
-    func setSlotBypass(_ address: SlotAddress, chain: Chain, bypassed: Bool) {
-        guard let handle, loadingSlots[address] == nil else { return }
+    func setSlotBypass(_ address: SlotAddress, chain: Chain, bypassed: Bool, propagateLink: Bool = true) {
+        let index = Int(address.index)
+        guard let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index) else { return }
+        let pluginID = chain.slots[index]?.pluginIdentifier
         if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) {
             refreshSlots(chain)
             markDirty()
+            if propagateLink, let pluginID {
+                for peer in linkedPeers(of: chain) where peer.slots[index]?.pluginIdentifier == pluginID {
+                    setSlotBypass(SlotAddress(chain: peer.id, index: address.index), chain: peer,
+                                  bypassed: bypassed, propagateLink: false)
+                }
+            }
         }
         else { error = "Could not change plugin bypass." }
     }

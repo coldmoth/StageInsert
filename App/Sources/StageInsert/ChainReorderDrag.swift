@@ -18,6 +18,7 @@ struct ChainReorderDragSource: NSViewRepresentable {
     let position: Int
     let engine: EngineController
     let enabled: Bool
+    let onSelect: (NSEvent.ModifierFlags) -> Void
     var onDoubleClick: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> DragSurface { DragSurface(self) }
@@ -62,7 +63,12 @@ struct ChainReorderDragSource: NSViewRepresentable {
         }
 
         override func mouseUp(with event: NSEvent) {
+            let wasClick = startPoint != nil
             startPoint = nil
+            if owner.enabled, wasClick, event.clickCount == 1,
+               bounds.contains(convert(event.locationInWindow, from: nil)) {
+                owner.onSelect(event.modifierFlags)
+            }
         }
 
         override func mouseDragged(with event: NSEvent) {
@@ -122,6 +128,7 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
     let chain: Chain
     let engine: EngineController
     let axis: Axis
+    @Binding var isDropTarget: Bool
 
     func makeNSView(context: Context) -> DropReceiver { DropReceiver(self) }
     func updateNSView(_ view: DropReceiver, context: Context) { view.owner = self }
@@ -131,6 +138,9 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
         private var insertAfter: Bool? {
             didSet {
                 if oldValue != insertAfter { needsDisplay = true }
+                if (oldValue == nil) != (insertAfter == nil) {
+                    owner.isDropTarget = insertAfter != nil
+                }
             }
         }
 

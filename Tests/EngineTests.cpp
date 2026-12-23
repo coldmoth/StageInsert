@@ -70,6 +70,26 @@ public:
     bool emitInvalid = false;
 };
 
+class ParamProcessor final : public GainProcessor, private juce::AudioProcessorListener
+{
+public:
+    ParamProcessor()
+    {
+        parameter = new juce::AudioParameterFloat(juce::ParameterID{"linked", 1}, "Linked", 0.0f, 1.0f, 0.0f);
+        addParameter(parameter);
+        addListener(this);
+    }
+
+    ~ParamProcessor() override { removeListener(this); }
+
+    juce::AudioParameterFloat* parameter = nullptr;
+    int notifications = 0;
+
+private:
+    void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override { ++notifications; }
+    void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+};
+
 class BusProcessor final : public GainProcessor
 {
 public:
@@ -662,6 +682,63 @@ void moveSlots()
             && !core.moveSlot(a, 1, b, SI_MAX_SLOTS_PER_CHAIN), "Invalid move arguments");
 }
 
+void linkedParameters()
+{
+    SIEngine engine;
+    const auto first = si_engine_add_chain(&engine, "First", true, 0, 0);
+    const auto second = si_engine_add_chain(&engine, "Second", true, 0, 0);
+    const auto third = si_engine_add_chain(&engine, "Third", true, 0, 0);
+    require(first > 0 && second > 0 && third > 0, "linked test chains");
+
+    auto inject = [&](int32_t chain, int slot, juce::String identifier = {})
+    {
+        juce::String error;
+        auto processor = std::make_unique<ParamProcessor>();
+        auto* raw = processor.get();
+        require(engine.core.injectPlugin(chain, slot, std::move(processor), error, {}, identifier), "linked test plugin");
+        return raw;
+    };
+    auto* source = inject(first, 0);
+    auto* peer = inject(second, 0);
+    auto* unlinked = inject(third, 0);
+    auto* otherSource = inject(first, 1, "plugin.one");
+    auto* mismatch = inject(second, 1, "plugin.two");
+
+    const int32_t linked[] = {first, second, first, -1};
+    require(si_engine_set_linked_chains(&engine, linked, 4), "set linked chains");
+    require(!si_engine_set_linked_chains(&engine, linked, -1), "reject negative count");
+    source->parameter->setValueNotifyingHost(0.7f);
+    otherSource->parameter->setValueNotifyingHost(0.8f);
+    near(peer->parameter->get(), 0.0f, "peer is untouched until pump");
+    si_engine_pump_link_events(&engine);
+    near(peer->parameter->get(), 0.7f, "same-name peer updated");
+    near(unlinked->parameter->get(), 0.0f, "unlinked chain untouched");
+    near(mismatch->parameter->get(), 0.0f, "same-slot different identifier untouched");
+    si_engine_pump_link_events(&engine);
+    require(source->notifications == 1 && peer->notifications == 1, "no mirroring echo");
+
+    peer->parameter->setValueNotifyingHost(0.4f);
+    si_engine_pump_link_events(&engine);
+    near(source->parameter->get(), 0.4f, "mirroring works in the reverse direction");
+
+    source->parameter->setValueNotifyingHost(0.65f);
+    require(si_engine_set_linked_chains(&engine, linked, 0), "clear linked chains");
+    source->parameter->setValueNotifyingHost(0.6f);
+    si_engine_pump_link_events(&engine);
+    near(peer->parameter->get(), 0.4f, "unlinked peer stays unchanged");
+
+    require(si_engine_set_linked_chains(&engine, linked, 4), "relink chains");
+    require(si_engine_remove_chain(&engine, second), "remove linked chain");
+    source->parameter->setValueNotifyingHost(0.9f);
+    const int32_t remaining[] = {first, third};
+    require(si_engine_set_linked_chains(&engine, remaining, 2), "link remaining chains");
+    si_engine_pump_link_events(&engine);
+    near(unlinked->parameter->get(), 0.0f, "removal deactivates queue for the remaining chain");
+    source->parameter->setValueNotifyingHost(1.0f);
+    si_engine_pump_link_events(&engine);
+    near(unlinked->parameter->get(), 1.0f, "new group mirrors again");
+}
+
 void bridge()
 {
     const std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
@@ -830,6 +907,7 @@ int main()
     test("Apple Audio Unit", appleAU);
     test("Async Apple Audio Unit", asyncAppleAU);
     test("C ABI", bridge);
+    test("Linked plugin parameters", linkedParameters);
     test("Device capabilities", deviceCapabilities);
     test("Scanner manifest and blacklist", scannerManifestAndBlacklist);
     return failures == 0 ? 0 : 1;

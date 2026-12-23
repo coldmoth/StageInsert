@@ -1,10 +1,13 @@
 #pragma once
 
 #include "AudioGraph.h"
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include "PluginHost.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
@@ -26,6 +29,8 @@ public:
 
     int32_t addChain(const char* name, bool stereo, int input, int output);
     bool removeChain(int32_t id);
+    bool setLinkedChains(const int32_t* chainIds, int32_t count);
+    void pumpLinkEvents();
     bool routeChain(int32_t id, bool stereo, int input, int output);
     bool nameChain(int32_t id, const char* name);
     const Chain* findChain(int32_t id) const;
@@ -78,6 +83,15 @@ private:
     std::atomic<float> cpuLoad{0.0f};
     std::atomic<uint64_t> dropouts{0};
     int64_t nextId = 1;
+    struct EchoRecord
+    {
+        float value = 0.0f;
+        std::chrono::steady_clock::time_point expires;
+    };
+
+    const std::shared_ptr<ParamChangeQueue> paramQueue = std::make_shared<ParamChangeQueue>();
+    std::vector<int32_t> linkedChains;
+    std::map<std::pair<uint64_t, int32_t>, EchoRecord> recentMirrors;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::mutex loaderMutex;
     std::condition_variable loaderReady;
