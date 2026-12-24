@@ -81,7 +81,13 @@ struct ScopedParamSyncSuppression
 EngineCore::EngineCore()
     : deviceType(juce::AudioIODeviceType::createAudioIODeviceType_CoreAudio())
 {
+    graph.workgroupPool = &workgroupPool;
+    graph.multicoreEnabled = &multicoreEnabled;
     graph.prepare(sampleRate, maxBlockSize);
+    if (deviceType)
+        deviceMonitor = std::make_unique<CoreAudioMonitor>(*deviceType,
+            [this](bool reconnect) { return handleDeviceChange(reconnect); },
+            [this] { return device && device->isPlaying() && playing.load(std::memory_order_relaxed); });
 }
 
 EngineCore::~EngineCore()
@@ -105,7 +111,9 @@ EngineCore::~EngineCore()
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
         loader.join();
     }
+    if (deviceMonitor) deviceMonitor->stopMonitoring();
     closeDevice();
+    deviceMonitor.reset();
 }
 
 void EngineCore::runPluginLoader()
@@ -254,9 +262,12 @@ bool EngineCore::selectDevice(const char* input, const char* output, double rate
     const auto previousSize = blockSize;
     closeDevice();
     if (openDevice(in, out, rate, size))
+    {
+        if (deviceMonitor) deviceMonitor->setDesired(in, out, rate, size);
         return true;
-    if (restore)
-        openDevice(previousIn, previousOut, previousRate, previousSize);
+    }
+    if (restore && openDevice(previousIn, previousOut, previousRate, previousSize))
+        if (deviceMonitor) deviceMonitor->clearError();
     return false;
 }
 
@@ -299,17 +310,51 @@ void EngineCore::closeDevice()
         device->close();
         device.reset();
     }
+    workgroupPool.configureWorkgroup({});
     inputName.clear();
     outputName.clear();
     cpuLoad.store(0.0f, std::memory_order_relaxed);
+    peakCpuLoad.store(0.0f, std::memory_order_relaxed);
+    peakCpuResetRequested.store(true, std::memory_order_relaxed);
+    inputLatencySamples.store(0, std::memory_order_relaxed);
+    outputLatencySamples.store(0, std::memory_order_relaxed);
 }
 
 void EngineCore::audioStatus(SIAudioStatus& status) const
 {
+    std::lock_guard lock(controlMutex);
     status = {};
     status.is_running = playing.load(std::memory_order_relaxed);
     status.dropout_count = dropouts.load(std::memory_order_relaxed);
     status.cpu_load = cpuLoad.load(std::memory_order_relaxed);
+    status.peak_cpu_load = peakCpuLoad.load(std::memory_order_relaxed);
+    status.safety_clamp_count = graph.safetyClampCount.load(std::memory_order_relaxed);
+    status.input_latency_samples = inputLatencySamples.load(std::memory_order_relaxed);
+    status.output_latency_samples = outputLatencySamples.load(std::memory_order_relaxed);
+    status.multicore_enabled = getMulticoreEnabled();
+    status.multicore_worker_count = getMulticoreEnabled() ? workgroupPool.activeWorkerCount() : 0;
+    for (const auto& chain : graph.current().chains)
+    {
+        int64_t latency = chain.latency();
+        if (!chain.isBus && chain.outputBusId != 0)
+        {
+            const auto& chains = graph.current().chains;
+            const auto bus = findChainById(chains, chain.outputBusId);
+            if (bus != chains.end() && bus->isBus) latency += bus->latency();
+        }
+        status.max_plugin_latency_samples = std::max(status.max_plugin_latency_samples,
+            static_cast<int32_t>(std::min<int64_t>(latency, std::numeric_limits<int32_t>::max())));
+    }
+    if (deviceMonitor)
+    {
+        const auto desired = deviceMonitor->desiredSnapshot();
+        if (desired.disconnected)
+        {
+            status.device_disconnected = true;
+            copyString(status.input_device, desired.inputName);
+            copyString(status.output_device, desired.outputName);
+        }
+    }
     if (device)
     {
         copyString(status.input_device, inputName);
@@ -321,10 +366,31 @@ void EngineCore::audioStatus(SIAudioStatus& status) const
     }
 }
 
+bool EngineCore::handleDeviceChange(bool reconnect)
+{
+    std::lock_guard lock(controlMutex);
+    if (!deviceMonitor) return false;
+    if (!reconnect)
+    {
+        closeDevice();
+        playing.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    const auto desired = deviceMonitor->desiredSnapshot();
+    return openDevice(desired.inputName, desired.outputName, desired.sampleRate, desired.blockSize)
+        || openDevice(desired.inputName, desired.outputName, 0.0, 0);
+}
+
+void EngineCore::audioDeviceError(const juce::String&)
+{
+    if (deviceMonitor) deviceMonitor->notifyError();
+}
+
 void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
 {
     // CoreAudio calls this on start and on message-thread reconfiguration,
     // with its I/O callback stopped in both cases.
+    workgroupPool.configureWorkgroup(startingDevice->getWorkgroup());
     const auto actualRate = startingDevice->getCurrentSampleRate();
     const auto actualSize = startingDevice->getCurrentBufferSizeSamples();
     if (!std::isfinite(actualRate) || actualRate <= 0 || actualSize <= 0 || actualSize > maxBlockSize)
@@ -340,6 +406,8 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
                     slot->prepare(actualRate, actualSize);
         }
         graph.prepare(actualRate, maxBlockSize);
+        inputLatencySamples.store(std::max(0, startingDevice->getInputLatencyInSamples()), std::memory_order_relaxed);
+        outputLatencySamples.store(std::max(0, startingDevice->getOutputLatencyInSamples()), std::memory_order_relaxed);
         sampleRate = actualRate;
         blockSize = actualSize;
         playing.store(true, std::memory_order_relaxed);
@@ -352,8 +420,13 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
 
 void EngineCore::audioDeviceStopped()
 {
+    workgroupPool.configureWorkgroup({});
     playing.store(false, std::memory_order_relaxed);
     cpuLoad.store(0.0f, std::memory_order_relaxed);
+    peakCpuLoad.store(0.0f, std::memory_order_relaxed);
+    peakCpuResetRequested.store(true, std::memory_order_relaxed);
+    inputLatencySamples.store(0, std::memory_order_relaxed);
+    outputLatencySamples.store(0, std::memory_order_relaxed);
 }
 
 void EngineCore::audioDeviceIOCallbackWithContext(const float* const* inputs, int inputCount,
@@ -373,7 +446,23 @@ void EngineCore::audioDeviceIOCallbackWithContext(const float* const* inputs, in
     {
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const auto load = elapsed * sampleRate / samples;
-        cpuLoad.store(static_cast<float>(load), std::memory_order_relaxed);
+        const auto currentLoad = static_cast<float>(load);
+        cpuLoad.store(currentLoad, std::memory_order_relaxed);
+        if (peakCpuResetRequested.exchange(false, std::memory_order_relaxed))
+        {
+            heldPeak = 0.0f;
+            peakHoldSamples = 0;
+        }
+        if (currentLoad >= heldPeak)
+        {
+            heldPeak = currentLoad;
+            peakHoldSamples = static_cast<int64_t>(2.0 * sampleRate);
+        }
+        else if (peakHoldSamples > 0)
+            peakHoldSamples = std::max<int64_t>(0, peakHoldSamples - samples);
+        else
+            heldPeak = std::max(currentLoad, heldPeak * 0.94f);
+        peakCpuLoad.store(heldPeak, std::memory_order_relaxed);
         if (load > 1.0)
             dropouts.fetch_add(1, std::memory_order_relaxed);
     }

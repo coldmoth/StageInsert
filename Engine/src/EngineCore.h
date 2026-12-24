@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioGraph.h"
+#include "CoreAudioMonitor.h"
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -28,6 +29,10 @@ public:
     bool selectDevice(const char* input, const char* output, double rate, int blockSize);
     void audioStatus(SIAudioStatus&) const;
     void resetDropouts() { dropouts.store(0, std::memory_order_relaxed); }
+    void resetPeakCpu() { peakCpuResetRequested.store(true, std::memory_order_relaxed); peakCpuLoad.store(0.0f, std::memory_order_relaxed); }
+    void resetSafetyClamps() { graph.safetyClampCount.store(0, std::memory_order_relaxed); }
+    void setMulticoreEnabled(bool enabled) { multicoreEnabled.store(enabled, std::memory_order_relaxed); }
+    bool getMulticoreEnabled() const { return multicoreEnabled.load(std::memory_order_relaxed); }
 
     int32_t addChain(const char* name, bool stereo, int input, int output);
     int32_t addBus(const char* name, bool stereo, int output);
@@ -70,6 +75,7 @@ public:
     // also lock directly for offline clients and nested operations such as load.
     mutable std::recursive_mutex controlMutex;
     EditorCallback editorCallback;
+    AudioWorkgroupPool workgroupPool;
     AudioGraph graph;
     PluginHost plugins;
 
@@ -112,17 +118,26 @@ private:
                                           const juce::AudioIODeviceCallbackContext&) override;
     void audioDeviceAboutToStart(juce::AudioIODevice*) override;
     void audioDeviceStopped() override;
+    void audioDeviceError(const juce::String&) override;
+    bool handleDeviceChange(bool reconnect);
     void closeDevice();
     bool resolveDeviceNames(const char* input, const char* output, juce::String& in, juce::String& out);
     bool openDevice(const juce::String& input, const juce::String& output, double rate, int blockSize);
 
     std::unique_ptr<juce::AudioIODeviceType> deviceType;
     std::unique_ptr<juce::AudioIODevice> device;
+    std::unique_ptr<CoreAudioMonitor> deviceMonitor;
     juce::String inputName, outputName;
     double sampleRate = 48000.0;
     int blockSize = maxBlockSize;
     std::atomic<bool> playing{false};
     std::atomic<float> cpuLoad{0.0f};
+    std::atomic<float> peakCpuLoad{0.0f};
+    std::atomic<bool> peakCpuResetRequested{false};
+    std::atomic<bool> multicoreEnabled{true};
+    std::atomic<int> inputLatencySamples{0}, outputLatencySamples{0};
+    float heldPeak = 0.0f;
+    int64_t peakHoldSamples = 0;
     std::atomic<uint64_t> dropouts{0};
     int64_t nextId = 1;
     struct EchoRecord

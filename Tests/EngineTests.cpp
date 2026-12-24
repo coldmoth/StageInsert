@@ -652,8 +652,8 @@ void sanitize()
     const auto& out = signal.outputs[0];
     near(out[0], 0.0f, "NaN sanitation");
     near(out[1], 0.0f, "Infinity sanitation");
-    near(out[2], 4.0f, "Positive clamp");
-    near(out[3], -4.0f, "Negative clamp");
+    near(out[2], 1.0f, "Positive clamp");
+    near(out[3], -1.0f, "Negative clamp");
     near(out[4], 0.25f, "Finite sample");
 }
 
@@ -765,7 +765,7 @@ void unassignedBusRouting(bool stereo)
     require(si_engine_set_pfl_bus(e, 2, 0.0f) && si_engine_set_chain_pfl(e, bus, true), "Listen to unassigned bus");
     for (int i = 0; i < 3; ++i)
         signal.process(core);
-    expectHardwareOutputs(signal, {0.0f, 0.0f, 0.75f, stereo ? -1.5f : 0.75f}, "Unassigned bus feeds PFL");
+    expectHardwareOutputs(signal, {0.0f, 0.0f, 0.75f, stereo ? -1.0f : 0.75f}, "Unassigned bus feeds PFL");
 
     require(si_engine_remove_chain(e, bus), "Remove unassigned bus");
     for (const auto id : {first, second})
@@ -1068,13 +1068,14 @@ void pflFadesAndTrim()
     for (int b = 0; b < 3; ++b)
         signal.process(engine.core);
     near(signal.outputs[3].back(), minimum, "Re-enabled PFL settles at lower clamp after fade");
+    signal.inputs[0].fill(0.25f);
     require(si_engine_set_pfl_bus(e, 2, 100.0f), "Set trim above upper clamp");
     const auto maximum = std::pow(10.0f, 12.0f / 20.0f);
     for (int b = 0; b < 5; ++b)
         signal.process(engine.core);
-    near(signal.outputs[2].back(), maximum, "Route switch fades out old pair and settles at upper clamp");
+    near(signal.outputs[2].back(), 0.25f * maximum, "Route switch fades out old pair and settles at upper clamp");
     signal.inputs[0].fill(2.0f);
-    checkFade(4.0f, 4.0f);
+    checkFade(1.0f, 1.0f);
     require(si_engine_set_pfl_bus(e, std::numeric_limits<int32_t>::max(), 0.0f),
             "Accept an output index independent of the current device");
     for (int b = 0; b < 3; ++b)

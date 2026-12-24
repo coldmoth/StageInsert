@@ -25,7 +25,7 @@ int wetPrefix(const juce::SmoothedValue<float>& ramp, int samples) noexcept
 
 float sanitize(float sample) noexcept
 {
-    return std::isfinite(sample) ? std::clamp(sample, -4.0f, 4.0f) : 0.0f;
+    return std::isfinite(sample) ? std::clamp(sample, -1.0f, 1.0f) : 0.0f;
 }
 
 ParamChangeQueue::ParamChangeQueue() noexcept
@@ -173,7 +173,7 @@ bool Slot::contributesAudioDelay(bool slotDeactivated) const noexcept
                                 || validDrySamples >= delay);
 }
 
-void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactivated)
+void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactivated, bool* safetyTriggered)
 {
     samples = std::min(samples, maxBlockSize);
     const int delay = std::clamp(pluginLatency(), 0, dryDelay.maxDelay());
@@ -244,6 +244,17 @@ void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactiva
         return;
     }
 
+    for (int c = 0; c < width; ++c)
+        for (int i = 0; i < samples; ++i)
+        {
+            auto& value = buffer.getWritePointer(c)[i];
+            if (!std::isfinite(value) || value < -16.0f || value > 16.0f)
+            {
+                value = std::isfinite(value) ? std::clamp(value, -16.0f, 16.0f) : 0.0f;
+                if (safetyTriggered) *safetyTriggered = true;
+            }
+        }
+
     for (int i = 0; i < samples; ++i)
     {
         const auto amount = mix.getNextValue();
@@ -269,6 +280,8 @@ ChainState::ChainState(double rate)
 void ChainState::prepare(double rate, int blockSize)
 {
     busAccumBuffer.setSize(2, blockSize);
+    outScratch.setSize(2, blockSize);
+    pflScratch.setSize(2, blockSize);
     busAccumBuffer.clear();
     dryDelay.reset();
     activeDryDelay = -1;
@@ -302,7 +315,16 @@ int Chain::latency() const
 }
 
 void Chain::process(const float* const* inputs, int inputCount, float* const* outputs, int outputCount,
-                    int offset, int samples, bool globalBypass, float* pflL, float* pflR) const
+                    int offset, int samples, bool bypass, float* pflL, float* pflR, bool* safety) const
+{
+    std::atomic<bool> triggered{false};
+    render(inputs, inputCount, offset, samples, bypass, triggered);
+    sumToOutputs(outputs, outputCount, offset, samples, pflL, pflR);
+    if (safety && triggered.load(std::memory_order_relaxed)) *safety = true;
+}
+
+void Chain::render(const float* const* inputs, int inputCount, int offset, int samples,
+                   bool globalBypass, std::atomic<bool>& safetyTriggered) const
 {
     auto& s = *state;
     s.inHold.beginBlock();
@@ -318,7 +340,10 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
 
     std::array<float, 2> inPeak{}, outPeak{};
     const float* source[2]{};
-    float* target[2]{};
+    bool localSafetyTriggered = false;
+    s.renderedActive = true;
+    s.renderedHasPfl = false;
+    s.pflScratch.clear(0, samples);
     if (isBus)
     {
         for (int c = 0; c < width; ++c)
@@ -329,18 +354,6 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
         for (int c = 0; c < width; ++c)
             if (input + c < inputCount && inputs[input + c])
                 source[c] = inputs[input + c] + offset;
-    }
-
-    if (targetBusState)
-    {
-        for (int c = 0; c < targetBusChannels; ++c)
-            target[c] = targetBusState->busAccumBuffer.getWritePointer(c);
-    }
-    else if (output >= 0)
-    {
-        for (int c = 0; c < width; ++c)
-            if (output + c < outputCount && outputs[output + c])
-                target[c] = outputs[output + c] + offset;
     }
 
     std::array<bool, SI_MAX_SLOTS_PER_CHAIN> slotDeactivated{};
@@ -389,7 +402,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     if (wetSamples > 0)
         for (size_t index = 0; index < slots.size(); ++index)
             if (const auto& slot = slots[index])
-                slot->process(s.wet, width, wetSamples, slotDeactivated[index]);
+                slot->process(s.wet, width, wetSamples, slotDeactivated[index], &localSafetyTriggered);
 
     for (int i = 0; i < samples; ++i)
     {
@@ -402,13 +415,14 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             const auto wet = s.wet[c][i];
             const auto dry = s.dry[c][i];
             const auto preMute = mix == 1.0f ? wet : std::lerp(dry, finiteOrZero(wet), mix);
-            if (pflL && pflR && pflGain > 0.0f)
+            if (pflGain > 0.0f)
             {
+                s.renderedHasPfl = true;
                 const auto listen = finiteOrZero(preMute) * pflGain;
                 if (c == 0)
-                    pflL[i] += listen;
+                    s.pflScratch.getWritePointer(0)[i] = listen;
                 if (c == width - 1)
-                    pflR[i] += listen;
+                    s.pflScratch.getWritePointer(1)[i] = listen;
             }
             const auto raw = preMute * mute;
             if (std::isfinite(raw))
@@ -416,20 +430,8 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             processed[c] = raw;
         }
 
-        if (targetBusState)
-        {
-            const auto left = finiteOrZero(processed[0]);
-            const auto right = finiteOrZero(processed[width - 1]);
-            target[0][i] += targetBusChannels == 1 ? std::midpoint(left, right) : left;
-            if (targetBusChannels == 2)
-                target[1][i] += right;
-        }
-        else
-        {
-            for (int c = 0; c < width; ++c)
-                if (target[c])
-                    target[c][i] += sanitize(processed[c]);
-        }
+        for (int c = 0; c < width; ++c)
+            s.outScratch.getWritePointer(c)[i] = finiteOrZero(processed[c]);
     }
 
     for (size_t c = 0; c < 2; ++c)
@@ -439,5 +441,34 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     }
     s.inHold.finishBlock(std::max(inPeak[0], inPeak[1]));
     s.outHold.finishBlock(std::max(outPeak[0], outPeak[1]));
+    if (localSafetyTriggered) safetyTriggered.store(true, std::memory_order_relaxed);
+}
+
+void Chain::sumToOutputs(float* const* outputs, int outputCount, int offset, int samples,
+                         float* pflL, float* pflR) const
+{
+    const auto& s = *state;
+    if (!s.renderedActive) return;
+    if (s.renderedHasPfl && pflL && pflR)
+        for (int i = 0; i < samples; ++i) {
+            pflL[i] += s.pflScratch.getReadPointer(0)[i];
+            pflR[i] += s.pflScratch.getReadPointer(1)[i];
+        }
+    if (targetBusState) {
+        auto* left = targetBusState->busAccumBuffer.getWritePointer(0);
+        auto* right = targetBusChannels == 2 ? targetBusState->busAccumBuffer.getWritePointer(1) : nullptr;
+        const auto* srcL = s.outScratch.getReadPointer(0);
+        const auto* srcR = s.outScratch.getReadPointer(width - 1);
+        for (int i = 0; i < samples; ++i) {
+            left[i] += right ? srcL[i] : std::midpoint(srcL[i], srcR[i]);
+            if (right) right[i] += srcR[i];
+        }
+    } else if (output >= 0) {
+        for (int c = 0; c < width; ++c)
+            if (output + c < outputCount && outputs[output + c]) {
+                const auto* src = s.outScratch.getReadPointer(c);
+                for (int i = 0; i < samples; ++i) outputs[output + c][offset + i] += src[i];
+            }
+    }
 }
 }

@@ -1,6 +1,6 @@
 # StageInsert — Project State
 
-**Phase:** Phase 1–4 COMPLETE (Remaining optional DSP optimization: CoreAudio Audio Workgroups multicore scheduling)
+**Phase:** Phase 1–4 + Polish Stages 1–2 COMPLETE
 **License:** GPLv3
 **Target:** macOS 14+ (Apple Silicon arm64 primary), English UI
 **Stack:** SwiftUI + AppKit (`App/`) -> C ABI (`Bridge/`) -> C++20 + JUCE 9.0.7 (`Engine/`)
@@ -14,7 +14,7 @@
 ## Milestones
 - [x] Phase 0: `cmake` + `ninja`, git init, JUCE 9.0.7, `AGENTS.md`, RT-safety rules, UI & verify skills.
 - [x] Phase 1: C ABI (`Bridge/`), C++20 JUCE engine (`libStageInsertEngine.dylib`), CTests green, blind RT review + fixes (post-sum output sanitization, live latency readout, MIDI-out FX allowed), native SwiftUI/AppKit `StageInsert.app` signed & launching.
-- [~] Phase 2 (in progress):
+- [x] Phase 2:
   - [x] Per-plugin crash-resilient scanner (`StageInsertScanner` helper in `Contents/Helpers/`, atomic `TRY`/`OK`/`ERR` markers, watchdog, persistent `plugin_blacklist.txt`, Full Rescan).
   - [x] Dynamic CoreAudio device capabilities (real sample rates & buffer sizes incl. 16 samples).
   - [x] Console-balance UI upgrade (252pt full-height strips, tall meters + dB ticks, ghost `+ Add Chain` card, floating toggle plugin windows + auto-open on add, hover `×` unload, double-click inline numeric entry for Trim/Mix).
@@ -30,10 +30,10 @@
   - [x] Stage 2 Multi-Group Link, Batch Routing, 16 Dynamic Slots, Shared Previews & Console Bottom Redesign: `SI_MAX_SLOTS_PER_CHAIN = 16`, `SI_MAX_LINK_GROUPS = 4` (`si_engine_set_link_group` with disjoint group isolation & multi-source lock-free overflow resync), L1–L4 color-coded Link groups + per-group scope settings popover (`Trim`/`Mix`/`Ø`/`Bypass`/`Mute`/`Inserts`/`Plugin Params`) + clickable footer Link button + `.stageinsert` persistence, `Assign Ascending` / `Assign Same` batch IN/OUT routing with rollback, Logic-style 8→16 dynamic insert slots, linked preview propagation + identifier fallback cache, and custom AppKit flat faders (`DeskLevelFader`) + framed bottom console bay.
   - [x] Stage 3 Slow-Plugin Load Diagnostics: phase-by-phase timing (`queue`/`create`/`prepare`/`publish`/`editor`), thread-safe 64-entry ring buffer (`SIPluginLoadDiagnostic`), non-blocking AUv2/AUv3 load timeout (30s / `STAGEINSERT_PLUGIN_LOAD_TIMEOUT_MS`) & slot cancellation (`si_engine_cancel_plugin_load`) with `shared_ptr` safe abandonment, main-thread callback guarantee fix, live elapsed/phase slot indicator + cancel `×`, and `Load Log` tab in Plugins & Scanner with clipboard report export.
   - [x] Phase 2 Complete — RT-safe Summing Buses & I/O Matrix: pre-allocated `busAccumBuffer`, cycle-free 2-stage `AudioGraph::process`, `si_engine_add_bus` / `si_engine_set_chain_output_bus`, mono/stereo bus summing, instant safety-mute on bus deletion or failed bus restore, Rack `BUSES` divider & `→ Bus` routing pills, interactive `I/O Matrix` (`⌘M`, `Inputs -> Chains` & `Outputs & Buses`, summing badges, `Auto 1:1`), and backward-compatible `.stageinsert` schema v1 persistence.
-- [~] Phase 3 (CoreAudio Audio Workgroups deferred for live hardware profiling):
+- [x] Phase 3:
   - [x] RT-safe PFL / Listen Bus: post-inserts pre-mute tap (`si_engine_set_pfl_bus`, `si_engine_set_chain_pfl`, `si_engine_clear_all_pfl`), 10 ms clickless fades on enable/disable/clear AND PFL output-pair switching, per-channel/bus `PFL` switches (`Option+Click` exclusive), TopBar Listen popover (`⌥⌘P`), and `.stageinsert` persistence.
   - [x] Global Snapshots: `GlobalSnapshot` capture & glitch-free live recall on existing plugin instances (binary states + slot bypass + chain params + global bypass), recall scope filters, safe name/type matching without position-only overwrite, TopBar `SNAP` popover + `⇧⌘K`/`⌥⌘[`/`⌥⌘]` shortcuts, and `.stageinsert` persistence.
-  - [ ] Optional: CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain scheduling (deferred to profile on live multi-channel hardware).
+  - [x] CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain scheduling (implemented in Polish Stage 2 via `AudioWorkgroupPool`).
 - [x] Phase 4:
   - [x] Show Mode (`⇧⌘L`): TopBar `SHOW` lock (`Desk.amber`), blocks structural mutations (add/delete/reorder chains & slots, routing, device changes, New/Open session) + extra quit confirmation while keeping live-safe controls (`TRIM`/`MIX`/`Ø`/`BYP`/`MUTE`/`PFL`/`Snapshots`/editors/Peak Reset/Save) active.
   - [x] Crash Recovery & Background Autosave: `AutosaveManager` with `running.lock` sentinel, debounced + 30s background atomic autosave (paused in Show Mode, captures open-editor tweaks, clears when rack is empty), and launch recovery prompt guarded against `openFile` races.
@@ -44,9 +44,13 @@
 
 ## Approved Next Phases (Post-v1 Polish & Live Hardening)
 - [x] **Polish Stage 1 — UX Workflow & Pro-Audio UI Redesign:** Strips empty-space selection (incl. below slots in `ScrollView`); realistic semi-transparent slot drag ghost anchored at grab point + semi-transparent channel drag ghost (Strips & List rows via Retina `NSBitmapImageRep` preserving slot indices); Zero-Latency Slot Power Off (`si_engine_set_slot_deactivated`, `Option+Click` slot dot / context menu / editor header `PWR`, Show Mode gated, per-block RT PDC crossfade + high-latency buffer pre-warm, Link `.inserts` sync, `.stageinsert` & `GlobalSnapshot` persistence) alongside clickless PDC Bypass; Studio One-style `⏻` Chain Bypass in `INSERTS` header (Strips & List), 3-button `Ø`/`MUTE`/`PFL` single row, neutral inactive `MUTE`; de-vibecode tonal hierarchy + 3–5 pt micro-radius; `.fullSizeContentView` plugin editor bar with draggable header & custom 28×28 `×` close + unified slot/channel `×`; `SI_CHANNEL_UNASSIGNED = -1` (C++ engine RT-safe, C ABI, `.stageinsert`, dropdowns, second-click unassign in I/O Matrix incl. bus outputs) + click-outside backdrop modal dismiss; Link UX upgrade (temporary 1-member groups, `lastUsedLinkGroupIndex` click-click-click L1 toggle, PKM group/settings menu, atomic in-channel Move/Swap/Reorder/Duplicate sync with overwrite confirmation & rollback).
-- [ ] **Polish Stage 2 — Concert Stability & Ultra-Low Latency:**
-  - macOS App Nap / idle sleep prevention (`ProcessInfo.beginActivity` while engine active).
-  - Output Safety Clamp (+NaN/Inf guard), USB audio device hot-unplug detection & auto-reconnect, honest CoreAudio Round-Trip Latency (RTL) + Peak DSP load in TopBar, CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain DSP, and C++ RT stress/soak tests.
+- [x] **Polish Stage 2 — Concert Stability & Ultra-Low Latency:**
+  - macOS App Nap & idle sleep prevention (`AppActivityGuard` via `ProcessInfo.beginActivity` with `.latencyCritical` + `.idleSystemSleepDisabled` while audio runs, plus `.idleDisplaySleepDisabled` in Show Mode).
+  - Per-slot NaN/Inf & `±16.0f` runaway isolation + post-sum hardware output `±1.0f` (0 dBFS) safety clamp with `safety_clamp_count` telemetry and TopBar `SAFE` reset indicator.
+  - USB audio device hot-unplug detection & safe auto-reconnect (`CoreAudioMonitor` with `AudioIODeviceType::Listener`, never falls back to built-in speakers, bounded exponential backoff, auto-reconnect works in Show Mode, TopBar `Waiting for <device>…`).
+  - Honest CoreAudio Round-Trip Latency (`input_latency_samples + output_latency_samples + max_plugin_latency_samples` incl. `chain + bus` paths, zero buffer double-counting) + RT-safe 2s Peak-Hold DSP load in TopBar & latency/worker breakdown in `AudioDeviceView`.
+  - CoreAudio Audio Workgroups (`AudioWorkgroupPool`, `juce::AudioWorkgroup` + per-worker `WorkgroupToken`, lock-free Darwin `os_sync_wake_by_address`, late-worker-immune `kClosedBit` batch protocol, 2-phase race-free `Chain::render` -> deterministic `sumToOutputs`, `Multicore DSP` toggle persisted in `UserDefaults`).
+  - Dedicated C++ RT stress & soak suite (`Tests/StressTests.cpp` / `StageInsertStressTests`: DSP-thread zero-alloc verifier, serial vs multicore bit-exact equivalence, 2,000-block concurrent RCU chaos soak, per-slot NaN isolation, `CoreAudioMonitor` reconnect backoff, concurrent `configureWorkgroup` safety). All Critical/Major blind-review findings fixed and verified.
 - [ ] **UX Backlog (deferred from Polish Stage 1):**
   - Full-size semi-transparent channel drag ghost (1:1 live snapshot of the actual strip/row anchored at cursor grab point, ~75–80% opacity, replacing the compact stylized ghost).
   - Unified single `Audio Device` picker by default (sets both Input & Output on duplex interfaces to avoid CoreAudio aggregate drift/latency), with opt-in `Separate Input / Output` toggle for split setups (e.g. MacBook built-in mic/speakers or PFL-to-headphones).

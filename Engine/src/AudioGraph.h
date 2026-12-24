@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ChainProcessor.h"
+#include "AudioWorkgroupPool.h"
 #include <vector>
 
 namespace si
@@ -8,6 +9,7 @@ namespace si
 struct AudioSnapshot
 {
     std::vector<Chain> chains;
+    std::vector<int> insertIndices, busIndices;
 };
 
 class AudioGraph
@@ -19,7 +21,11 @@ public:
     void setPflBus(int32_t outputChannel, float trimDb) noexcept;
     void process(const float* const*, int, float* const*, int, int samples, int blockSize);
 
+    AudioWorkgroupPool* workgroupPool = nullptr;
+    std::atomic<bool>* multicoreEnabled = nullptr;
+    bool forceMulticoreForTest = false;
     std::atomic<bool> globalBypass{false};
+    std::atomic<uint64_t> safetyClampCount{0};
 
 private:
     std::unique_ptr<AudioSnapshot> owned = std::make_unique<AudioSnapshot>();

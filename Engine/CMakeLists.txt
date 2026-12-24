@@ -22,7 +22,9 @@ endif()
 
 add_library(StageInsertEngineObjects OBJECT
     src/AudioGraph.cpp
+    src/AudioWorkgroupPool.cpp
     src/ChainProcessor.cpp
+    src/CoreAudioMonitor.cpp
     src/EditorSession.cpp
     src/EngineCore.cpp
     src/PluginHost.cpp
@@ -71,3 +73,12 @@ target_compile_definitions(StageInsertEngineTests PRIVATE
     $<TARGET_PROPERTY:StageInsertEngineObjects,COMPILE_DEFINITIONS>)
 target_link_libraries(StageInsertEngineTests PRIVATE StageInsertEngineObjects)
 add_test(NAME StageInsertEngineTests COMMAND StageInsertEngineTests)
+
+add_executable(StageInsertStressTests ../Tests/StressTests.cpp)
+target_include_directories(StageInsertStressTests PRIVATE src
+    $<TARGET_PROPERTY:StageInsertEngineObjects,INCLUDE_DIRECTORIES>)
+target_compile_definitions(StageInsertStressTests PRIVATE
+    $<TARGET_PROPERTY:StageInsertEngineObjects,COMPILE_DEFINITIONS>)
+target_link_libraries(StageInsertStressTests PRIVATE StageInsertEngineObjects)
+add_test(NAME StageInsertStressTests COMMAND StageInsertStressTests)
+set_tests_properties(StageInsertStressTests PROPERTIES TIMEOUT 10)

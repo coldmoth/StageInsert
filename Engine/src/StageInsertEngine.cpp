@@ -82,6 +82,26 @@ void si_engine_reset_dropouts(SIEngine* engine)
     withEngine(engine, [](auto& core) { core.resetDropouts(); });
 }
 
+void si_engine_reset_peak_cpu(SIEngine* engine)
+{
+    withEngine(engine, [](auto& core) { core.resetPeakCpu(); });
+}
+
+void si_engine_reset_safety_clamps(SIEngine* engine)
+{
+    withEngine(engine, [](auto& core) { core.resetSafetyClamps(); });
+}
+
+void si_engine_set_multicore_enabled(SIEngine* engine, bool enabled)
+{
+    withEngine(engine, [&](auto& core) { core.setMulticoreEnabled(enabled); });
+}
+
+bool si_engine_get_multicore_enabled(SIEngine* engine)
+{
+    return withEngine(engine, [](auto& core) { return core.getMulticoreEnabled(); });
+}
+
 void si_engine_set_global_bypass(SIEngine* engine, bool bypassed)
 {
     withEngine(engine, [&](auto& core) { core.graph.globalBypass.store(bypassed, std::memory_order_relaxed); });

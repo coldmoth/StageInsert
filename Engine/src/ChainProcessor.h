@@ -81,7 +81,7 @@ struct Slot
     ~Slot();
     void prepare(double rate, int blockSize);
     void process(Scratch&, int channels, int samples);
-    void process(Scratch&, int channels, int samples, bool slotDeactivated);
+    void process(Scratch&, int channels, int samples, bool slotDeactivated, bool* safetyTriggered = nullptr);
     bool contributesAudioDelay(bool slotDeactivated) const noexcept;
     int pluginLatency() const noexcept;
     int currentLatency() const noexcept;
@@ -184,7 +184,8 @@ struct ChainState
     PeakAccumulator inHold, outHold;
 
     Scratch dry{}, wet{};
-    juce::AudioBuffer<float> busAccumBuffer;
+    juce::AudioBuffer<float> busAccumBuffer, outScratch, pflScratch;
+    bool renderedHasPfl = false, renderedActive = false;
     DryDelayLine dryDelay;
     int activeDryDelay{-1}, prevDryDelay{0};
     juce::SmoothedValue<float> dryDelayRamp{1.0f};
@@ -207,7 +208,10 @@ struct Chain
 
     int latency() const;
     void process(const float* const*, int, float* const*, int, int offset, int samples, bool globalBypass,
-                 float* pflL = nullptr, float* pflR = nullptr) const;
+                 float* pflL = nullptr, float* pflR = nullptr, bool* safetyTriggered = nullptr) const;
+    void render(const float* const*, int, int offset, int samples, bool globalBypass,
+                std::atomic<bool>& safetyTriggered) const;
+    void sumToOutputs(float* const*, int, int offset, int samples, float* pflL, float* pflR) const;
 };
 
 float sanitize(float sample) noexcept;

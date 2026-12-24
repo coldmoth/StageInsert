@@ -36,6 +36,14 @@ typedef struct {
     int32_t output_channels;
     float cpu_load;
     uint64_t dropout_count;
+    bool device_disconnected;
+    float peak_cpu_load;
+    uint64_t safety_clamp_count;
+    int32_t input_latency_samples;
+    int32_t output_latency_samples;
+    int32_t max_plugin_latency_samples;
+    bool multicore_enabled;
+    int32_t multicore_worker_count;
 } SIAudioStatus;
 
 typedef struct {
@@ -85,6 +93,10 @@ bool si_engine_get_device_capabilities(SIEngine* engine, const char* input_devic
                                        const char* output_device_name, SIAudioDeviceCapabilities* out_caps);
 bool si_engine_get_audio_status(SIEngine* engine, SIAudioStatus* out_status);
 void si_engine_reset_dropouts(SIEngine* engine);
+void si_engine_reset_peak_cpu(SIEngine* engine);
+void si_engine_reset_safety_clamps(SIEngine* engine);
+void si_engine_set_multicore_enabled(SIEngine* engine, bool enabled);
+bool si_engine_get_multicore_enabled(SIEngine* engine);
 void si_engine_set_global_bypass(SIEngine* engine, bool bypassed);
 bool si_engine_get_global_bypass(SIEngine* engine);
 int32_t si_engine_load_cached_plugins(SIEngine* engine);

@@ -53,6 +53,7 @@ struct TopBarView: View {
     private func toolbar(compact: Bool, narrow: Bool) -> some View {
         let dropouts = engine.audio.dropout_count
         let dropoutTitle = compact && dropouts > 99_999 ? "XRUN 99999+" : "XRUN \(dropouts)"
+        let clamps = engine.audio.safety_clamp_count
         return HStack(spacing: compact ? 5 : 8) {
             Button(narrow ? "Device" : "Audio Device") {
                 engine.refreshDevices()
@@ -65,18 +66,30 @@ struct TopBarView: View {
             .popover(isPresented: $showDevice, arrowEdge: .bottom) {
                 AudioDeviceView(engine: engine).disabled(engine.showMode)
             }
-            Text(engine.audio.is_running
-                 ? "\(Desk.rate(engine.audio.sample_rate)) · \(Desk.samples(engine.audio.buffer_size))"
-                 : "Audio stopped")
-            .foregroundStyle(engine.audio.is_running ? Desk.text : Desk.red)
-            .fixedSize()
-            Text(String(format: "CPU %.1f%%", engine.audio.cpu_load * 100))
-                .fixedSize()
+            deviceStatus(narrow: narrow)
+            if engine.audio.is_running && !narrow {
+                Text(String(format: "RTL %.1fms", engine.totalRTLMs))
+                    .monospacedDigit()
+                    .foregroundStyle(engine.totalRTLMs >= 10 || engine.maxPluginLatencyMs >= 5
+                                     ? Desk.amber : Desk.secondary)
+                    .fixedSize()
+                    .help(latencyHelp)
+            }
+            cpuReadout(narrow: narrow)
             Button(dropoutTitle) { engine.resetDropouts() }
                 .buttonStyle(DeskButton(signal: dropouts > 0 ? Desk.red : nil))
                 .fixedSize()
                 .accessibilityLabel("Audio dropouts (XRUN): \(dropouts)")
                 .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
+            if clamps > 0 {
+                Button("SAFE " + (compact && clamps > 999 ? "999+" : String(clamps))) {
+                    engine.resetSafetyClamps()
+                }
+                .buttonStyle(DeskButton(signal: Desk.amber))
+                .monospacedDigit()
+                .fixedSize()
+                .help("Output safety clamp / NaN guard triggered \(clamps) block(s) — click to clear")
+            }
             Spacer(minLength: 4)
             if !narrow {
                 layoutPicker
@@ -146,6 +159,65 @@ struct TopBarView: View {
         .frame(height: 48)
         .background(Desk.surface)
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
+    }
+
+    @ViewBuilder
+    private func deviceStatus(narrow: Bool) -> some View {
+        if engine.audio.device_disconnected {
+            let name = engine.disconnectedDeviceLabel
+            Text("Waiting for \(name)…")
+                .foregroundStyle(Desk.amber)
+                .lineLimit(1)
+                .frame(maxWidth: narrow ? 115 : 170, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Audio device disconnected — waiting for \(name) to reconnect. Built-in speakers will not be used.")
+        } else if engine.audio.is_running {
+            let status = Text("\(Desk.rate(engine.audio.sample_rate)) · \(Desk.samples(engine.audio.buffer_size))")
+                .monospacedDigit()
+                .foregroundStyle(Desk.text)
+                .fixedSize()
+            if narrow {
+                status.help(latencyHelp)
+            } else {
+                status
+            }
+        } else {
+            Text("Audio stopped")
+                .foregroundStyle(Desk.red)
+                .fixedSize()
+        }
+    }
+
+    private var latencyHelp: String {
+        let total = String(format: "%.1f ms", engine.totalRTLMs)
+        let hardware = String(format: "%.1f ms", engine.hardwareRTLMs)
+        let pdc = String(format: "%.1f ms", engine.maxPluginLatencyMs)
+        return """
+        Round-Trip Latency: \(total)
+        Hardware I/O: \(hardware) (\(engine.audio.input_latency_samples) + \(engine.audio.output_latency_samples) samples)
+        Max Plugin PDC: \(pdc) (\(engine.audio.max_plugin_latency_samples) samples)
+        """
+    }
+
+    private func cpuReadout(narrow: Bool) -> some View {
+        let current = engine.audio.cpu_load * 100
+        let peak = engine.audio.peak_cpu_load * 100
+        let color = engine.audio.peak_cpu_load >= 0.90 ? Desk.red
+            : engine.audio.peak_cpu_load >= 0.70 ? Desk.amber : Desk.text
+        let title = narrow ? String(format: "CPU %.0f%%", current)
+            : String(format: "CPU %.0f%% · %.0f%%", current, peak)
+        return Button(action: engine.resetPeakCPU) {
+            Text(title)
+                .monospacedDigit()
+                .foregroundStyle(color)
+                .frame(minHeight: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(String(format: "DSP load %.1f percent, peak %.1f percent", current, peak))
+        .accessibilityHint("Reset peak DSP load")
+        .help(String(format: "DSP Load: current %.1f%% · 2s Peak: %.1f%% — click to reset peak", current, peak))
     }
 
     private var layoutPicker: some View {
@@ -336,6 +408,11 @@ private struct AudioDeviceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            if engine.audio.device_disconnected {
+                Text("Waiting for \(engine.disconnectedDeviceLabel) to reconnect…")
+                    .foregroundStyle(Desk.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Picker("Input", selection: $input) {
                 Text("System Default").tag(nil as String?)
                 Text("Disabled").tag(Optional(""))
@@ -358,6 +435,16 @@ private struct AudioDeviceView: View {
                     Text(Desk.samples($0)).tag($0)
                 }
             }
+            DeskDivider()
+            Toggle("Multicore DSP (Audio Workgroups)", isOn: Binding(
+                get: { engine.multicoreEnabled },
+                set: { engine.setMulticoreEnabled($0) }
+            ))
+            Text(multicoreStatus)
+                .font(Desk.label.monospacedDigit())
+                .foregroundStyle(Desk.secondary)
+            DeskDivider()
+            latencyBreakdown
             HStack {
                 Spacer()
                 Button("Apply") {
@@ -382,6 +469,39 @@ private struct AudioDeviceView: View {
         }
         .onChange(of: input) { refreshCapabilities() }
         .onChange(of: output) { refreshCapabilities() }
+    }
+
+    private var multicoreStatus: String {
+        guard engine.multicoreEnabled else { return "Single-threaded" }
+        let workers = engine.audio.multicore_worker_count
+        return workers > 0 ? "\(workers) workgroup workers" : "No active workgroup workers"
+    }
+
+    private var latencyBreakdown: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Latency Breakdown")
+                .font(Desk.label)
+                .foregroundStyle(Desk.secondary)
+            latencyRow("Input", samples: engine.audio.input_latency_samples,
+                       milliseconds: engine.latencyMs(samples: engine.audio.input_latency_samples))
+            latencyRow("Output", samples: engine.audio.output_latency_samples,
+                       milliseconds: engine.latencyMs(samples: engine.audio.output_latency_samples))
+            latencyRow("HW RTL", samples: engine.hardwareRTLSamples, milliseconds: engine.hardwareRTLMs)
+            latencyRow("Max PDC", samples: engine.audio.max_plugin_latency_samples, milliseconds: engine.maxPluginLatencyMs)
+            latencyRow("Total RTL", samples: engine.totalRTLSamples, milliseconds: engine.totalRTLMs)
+        }
+    }
+
+    private func latencyRow(_ label: String, samples: Int32, milliseconds: Double) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text("\(samples) samples")
+                .foregroundStyle(Desk.secondary)
+            Text(engine.audio.sample_rate > 0 ? String(format: "%.1f ms", milliseconds) : "— ms")
+                .frame(minWidth: 64, alignment: .trailing)
+        }
+        .monospacedDigit()
     }
 
     private func refreshCapabilities() {

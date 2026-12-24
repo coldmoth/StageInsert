@@ -109,6 +109,8 @@ final class Chain: ObservableObject, Identifiable {
 
 @MainActor
 final class EngineController: ObservableObject {
+    private static let multicorePreferenceKey = "StageInsert.multicoreEnabled"
+    private let activityGuard = AppActivityGuard()
     private(set) var handle: OpaquePointer?
     private var timer: Timer?
     private struct ScanCandidate {
@@ -149,7 +151,15 @@ final class EngineController: ObservableObject {
     }
     @Published private(set) var devices: [AudioDevice] = []
     @Published private(set) var plugins: [Plugin] = []
-    @Published private(set) var audio = SIAudioStatus()
+    @Published private(set) var audio = SIAudioStatus() {
+        didSet {
+            if oldValue.is_running != audio.is_running {
+                activityGuard.update(audioRunning: audio.is_running, showMode: showMode)
+            }
+        }
+    }
+    @Published private(set) var multicoreEnabled = UserDefaults.standard.object(
+        forKey: EngineController.multicorePreferenceKey) as? Bool ?? true
     @Published private(set) var bypassed = false
     @Published var pflOutputChannel: Int32 = -1
     @Published var pflTrimDB: Float = 0
@@ -169,7 +179,13 @@ final class EngineController: ObservableObject {
     private var activeLoadTokens: [SlotAddress: UUID] = [:]
     private var pendingLoadContexts: [UUID: UnsafeMutableRawPointer] = [:]
     @Published var sessionURL: URL?
-    @Published var showMode = false
+    @Published var showMode = false {
+        didSet {
+            if oldValue != showMode, handle != nil {
+                activityGuard.update(audioRunning: audio.is_running, showMode: showMode)
+            }
+        }
+    }
     @Published var isDirty = false {
         didSet {
             if !isDirty { autosave.clear() }
@@ -198,6 +214,28 @@ final class EngineController: ObservableObject {
     var inputDevice: String { cString(audio.input_device) }
     var outputDevice: String { cString(audio.output_device) }
 
+    var disconnectedDeviceLabel: String {
+        let input = inputDevice
+        let output = outputDevice
+        let names = [input, output == input ? "" : output].filter { !$0.isEmpty }
+        return names.isEmpty ? "audio device" : names.joined(separator: " / ")
+    }
+
+    var hardwareRTLSamples: Int32 {
+        Int32(clamping: Int64(audio.input_latency_samples) + Int64(audio.output_latency_samples))
+    }
+    var totalRTLSamples: Int32 {
+        Int32(clamping: Int64(hardwareRTLSamples) + Int64(audio.max_plugin_latency_samples))
+    }
+    var hardwareRTLMs: Double { latencyMs(samples: hardwareRTLSamples) }
+    var maxPluginLatencyMs: Double { latencyMs(samples: audio.max_plugin_latency_samples) }
+    var totalRTLMs: Double { latencyMs(samples: totalRTLSamples) }
+
+    func latencyMs(samples: Int32) -> Double {
+        guard audio.sample_rate > 0 else { return 0 }
+        return Double(samples) * 1_000 / audio.sample_rate
+    }
+
     func start() {
         guard handle == nil else { return }
         autosave.start(engine: self)
@@ -206,6 +244,7 @@ final class EngineController: ObservableObject {
             return
         }
         handle = engine
+        si_engine_set_multicore_enabled(engine, multicoreEnabled)
         previews.onCapture = { [weak self] id, frame in
             self?.propagateCapturedPreview(instanceID: id, image: frame)
         }
@@ -246,6 +285,8 @@ final class EngineController: ObservableObject {
         activeSlotLoads.removeAll()
         if let handle { si_engine_destroy(handle) }
         handle = nil
+        activityGuard.stop()
+        audio = SIAudioStatus()
         // The engine suppresses pending callbacks when it is destroyed.
         for context in pendingLoadContexts.values {
             Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
@@ -259,7 +300,11 @@ final class EngineController: ObservableObject {
         pollActiveSlotLoads()
         if anyParamLinkActive { si_engine_pump_link_events(handle) }
         var status = SIAudioStatus()
-        if si_engine_get_audio_status(handle, &status) { audio = status }
+        if si_engine_get_audio_status(handle, &status) {
+            let reconnected = audio.device_disconnected && !status.device_disconnected
+            audio = status
+            if reconnected { refreshDevices() }
+        }
         let now = ProcessInfo.processInfo.systemUptime
         latencyTick = (latencyTick + 1) % 8
         for chain in chains {
@@ -351,6 +396,28 @@ final class EngineController: ObservableObject {
         guard let handle else { return }
         si_engine_reset_dropouts(handle)
         poll()
+    }
+
+    func resetPeakCPU() {
+        guard let handle else { return }
+        si_engine_reset_peak_cpu(handle)
+        poll()
+    }
+
+    func resetSafetyClamps() {
+        guard let handle else { return }
+        si_engine_reset_safety_clamps(handle)
+        poll()
+    }
+
+    func setMulticoreEnabled(_ enabled: Bool) {
+        guard !showMode, enabled != multicoreEnabled else { return }
+        multicoreEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.multicorePreferenceKey)
+        if let handle {
+            si_engine_set_multicore_enabled(handle, enabled)
+            poll()
+        }
     }
 
     @discardableResult
