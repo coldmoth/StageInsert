@@ -262,9 +262,15 @@ bool EngineCore::openDevice(const juce::String& input, const juce::String& outpu
         || candidate->open(inputMask, outputMask, rate, size).isNotEmpty())
         return false;
 
+    prepareFailed.store(false, std::memory_order_relaxed);
+    playing.store(false, std::memory_order_relaxed);
     candidate->start(this);
-    if (!candidate->isPlaying() || !playing.load(std::memory_order_relaxed))
+    if (!candidate->isPlaying() || !playing.load(std::memory_order_relaxed) || prepareFailed.load(std::memory_order_relaxed))
+    {
+        candidate->stop();
+        candidate->close();
         return false;
+    }
     inputName = input;
     outputName = output;
     device = std::move(candidate);
@@ -293,6 +299,7 @@ void EngineCore::audioStatus(SIAudioStatus& status) const
 {
     std::lock_guard lock(controlMutex);
     status = {};
+    status.workgroup_stall_count = workgroupPool.stallCount();
     status.is_running = playing.load(std::memory_order_relaxed);
     status.dropout_count = dropouts.load(std::memory_order_relaxed);
     status.cpu_load = cpuLoad.load(std::memory_order_relaxed);
@@ -359,11 +366,20 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
 {
     // CoreAudio calls this on start and on message-thread reconfiguration,
     // with its I/O callback stopped in both cases.
+    const auto failPrepare = [&] {
+        playing.store(false, std::memory_order_relaxed);
+        prepareFailed.store(true, std::memory_order_relaxed);
+        if (startingDevice && startingDevice == device.get() && deviceMonitor) deviceMonitor->notifyError();
+    };
+    if (!startingDevice) { failPrepare(); return; }
     workgroupPool.configureWorkgroup(startingDevice->getWorkgroup());
+    // A previous callback may have left a plugin executing on a worker.
+    // Its chain and plugin state cannot be prepared again until it exits.
+    if (workgroupPool.inFlightWorkerCount() != 0) { failPrepare(); return; }
     const auto actualRate = startingDevice->getCurrentSampleRate();
     const auto actualSize = startingDevice->getCurrentBufferSizeSamples();
     if (!std::isfinite(actualRate) || actualRate <= 0 || actualSize <= 0 || actualSize > maxBlockSize)
-        return;
+    { failPrepare(); return; }
 
     try
     {
@@ -379,11 +395,12 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
         outputLatencySamples.store(std::max(0, startingDevice->getOutputLatencyInSamples()), std::memory_order_relaxed);
         sampleRate = actualRate;
         blockSize = actualSize;
+        prepareFailed.store(false, std::memory_order_relaxed);
         playing.store(true, std::memory_order_relaxed);
     }
     catch (...)
     {
-        // Leave the callback silent if a plugin cannot be prepared.
+        failPrepare();
     }
 }
 
@@ -899,9 +916,16 @@ bool EngineCore::loadPlugin(int32_t id, int index, const char* identifier, juce:
             std::lock_guard lock(controlMutex);
             if (outcome.slot && validateAsyncSlot(load, outcome.error))
             {
-                if (load.rate != sampleRate || load.size != blockSize)
+                if (findChain(load.chain)->width != load.width)
+                {
+                    auto format = outcome.slot->format;
+                    auto identifierCopy = outcome.slot->pluginIdentifier;
+                    auto processor = outcome.slot->releaseProcessor();
+                    outcome.slot = prepareSlot(std::move(processor), format, identifierCopy, findChain(load.chain)->width, sampleRate, blockSize, outcome.error, paramQueue);
+                }
+                else if (load.rate != sampleRate || load.size != blockSize)
                     outcome.slot->prepare(sampleRate, blockSize);
-                if (loadDiagnostics.enter(request, SI_LOAD_PHASE_PUBLISHING))
+                if (outcome.slot && loadDiagnostics.enter(request, SI_LOAD_PHASE_PUBLISHING))
                 {
                     instance = outcome.slot->instanceID;
                     publishSlot(id, index, std::move(outcome.slot));
@@ -970,7 +994,7 @@ void EngineCore::startAsyncLoad(std::shared_ptr<AsyncLoad> load)
         completeAsyncLoad(load, std::move(outcome));
         return;
     }
-    if (!loadDiagnostics.enter(load->request, SI_LOAD_PHASE_CREATING))
+    if (!loadDiagnostics.enter(load->request, SI_LOAD_PHASE_CREATING, false))
     { completeAsyncLoad(load, std::move(outcome)); return; }
     auto timeout = 30000L;
     const auto setting = juce::SystemStats::getEnvironmentVariable("STAGEINSERT_PLUGIN_LOAD_TIMEOUT_MS", {});
@@ -1026,9 +1050,16 @@ void EngineCore::completeAsyncLoad(std::shared_ptr<AsyncLoad> load, LoadOutcome 
         std::erase(pendingLoads, load);
         if (!load->request->cancelRequested.load() && outcome.slot && validateAsyncSlot(*load, outcome.error))
         {
-            if (sampleRate != load->rate || blockSize != load->size)
+            if (findChain(load->chain)->width != load->width)
+            {
+                auto format = outcome.slot->format;
+                auto identifierCopy = outcome.slot->pluginIdentifier;
+                auto processor = outcome.slot->releaseProcessor();
+                outcome.slot = prepareSlot(std::move(processor), format, identifierCopy, findChain(load->chain)->width, sampleRate, blockSize, outcome.error, paramQueue);
+            }
+            else if (sampleRate != load->rate || blockSize != load->size)
                 outcome.slot->prepare(sampleRate, blockSize);
-            if (loadDiagnostics.enter(load->request, SI_LOAD_PHASE_PUBLISHING))
+            if (outcome.slot && loadDiagnostics.enter(load->request, SI_LOAD_PHASE_PUBLISHING))
             {
                 instance = outcome.slot->instanceID;
                 publishSlot(load->chain, load->index, std::move(outcome.slot));
@@ -1039,7 +1070,8 @@ void EngineCore::completeAsyncLoad(std::shared_ptr<AsyncLoad> load, LoadOutcome 
     }
     catch (...) { outcome.error = "Plugin loading failed."; }
     const auto result = loadDiagnostics.finish(load->request, outcome.phase, outcome.error, instance);
-    load->callback(load->chain, load->index, result, outcome.error);
+    auto callback = std::move(load->callback);
+    if (callback) callback(load->chain, load->index, result, outcome.error);
 }
 
 bool EngineCore::cancelPluginLoad(int32_t id, int index)
@@ -1151,15 +1183,14 @@ bool EngineCore::setSlotState(int32_t id, int32_t index, const void* data, size_
     std::lock_guard lock(controlMutex);
     auto* slot = findSlot(id, index);
     if (!slot || size > 64u * 1024 * 1024 || (!data && size)) { error = "Invalid slot or state"; return false; }
-    try { slot->processor->setStateInformation(data, static_cast<int>(size)); slot->latency = std::max(0, slot->processor->getLatencySamples()); }
-    catch (...) { error = "Plugin state restore failed"; return false; }
-    return true;
+    return slot->setStateSafe(data, size, error);
 }
 
 int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
 {
     juce::MemoryBlock state;
-    source.processor->getStateInformation(state);
+    try { source.processor->getStateInformation(state); }
+    catch (...) { return SI_COPY_ERR_INTERNAL; }
     if (state.getSize() > 64u * 1024 * 1024)
         return SI_COPY_ERR_STATE_TOO_LARGE;
 
@@ -1181,7 +1212,10 @@ int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
         return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
     auto clone = std::make_shared<Slot>(std::move(processor), source.format, source.width, sampleRate, blockSize, paramQueue);
     if (state.getSize())
-        clone->processor->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    {
+        juce::String error;
+        if (!clone->setStateSafe(state.getData(), state.getSize(), error)) return SI_COPY_ERR_INTERNAL;
+    }
     if (clone->processor->getBusesLayout() != layout)
         return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
     clone->pluginIdentifier = source.pluginIdentifier;

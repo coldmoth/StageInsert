@@ -33,15 +33,15 @@
 **Goal:** Guarantee zero audio-thread hangs, safe state save/recall under live audio, and accurate PDC / load edge cases.
 *(Read `.agents/rules/rt-audio-safety.md` first.)*
 
-- [ ] **Thread-safe plugin state save/recall vs `processBlock`:** Prevent unsynchronized concurrent `getStateInformation` / `setStateInformation` calls while the audio thread executes `processBlock` on the same plugin instance (e.g. RT-safe quiesce/bypass gate or snapshot-safe slot suspension with zero locks/allocs on audio thread) (`EngineCore.cpp:1140,1154`, `ChainProcessor.cpp:235`).
-- [ ] **Bounded wait in `AudioWorkgroupPool`:** Prevent a stalled worker or misbehaving plugin from blocking the CoreAudio callback indefinitely; add bounded wait / fallback telemetry (`AudioWorkgroupPool.cpp:75,79`).
-- [ ] **High-latency PDC consistency:** Raise or properly size dry-path PDC delay capacity above 65,535 samples (or explicitly clamp & report actual compensated latency so wet/dry/bypass never drift out of phase with reported PDC) (`ChainProcessor.cpp:157,179,367`).
-- [ ] **Async load & device prepare edge cases:**
+- [x] **Thread-safe plugin state save/recall vs `processBlock`:** Prevent unsynchronized concurrent `getStateInformation` / `setStateInformation` calls while the audio thread executes `processBlock` on the same plugin instance (e.g. RT-safe quiesce/bypass gate or snapshot-safe slot suspension with zero locks/allocs on audio thread) (`EngineCore.cpp:1140,1154`, `ChainProcessor.cpp:235`).
+- [x] **Bounded wait in `AudioWorkgroupPool`:** Prevent a stalled worker or misbehaving plugin from blocking the CoreAudio callback indefinitely; add bounded wait / fallback telemetry (`AudioWorkgroupPool.cpp:75,79`).
+- [x] **High-latency PDC consistency:** Raise or properly size dry-path PDC delay capacity above 65,535 samples (or explicitly clamp & report actual compensated latency so wet/dry/bypass never drift out of phase with reported PDC) (`ChainProcessor.cpp:157,179,367`).
+- [x] **Async load & device prepare edge cases:**
   - Re-verify chain stereo/mono width before publishing an asynchronously loaded plugin and reconfigure bus layout if width changed mid-load (`EngineCore.cpp:941,1027,779`).
   - Propagate `prepare` / invalid device parameter errors to caller instead of silent return (`EngineCore.cpp:365,384`).
   - Propagate `saveCache()` failure in `PluginHost::scan()` (`PluginHost.cpp:124`).
   - Document or improve AUv2/VST3 load cancellation/timeout visibility when plugin blocks Main Thread (`EngineCore.cpp:967,989,1005,1051`).
-- [ ] **C++ Regression Tests:** Add unit & stress tests in `Tests/EngineTests.cpp` and `Tests/StressTests.cpp` covering concurrent state get/set during audio processing, high-latency PDC, layout change during load, and workgroup fault resilience.
+- [x] **C++ Regression Tests:** Add unit & stress tests in `Tests/EngineTests.cpp` and `Tests/StressTests.cpp` covering concurrent state get/set during audio processing, high-latency PDC, layout change during load, and workgroup fault resilience.
 
 **Verify:** `ctest --test-dir build/engine --output-on-failure` + blind diff review (`gpt-6.1-terra / medium`).
 

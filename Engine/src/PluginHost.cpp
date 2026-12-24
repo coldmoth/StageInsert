@@ -124,8 +124,7 @@ int PluginHost::scanAppleAUsFast()
 int PluginHost::scan(bool includeAU, bool includeVST3)
 {
     scanFormats(includeAU, includeVST3, false);
-    saveCache();
-    return count();
+    return saveCache() ? count() : -1;
 }
 
 bool PluginHost::saveCache() const

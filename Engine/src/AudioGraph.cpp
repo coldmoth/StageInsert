@@ -4,8 +4,17 @@
 
 namespace si
 {
+AudioGraph::~AudioGraph()
+{
+    if (workgroupPool && workgroupPool->inFlightWorkerCount() > 0) {
+        workgroupPool->pinUntilQuiescent(phaseContexts);
+        workgroupPool->pinUntilQuiescent(owned);
+        for (const auto& snapshot : retiredSnapshots) workgroupPool->pinUntilQuiescent(snapshot);
+    }
+}
 void AudioGraph::prepare(double rate, int blockSize)
 {
+    currentSampleRate = rate;
     pflBuffer.setSize(2, blockSize);
     pflTrimRamp.reset(rate, 0.010);
     pflTrimRamp.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(pflTrimDb.load(std::memory_order_relaxed)));
@@ -30,12 +39,15 @@ void AudioGraph::publish(std::unique_ptr<AudioSnapshot> next)
     // One writer and one serial reader. With both atomics in the same sequentially
     // consistent order, a reader of the retired pointer must either have finished
     // or have entered an odd epoch before the writer samples it.
-    active.store(next.get());
+    std::shared_ptr<AudioSnapshot> sharedNext(std::move(next));
+    active.store(sharedNext.get());
     const auto epoch = callbackEpoch.load();
     if ((epoch & 1u) != 0)
         while (callbackEpoch.load() == epoch)
             std::this_thread::yield();
-    owned = std::move(next);
+    if (owned) retiredSnapshots.push_back(std::move(owned));
+    owned = std::move(sharedNext);
+    if (!workgroupPool || workgroupPool->inFlightWorkerCount() == 0) retiredSnapshots.clear();
 }
 
 void AudioGraph::process(const float* const* inputs, int inputCount, float* const* outputs,
@@ -57,8 +69,10 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
         auto* pflL = pflBuffer.getWritePointer(0);
         auto* pflR = pflBuffer.getWritePointer(1);
         for (const auto& chain : snapshot->chains)
-            if (chain.isBus)
+            if (chain.isBus && !chain.state->renderBusy.exchange(true, std::memory_order_acq_rel)) {
                 chain.state->busAccumBuffer.clear(0, count);
+                chain.state->renderBusy.store(false, std::memory_order_release);
+            }
         const auto renderPhase = [&](const std::vector<int>& indices)
         {
             int activePlugins = 0;
@@ -70,26 +84,45 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
                         ++activePlugins;
                         break;
                     }
-            struct Context {
-                const AudioSnapshot* snapshot;
-                const std::vector<int>* indices;
-                const float* const* inputs;
-                int inputCount, offset, count;
-                bool bypass;
-                std::atomic<bool>* safety;
-            } ctx{snapshot, &indices, inputs, inputCount, offset, count, bypass, &safetyTriggered};
+            const auto batchId = ++renderBatchCounter;
+            for (const auto index : indices) {
+                const auto& chain = snapshot->chains[index];
+                if (!chain.isBus && !chain.state->renderBusy.exchange(true, std::memory_order_acq_rel)) {
+                    for (int c = 0; c < chain.width; ++c) {
+                        if (chain.input >= 0 && inputs && chain.input + c < inputCount && inputs[chain.input + c])
+                            std::copy_n(inputs[chain.input + c] + offset, count, chain.state->rawInput[c].data());
+                        else
+                            std::fill_n(chain.state->rawInput[c].data(), count, 0.0f);
+                    }
+                    chain.state->renderBusy.store(false, std::memory_order_release);
+                }
+            }
             const auto render = [](void* context, int index) {
-                auto& c = *static_cast<Context*>(context);
-                c.snapshot->chains[(*c.indices)[index]].render(c.inputs, c.inputCount, c.offset, c.count, c.bypass, *c.safety);
+                auto& c = *static_cast<RenderPhaseContext*>(context);
+                c.snapshot->chains[(*c.indices)[index]].renderPrepared(c.count, c.bypass, c.batchId, c.safety);
             };
             if (multicoreEnabled && multicoreEnabled->load(std::memory_order_relaxed) && workgroupPool
-                && workgroupPool->activeWorkerCount() > 0
-                && (activePlugins >= 2 || (forceMulticoreForTest && indices.size() >= 2)))
-                workgroupPool->dispatch(static_cast<int>(indices.size()), render, &ctx);
-            else
-                for (size_t i = 0; i < indices.size(); ++i) render(&ctx, static_cast<int>(i));
-            for (const auto index : indices)
-                snapshot->chains[index].sumToOutputs(outputs, outputCount, offset, count, pflL, pflR);
+                && workgroupPool->activeWorkerCount() > 0 && workgroupPool->inFlightWorkerCount() == 0
+                && (activePlugins >= 2 || (forceMulticoreForTest && indices.size() >= 2))) {
+                auto& ctx = (*phaseContexts)[nextPhaseContext++ % phaseContexts->size()];
+                ctx.snapshot = snapshot; ctx.indices = &indices; ctx.count = count;
+                ctx.bypass = bypass; ctx.batchId = batchId; ctx.safety.store(false, std::memory_order_relaxed);
+                const auto blockDurationNs = static_cast<uint64_t>(1.0e9 * count / currentSampleRate);
+                workgroupPool->dispatch(static_cast<int>(indices.size()), render, &ctx,
+                                        std::max<uint64_t>(4'000'000ULL, blockDurationNs * 2));
+                if (ctx.safety.load(std::memory_order_relaxed)) safetyTriggered.store(true, std::memory_order_relaxed);
+            } else {
+                for (const auto index : indices)
+                    snapshot->chains[index].renderPrepared(count, bypass, batchId, safetyTriggered);
+            }
+            for (const auto index : indices) {
+                const auto& chain = snapshot->chains[index];
+                if (!chain.state->renderBusy.exchange(true, std::memory_order_acq_rel)) {
+                    if (chain.state->renderedBatchId.load(std::memory_order_acquire) == batchId)
+                        chain.sumToOutputs(outputs, outputCount, offset, count, pflL, pflR);
+                    chain.state->renderBusy.store(false, std::memory_order_release);
+                }
+            }
         };
         renderPhase(snapshot->insertIndices);
         renderPhase(snapshot->busIndices);

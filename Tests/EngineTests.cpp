@@ -254,9 +254,15 @@ void slotStateRoundTrip()
     std::vector<uint8_t> bytes(static_cast<size_t>(size));
     require(si_engine_get_slot_state(&engine, id, 0, bytes.data(), size, &size), "Get state");
     char message[128]{};
-    require(si_engine_set_slot_state(&engine, id, 1, bytes.data(), size, message, sizeof(message)), "Set state");
     auto* slot = engine.core.findSlot(id, 1);
-    require(static_cast<Stateful*>(slot->processor.get())->value == 96 && slot->latency == 96, "Restored state and latency");
+    require(slot->pluginLatency() == 0 && engine.core.findChain(id)->latency() == 0, "Initial cached latency");
+    require(si_engine_set_slot_state(&engine, id, 1, bytes.data(), size, message, sizeof(message)), "Set state");
+    require(static_cast<Stateful*>(slot->processor.get())->value == 96 && slot->pluginLatency() == 96
+                && engine.core.findChain(id)->latency() == 96, "State restore updates cached slot and chain latency immediately");
+    const int lowerLatency = 17;
+    require(engine.core.setSlotState(id, 1, &lowerLatency, sizeof(lowerLatency), error), "Restore lower latency");
+    require(slot->pluginLatency() == lowerLatency && engine.core.findChain(id)->latency() == lowerLatency,
+            "Cached latency also decreases immediately");
     require(!si_engine_get_slot_state(&engine, -1, 0, nullptr, 0, &size) && size == -1, "Invalid state query");
 }
 
@@ -334,7 +340,12 @@ void pdcAlignment()
 class LongDelayProcessor final : public GainProcessor
 {
 public:
-    LongDelayProcessor() { setLatencySamples(1024); }
+    explicit LongDelayProcessor(int delay = 1024, float gain = 1.0f)
+        : history{std::vector<float>(delay), std::vector<float>(delay)}, gain(gain)
+    {
+        setLatencySamples(delay);
+    }
+
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
     {
         ++calls;
@@ -344,14 +355,58 @@ public:
             {
                 const float value = audio.getSample(c, i);
                 audio.setSample(c, i, history[c][position]);
-                history[c][position] = value;
+                history[c][position] = value * gain;
             }
-            position = (position + 1) % 1024;
+            if (++position == history[0].size())
+                position = 0;
         }
     }
-    float history[2][1024]{};
-    int position = 0;
+
+private:
+    std::array<std::vector<float>, 2> history;
+    float gain;
+    size_t position = 0;
 };
+
+void checkLongPdcImpulse(int reported, int compensated, float mix, bool slotBypassed, bool chainBypassed)
+{
+    SIEngine engine;
+    auto& core = engine.core;
+    const int id = core.addChain("Long PDC", true, 0, 0);
+    require(id > 0, "Create long PDC chain");
+    juce::String error;
+    require(core.injectPlugin(id, 0, std::make_unique<LongDelayProcessor>(reported, 0.5f), error),
+            "Inject long PDC processor");
+    auto* slot = core.findSlot(id, 0);
+    const auto* chain = core.findChain(id);
+    slot->initialiseBypass(slotBypassed);
+    chain->state->wetDry.store(mix);
+    chain->state->bypassed.store(chainBypassed);
+
+    SISlotInfo info{};
+    require(slot->pluginLatency() == reported, "Slot caches the raw processor latency");
+    require(slot->currentLatency() == compensated && chain->latency() == compensated
+                && si_engine_get_slot_info(&engine, id, 0, &info) && info.latency_samples == compensated,
+            "The public slot and chain latency match dry-path compensation");
+
+    Signal signal;
+    for (int n = 0; n < 8; ++n)
+        signal.process(core); // Settle control ramps in silence.
+
+    constexpr int impulse = 13;
+    constexpr std::array amplitudes{0.5f, -0.25f};
+    const float gain = slotBypassed || chainBypassed ? 1.0f : std::lerp(1.0f, 0.5f, mix);
+    for (int offset = 0; offset < reported + 2 * block; offset += block)
+    {
+        for (size_t c = 0; c < amplitudes.size(); ++c)
+            signal.inputs[c][impulse] = offset == 0 ? amplitudes[c] : 0.0f;
+        signal.process(core);
+        for (size_t c = 0; c < amplitudes.size(); ++c)
+            for (int i = 0; i < block; ++i)
+                near(signal.outputs[c][i], offset + i == impulse + compensated ? amplitudes[c] * gain : 0.0f,
+                     "Long PDC impulse amplitude or sample position", 0.0f);
+    }
+}
 
 void highLatencyPowerOn(bool bypass)
 {
@@ -1224,7 +1279,7 @@ void asyncAppleAU()
         int32_t chain = -1, slot = -1, result = -1;
         juce::String error;
     };
-    Completion success, removed, unknown, cancelled, shutdown;
+    Completion success, removed, unknown, cancelled, shutdown, mainThreadCheck;
     const auto callback = [](void* context, int32_t chain, int32_t slot, int32_t result, const char* error)
     {
         auto& completion = *static_cast<Completion*>(context);
@@ -1245,21 +1300,29 @@ void asyncAppleAU()
     require(identifier.isNotEmpty(), "Discover Apple's AUPeakLimiter");
 
     const auto id = si_engine_add_chain(engine.get(), "Async Apple AU", true, 0, 0);
+    const auto resizingId = si_engine_add_chain(engine.get(), "Resize during load", false, 0, 0);
     const auto removedId = si_engine_add_chain(engine.get(), "Removed during load", true, 0, 0);
-    Completion mainThreadCheck;
     char syncError[512]{};
     require(si_engine_load_plugin(engine.get(), id, 2, identifier.toRawUTF8(), syncError, sizeof syncError) == 0,
             "Synchronous AudioUnit load on message thread completes");
-    require(si_engine_load_plugin_async(engine.get(), id, 3, identifier.toRawUTF8(), callback, &mainThreadCheck)
+    require(resizingId > 0 && engine->core.findChain(resizingId)->width == 1, "Start with a mono chain");
+    require(si_engine_load_plugin_async(engine.get(), resizingId, 3, identifier.toRawUTF8(), callback, &mainThreadCheck)
             && mainThreadCheck.calls == 0, "Asynchronous AudioUnit load returns before creation");
+    require(engine->core.routeChain(resizingId, true, 0, 0), "Change chain width before queued load runs");
     const auto mainThreadDeadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
     while (!mainThreadCheck.calls && juce::Time::getMillisecondCounterHiRes() < mainThreadDeadline)
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
     SIPluginLoadDiagnostic mainThreadRecord{};
     require(mainThreadCheck.calls == 1 && mainThreadCheck.onMainThread && mainThreadCheck.result == 0
+            && mainThreadCheck.chain == resizingId && mainThreadCheck.slot == 3
             && si_engine_get_load_diagnostic(engine.get(), 0, &mainThreadRecord)
             && mainThreadRecord.on_main_thread && mainThreadRecord.phase == SI_LOAD_PHASE_COMPLETED,
             "Asynchronous AudioUnit creation and completion run on message thread");
+    const auto* resizedSlot = engine->core.findSlot(resizingId, 3);
+    require(resizedSlot && resizedSlot->width == 2 && engine->core.findChain(resizingId)->width == 2
+                && resizedSlot->processor->getMainBusNumInputChannels() == 2
+                && resizedSlot->processor->getMainBusNumOutputChannels() == 2,
+            "Async load uses the latest chain and processor layout");
     si_engine_clear_load_diagnostics(engine.get());
     require(!si_engine_load_plugin_async(engine.get(), id, 0, nullptr, callback, &success)
             && !si_engine_load_plugin_async(engine.get(), id, -1, identifier.toRawUTF8(), callback, &success)
@@ -1531,6 +1594,10 @@ void deviceCapabilities()
     require(si_engine_get_device_capabilities(engine.get(), nullptr, nullptr, &caps), "Default device capabilities");
     require(caps.sample_rate_count > 0 && caps.sample_rate_count <= 16, "Sample rate count");
     require(caps.buffer_size_count > 0 && caps.buffer_size_count <= 16, "Buffer size count");
+    require(!engine->core.selectDevice(nullptr, nullptr, -1.0, caps.buffer_sizes[0]), "Reject negative device sample rate");
+    require(!engine->core.selectDevice(nullptr, nullptr, caps.sample_rates[0], -1), "Reject negative device buffer size");
+    require(!engine->core.selectDevice(nullptr, nullptr, caps.sample_rates[0], si::maxBlockSize + 1),
+            "Reject device buffer size above engine capacity");
     for (int i = 0; i < caps.sample_rate_count; ++i)
         require(std::isfinite(caps.sample_rates[i]) && caps.sample_rates[i] > 0
                 && (i == 0 || caps.sample_rates[i - 1] < caps.sample_rates[i]), "Sorted positive sample rates");
@@ -1544,12 +1611,14 @@ void deviceCapabilities()
 class IsolatedPluginData
 {
 public:
-    IsolatedPluginData()
+    explicit IsolatedPluginData(bool useFileAsDataPath = false)
     {
         if (const char* value = std::getenv("STAGEINSERT_DATA_DIR"))
             previous = value;
         require(directory.createDirectory().wasOk(), "Create test plugin data directory");
-        if (setenv("STAGEINSERT_DATA_DIR", directory.getFullPathName().toRawUTF8(), 1) != 0)
+        const auto dataPath = useFileAsDataPath ? directory.getChildFile("regular-file") : directory;
+        if ((useFileAsDataPath && dataPath.create().failed())
+            || setenv("STAGEINSERT_DATA_DIR", dataPath.getFullPathName().toRawUTF8(), 1) != 0)
         {
             directory.deleteRecursively();
             throw std::runtime_error("Set test plugin data directory");
@@ -1570,6 +1639,13 @@ public:
 private:
     std::optional<std::string> previous;
 };
+
+void scannerCacheSaveFailure()
+{
+    const IsolatedPluginData data(true);
+    si::PluginHost host;
+    require(host.scan(false, false) == -1, "A no-format scan must report cache save failure");
+}
 
 void scannerManifestAndBlacklist()
 {
@@ -1654,6 +1730,12 @@ int main()
 
     test("High latency active power on", [] { highLatencyPowerOn(false); });
     test("High latency bypassed power on", [] { highLatencyPowerOn(true); });
+    test("80,000-sample PDC wet", [] { checkLongPdcImpulse(80'000, 80'000, 1.0f, false, false); });
+    test("80,000-sample PDC half wet", [] { checkLongPdcImpulse(80'000, 80'000, 0.5f, false, false); });
+    test("80,000-sample PDC slot bypass", [] { checkLongPdcImpulse(80'000, 80'000, 1.0f, true, false); });
+    test("80,000-sample PDC chain bypass", [] { checkLongPdcImpulse(80'000, 80'000, 1.0f, false, true); });
+    test("Over-limit PDC slot bypass", [] { checkLongPdcImpulse(300'000, 262'143, 1.0f, true, false); });
+    test("Over-limit PDC chain bypass", [] { checkLongPdcImpulse(300'000, 262'143, 1.0f, false, true); });
     test("Chain partial mix power fade", [] { chainDelayPowerFade(false); });
     test("Chain bypass power fade", [] { chainDelayPowerFade(true); });
     test("PDC alignment", pdcAlignment);
@@ -1686,5 +1768,6 @@ int main()
     test("Independent channel link groups", independentLinkGroups);
     test("Device capabilities", deviceCapabilities);
     test("Scanner manifest and blacklist", scannerManifestAndBlacklist);
+    test("Scanner cache save failure", scannerCacheSaveFailure);
     return failures == 0 ? 0 : 1;
 }

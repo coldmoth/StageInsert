@@ -1,6 +1,6 @@
 # StageInsert — Project State
 
-**Phase:** Release Hardening — Stage R1 COMPLETE (Next: Stage R2)
+**Phase:** Release Hardening — Stage R2 COMPLETE (Next: Stage R3)
 **License:** GPLv3
 **Target:** macOS 14+ (Apple Silicon arm64 primary), English UI
 **Stack:** SwiftUI + AppKit (`App/`) -> C ABI (`Bridge/`) -> C++20 + JUCE 9.0.7 (`Engine/`)
@@ -59,4 +59,5 @@
 
 ## Public Release v1.0 Roadmap
 - [x] **Stage R1 — Critical Data Safety & Show Mode Hardening (`App/`):** `PluginDirtyTracker` (fail-safe SHA-256 baseline on opened editors, checked on resignKey/close/periodic/quit/New/Open, re-baselined on Save), strict `readSlotStateResult` Save/Autosave error protection, `Chain.missingSlots` placeholders (preserved across Save, Move/Swap, Reorder, Copy, Duplicate & linked sync with overwrite confirmation), `Int.min` color guard, dirty empty-rack recovery preservation, Show Mode locks on PFL Output / Link groups / Snapshot edits (keeping PFL Trim, PFL switches, Recall & Recall Scope active), stable `Chain.persistentID` UUID Snapshot matching + non-blocking recall warnings, atomic Link & `Auto 1:1` rollbacks, and `recheckScreenCapturePermission` clear fix. Passed `gpt-6.1-terra` blind diff review + re-check.
-- Detailed remaining stages (`R2` Engine Hardening -> `R3` Settings & UI Declutter -> `R4` Undo/Presets/Search -> `R5` Packaging, Icon, Versioning & Sparkle 2 EdDSA Updates -> `R6` Master Meters, Onboarding & Diagnostics) are tracked in `.agents/RELEASE_PLAN.md`. Execute 1 stage per new chat.
+- [x] **Stage R2 — Engine Stability & Edge-Case Hardening (`Engine/`, `Bridge/`, `Tests/`):** Lock-free Dekker quiesce gate (`Slot::setStateSafe`) + atomic `cachedLatency` (no live dropouts on `getSlotState` autosave/dirty checks), memory-safe bounded wait in `AudioWorkgroupPool` (`shared_ptr<PoolState>`, 8-slot `Batch`/`RenderPhaseContext`, pre-copied `rawInput`, `renderBusy`/`busAccumBuffer` guard, deferred `retiredSnapshots` + `MessageManager` pinned cleanup, `max(4ms, 2×block)` timeout, `workgroup_stall_count` in `SIAudioStatus`), `kMaxPdcDelaySamples = 262143` across `Slot`/`ChainState`, mid-load chain width reconfiguration, `audioDeviceAboutToStart`/`selectDevice`/`PluginHost::scan()` error propagation, accurate `on_main_thread` AUv3 diagnostic, and C++ regression/stress tests (`ctest` 10×/10× + `./scripts/build.sh` + `gpt-6.1-terra` blind diff review).
+- Detailed remaining stages (`R3` Settings & UI Declutter -> `R4` Undo/Presets/Search -> `R5` Packaging, Icon, Versioning & Sparkle 2 EdDSA Updates -> `R6` Master Meters, Onboarding & Diagnostics) are tracked in `.agents/RELEASE_PLAN.md`. Execute 1 stage per new chat.

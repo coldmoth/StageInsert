@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace si
 {
@@ -57,7 +58,7 @@ public:
         description.pluginFormatName.copyToUTF8(d.format, sizeof d.format);
     }
 
-    bool enter(const Handle& request, SILoadPhase phase)
+    bool enter(const Handle& request, SILoadPhase phase, std::optional<bool> explicitOnMainThread = std::nullopt)
     {
         std::lock_guard lock(mutex);
         if (request->cancelRequested.load())
@@ -67,8 +68,13 @@ public:
         request->diagnostic.phase = phase;
         if (phase == SI_LOAD_PHASE_CREATING)
         {
-            const auto* manager = juce::MessageManager::getInstanceWithoutCreating();
-            request->diagnostic.on_main_thread = manager && manager->isThisTheMessageThread();
+            if (explicitOnMainThread.has_value())
+                request->diagnostic.on_main_thread = *explicitOnMainThread;
+            else
+            {
+                const auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+                request->diagnostic.on_main_thread = manager && manager->isThisTheMessageThread();
+            }
         }
         request->phaseStarted = now;
         request->timing = true;

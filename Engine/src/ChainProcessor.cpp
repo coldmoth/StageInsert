@@ -1,3 +1,5 @@
+#include <chrono>
+#include <thread>
 #include "ChainProcessor.h"
 #include <algorithm>
 #include <cmath>
@@ -112,6 +114,11 @@ void Slot::ParamListener::audioProcessorParameterChanged(juce::AudioProcessor*, 
     queue->tryPush(slot.instanceID, paramIndex, newValue);
 }
 
+void Slot::ParamListener::audioProcessorChanged(juce::AudioProcessor* processor, const ChangeDetails&)
+{
+    slot.cachedLatency.store(std::max(0, processor->getLatencySamples()), std::memory_order_relaxed);
+}
+
 Slot::Slot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String pluginFormat, int channels,
            double rate, int blockSize, std::shared_ptr<ParamChangeQueue> queue)
     : processor(std::move(plugin)), instanceID(nextInstance.fetch_add(1)),
@@ -120,17 +127,26 @@ Slot::Slot(std::unique_ptr<juce::AudioProcessor> plugin, juce::String pluginForm
 {
     midi.ensureSize(midiCapacityBytes);
     prepare(rate, blockSize);
-    if (paramListener.queue)
-        processor->addListener(&paramListener);
+    processor->addListener(&paramListener);
 }
 
 Slot::~Slot()
 {
-    if (paramListener.queue)
+    if (processor)
+    {
         processor->removeListener(&paramListener);
+        closeEditor();
+        if (prepared) processor->releaseResources();
+    }
+}
+
+std::unique_ptr<juce::AudioProcessor> Slot::releaseProcessor()
+{
     closeEditor();
-    if (prepared)
-        processor->releaseResources();
+    processor->removeListener(&paramListener);
+    if (prepared) processor->releaseResources();
+    prepared = false;
+    return std::move(processor);
 }
 
 void Slot::closeEditor()
@@ -154,11 +170,30 @@ void Slot::prepare(double rate, int blockSize)
     prepared = true;
     wet.setSize(std::max({width, processor->getTotalNumInputChannels(), processor->getTotalNumOutputChannels()}), maxBlockSize);
     buffer.setDataToReferTo(wet.getArrayOfWritePointers(), wet.getNumChannels(), maxBlockSize);
-    latency = std::max(0, processor->getLatencySamples());
-    dryDelay.prepare(std::max(16384, std::min(latency, 65535) + 1));
+    cachedLatency.store(std::max(0, processor->getLatencySamples()), std::memory_order_relaxed);
+    dryDelay.prepare(kMaxPdcDelaySamples + 1);
     mix.reset(rate, fadeSeconds);
     activeMix.reset(rate, fadeSeconds);
     validDrySamples = 0;
+}
+
+bool Slot::setStateSafe(const void* data, size_t size, juce::String& error)
+{
+    stateQuiesceRequested.store(true, std::memory_order_seq_cst);
+    struct Guard { std::atomic<bool>& flag; ~Guard() noexcept { flag.store(false, std::memory_order_release); } } guard{stateQuiesceRequested};
+    const auto epoch = processEpoch.load(std::memory_order_seq_cst);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    if ((epoch & 1u) != 0)
+        while (processEpoch.load(std::memory_order_acquire) == epoch)
+        {
+            if (std::chrono::steady_clock::now() >= deadline) { error = "Plugin audio thread busy; state restore timed out."; return false; }
+            std::this_thread::yield();
+        }
+    try {
+        processor->setStateInformation(data, static_cast<int>(size));
+        cachedLatency.store(std::max(0, processor->getLatencySamples()), std::memory_order_release);
+        return true;
+    } catch (...) { error = "Plugin state restore failed"; return false; }
 }
 
 void Slot::process(Scratch& signal, int channels, int samples)
@@ -232,6 +267,9 @@ void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactiva
     midi.clear();
     try
     {
+        processEpoch.fetch_add(1, std::memory_order_seq_cst);
+        struct Guard { std::atomic<uint32_t>& epoch; ~Guard() noexcept { epoch.fetch_add(1, std::memory_order_release); } } guard{processEpoch};
+        if (stateQuiesceRequested.load(std::memory_order_seq_cst)) { copyDry(); blendActive(); return; }
         processor->processBlock(buffer, midi);
     }
     catch (...)
@@ -273,12 +311,13 @@ void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactiva
 
 ChainState::ChainState(double rate)
 {
-    dryDelay.prepare(65536);
+    dryDelay.prepare(kMaxPdcDelaySamples + 1);
     prepare(rate, maxBlockSize);
 }
 
 void ChainState::prepare(double rate, int blockSize)
 {
+    renderedBatchId.store(0, std::memory_order_relaxed);
     busAccumBuffer.setSize(2, blockSize);
     outScratch.setSize(2, blockSize);
     pflScratch.setSize(2, blockSize);
@@ -297,12 +336,12 @@ void ChainState::prepare(double rate, int blockSize)
 
 int Slot::pluginLatency() const noexcept
 {
-    return processor ? std::max(0, processor->getLatencySamples()) : latency;
+    return cachedLatency.load(std::memory_order_relaxed);
 }
 
 int Slot::currentLatency() const noexcept
 {
-    return deactivated.load(std::memory_order_relaxed) ? 0 : pluginLatency();
+    return deactivated.load(std::memory_order_relaxed) ? 0 : std::min(pluginLatency(), kMaxPdcDelaySamples);
 }
 
 int Chain::latency() const
@@ -311,20 +350,65 @@ int Chain::latency() const
     for (const auto& slot : slots)
         if (slot)
             total += slot->currentLatency();
-    return static_cast<int>(std::min<int64_t>(total, std::numeric_limits<int>::max()));
+    return static_cast<int>(std::min<int64_t>(total, kMaxPdcDelaySamples));
 }
 
+namespace {
+struct RenderGuard
+{
+    ChainState& state;
+    uint64_t batchId;
+    ~RenderGuard() noexcept {
+        state.renderedBatchId.store(batchId, std::memory_order_release);
+        state.renderBusy.store(false, std::memory_order_release);
+    }
+};
+}
 void Chain::process(const float* const* inputs, int inputCount, float* const* outputs, int outputCount,
                     int offset, int samples, bool bypass, float* pflL, float* pflR, bool* safety) const
 {
+    auto& s = *state;
+    if (s.renderBusy.exchange(true, std::memory_order_acq_rel)) return;
+    RenderGuard guard{s, 0};
+    if (!isBus && input >= 0) {
+        for (int c = 0; c < width; ++c) {
+            if (inputs && input + c < inputCount && inputs[input + c])
+                std::copy_n(inputs[input + c] + offset, samples, s.rawInput[c].data());
+            else
+                std::fill_n(s.rawInput[c].data(), samples, 0.0f);
+        }
+    }
     std::atomic<bool> triggered{false};
-    render(inputs, inputCount, offset, samples, bypass, triggered);
+    renderBody(samples, bypass, triggered);
     sumToOutputs(outputs, outputCount, offset, samples, pflL, pflR);
     if (safety && triggered.load(std::memory_order_relaxed)) *safety = true;
 }
-
 void Chain::render(const float* const* inputs, int inputCount, int offset, int samples,
                    bool globalBypass, std::atomic<bool>& safetyTriggered) const
+{
+    auto& s = *state;
+    if (s.renderBusy.exchange(true, std::memory_order_acq_rel)) return;
+    RenderGuard guard{s, 0};
+    if (!isBus && input >= 0) {
+        for (int c = 0; c < width; ++c) {
+            if (inputs && input + c < inputCount && inputs[input + c])
+                std::copy_n(inputs[input + c] + offset, samples, s.rawInput[c].data());
+            else
+                std::fill_n(s.rawInput[c].data(), samples, 0.0f);
+        }
+    }
+    renderBody(samples, globalBypass, safetyTriggered);
+}
+bool Chain::renderPrepared(int samples, bool globalBypass, uint64_t batchId,
+                           std::atomic<bool>& safetyTriggered) const
+{
+    auto& s = *state;
+    if (s.renderBusy.exchange(true, std::memory_order_acq_rel)) return false;
+    RenderGuard guard{s, batchId};
+    renderBody(samples, globalBypass, safetyTriggered);
+    return true;
+}
+void Chain::renderBody(int samples, bool globalBypass, std::atomic<bool>& safetyTriggered) const
 {
     auto& s = *state;
     s.inHold.beginBlock();
@@ -352,8 +436,7 @@ void Chain::render(const float* const* inputs, int inputCount, int offset, int s
     else if (input >= 0)
     {
         for (int c = 0; c < width; ++c)
-            if (input + c < inputCount && inputs[input + c])
-                source[c] = inputs[input + c] + offset;
+            source[c] = s.rawInput[c].data();
     }
 
     std::array<bool, SI_MAX_SLOTS_PER_CHAIN> slotDeactivated{};
@@ -454,7 +537,7 @@ void Chain::sumToOutputs(float* const* outputs, int outputCount, int offset, int
             pflL[i] += s.pflScratch.getReadPointer(0)[i];
             pflR[i] += s.pflScratch.getReadPointer(1)[i];
         }
-    if (targetBusState) {
+    if (targetBusState && !targetBusState->renderBusy.exchange(true, std::memory_order_acq_rel)) {
         auto* left = targetBusState->busAccumBuffer.getWritePointer(0);
         auto* right = targetBusChannels == 2 ? targetBusState->busAccumBuffer.getWritePointer(1) : nullptr;
         const auto* srcL = s.outScratch.getReadPointer(0);
@@ -463,7 +546,8 @@ void Chain::sumToOutputs(float* const* outputs, int outputCount, int offset, int
             left[i] += right ? srcL[i] : std::midpoint(srcL[i], srcR[i]);
             if (right) right[i] += srcR[i];
         }
-    } else if (output >= 0) {
+        targetBusState->renderBusy.store(false, std::memory_order_release);
+    } else if (!targetBusState && output >= 0) {
         for (int c = 0; c < width; ++c)
             if (output + c < outputCount && outputs[output + c]) {
                 const auto* src = s.outScratch.getReadPointer(c);

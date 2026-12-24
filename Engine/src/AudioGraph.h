@@ -15,6 +15,7 @@ struct AudioSnapshot
 class AudioGraph
 {
 public:
+    ~AudioGraph();
     const AudioSnapshot& current() const { return *owned; }
     void prepare(double rate, int blockSize);
     void publish(std::unique_ptr<AudioSnapshot>);
@@ -28,7 +29,20 @@ public:
     std::atomic<uint64_t> safetyClampCount{0};
 
 private:
-    std::unique_ptr<AudioSnapshot> owned = std::make_unique<AudioSnapshot>();
+    struct RenderPhaseContext {
+        const AudioSnapshot* snapshot = nullptr;
+        const std::vector<int>* indices = nullptr;
+        int count = 0;
+        bool bypass = false;
+        uint64_t batchId = 0;
+        std::atomic<bool> safety{false};
+    };
+    std::shared_ptr<AudioSnapshot> owned = std::make_shared<AudioSnapshot>();
+    std::vector<std::shared_ptr<AudioSnapshot>> retiredSnapshots;
+    std::shared_ptr<std::array<RenderPhaseContext, 8>> phaseContexts = std::make_shared<std::array<RenderPhaseContext, 8>>();
+    size_t nextPhaseContext = 0;
+    double currentSampleRate = 48000.0;
+    uint64_t renderBatchCounter = 0;
     std::atomic<const AudioSnapshot*> active{owned.get()};
     std::atomic<uint64_t> callbackEpoch{0};
     juce::AudioBuffer<float> pflBuffer;

@@ -128,6 +128,7 @@ private:
     double sampleRate = 48000.0;
     int blockSize = maxBlockSize;
     std::atomic<bool> playing{false};
+    std::atomic<bool> prepareFailed{false};
     std::atomic<float> cpuLoad{0.0f};
     std::atomic<float> peakCpuLoad{0.0f};
     std::atomic<bool> peakCpuResetRequested{false};

@@ -12,6 +12,7 @@
 namespace si
 {
 constexpr int maxBlockSize = 4096;
+constexpr int kMaxPdcDelaySamples = 262143;
 using Scratch = std::array<std::array<float, maxBlockSize>, 2>;
 
 struct ParamEvent
@@ -86,6 +87,8 @@ struct Slot
     int pluginLatency() const noexcept;
     int currentLatency() const noexcept;
     void closeEditor();
+    bool setStateSafe(const void*, size_t, juce::String&);
+    std::unique_ptr<juce::AudioProcessor> releaseProcessor();
 
     std::unique_ptr<juce::AudioProcessor> processor;
     std::unique_ptr<juce::AudioProcessorEditor> editor;
@@ -105,7 +108,10 @@ struct Slot
     }
     const int width;
     const bool hasEditor;
-    int latency = 0;
+    std::atomic<int> cachedLatency{0};
+    std::atomic<int>& latency = cachedLatency;
+    std::atomic<bool> stateQuiesceRequested{false};
+    std::atomic<uint32_t> processEpoch{0};
     std::atomic<bool> bypassed{false};
     std::atomic<bool> deactivated{false};
     std::atomic<int32_t> suppressedParamIndex{-1};
@@ -117,7 +123,7 @@ private:
             : slot(slot), queue(std::move(queue)) {}
 
         void audioProcessorParameterChanged(juce::AudioProcessor*, int paramIndex, float newValue) noexcept override;
-        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+        void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override;
 
         Slot& slot;
         const std::shared_ptr<ParamChangeQueue> queue;
@@ -183,7 +189,9 @@ struct ChainState
     std::array<std::atomic<float>, 2> inPeak{}, outPeak{};
     PeakAccumulator inHold, outHold;
 
-    Scratch dry{}, wet{};
+    Scratch dry{}, wet{}, rawInput{};
+    std::atomic<bool> renderBusy{false};
+    std::atomic<uint64_t> renderedBatchId{0};
     juce::AudioBuffer<float> busAccumBuffer, outScratch, pflScratch;
     bool renderedHasPfl = false, renderedActive = false;
     DryDelayLine dryDelay;
@@ -211,7 +219,10 @@ struct Chain
                  float* pflL = nullptr, float* pflR = nullptr, bool* safetyTriggered = nullptr) const;
     void render(const float* const*, int, int offset, int samples, bool globalBypass,
                 std::atomic<bool>& safetyTriggered) const;
+    bool renderPrepared(int samples, bool globalBypass, uint64_t batchId, std::atomic<bool>& safetyTriggered) const;
     void sumToOutputs(float* const*, int, int offset, int samples, float* pflL, float* pflR) const;
+private:
+    void renderBody(int samples, bool globalBypass, std::atomic<bool>& safetyTriggered) const;
 };
 
 float sanitize(float sample) noexcept;

@@ -44,6 +44,7 @@ typedef struct {
     int32_t max_plugin_latency_samples;
     bool multicore_enabled;
     int32_t multicore_worker_count;
+    uint64_t workgroup_stall_count;
 } SIAudioStatus;
 
 typedef struct {
@@ -101,6 +102,7 @@ void si_engine_set_global_bypass(SIEngine* engine, bool bypassed);
 bool si_engine_get_global_bypass(SIEngine* engine);
 int32_t si_engine_load_cached_plugins(SIEngine* engine);
 int32_t si_engine_scan_apple_aus_fast(SIEngine* engine);
+/* Returns plugin count, or -1 on error. */
 int32_t si_engine_scan_plugins(SIEngine* engine, bool include_au, bool include_vst3);
 /* Manifest and single-plugin scan return a count, or -1 on error. */
 int32_t si_engine_write_scan_manifest(SIEngine* engine, bool include_au, bool include_vst3,
@@ -148,7 +150,9 @@ int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_i
 typedef void (*SILoadPluginCallback)(void* context, int32_t chain_id, int32_t slot_index,
                                      int32_t result, const char* error_message);
 /* Returns true when accepted. Completion is delivered once while the engine and message queue are available.
-   Unknown plugins report an asynchronous error. Invalid arguments return false without a callback. */
+   Unknown plugins report an asynchronous error. Invalid arguments return false without a callback.
+   AUv2 and VST3 instantiate synchronously on the main thread and can be cancelled while queued.
+   Timeout and mid-flight cancellation apply to asynchronous AUv3 instantiation. */
 bool si_engine_load_plugin_async(SIEngine* engine, int32_t chain_id, int32_t slot_index,
                                  const char* plugin_identifier, SILoadPluginCallback callback, void* context);
 typedef enum SILoadPhase {
@@ -178,7 +182,9 @@ typedef struct SIPluginLoadDiagnostic {
     char error_message[256];
 } SIPluginLoadDiagnostic;
 
-/* Requests cancellation before publication. Async cancellation completes with result -2. */
+/* Requests cancellation before publication. Async cancellation completes with result -2.
+   AUv2 and VST3 main-thread instantiation can only be cancelled while queued;
+   mid-flight cancellation applies to async AUv3. */
 bool si_engine_cancel_plugin_load(SIEngine* engine, int32_t chain_id, int32_t slot_index);
 /* Returns the newest active request for the slot. */
 bool si_engine_get_slot_load_status(SIEngine* engine, int32_t chain_id, int32_t slot_index,

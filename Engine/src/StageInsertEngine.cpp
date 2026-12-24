@@ -139,7 +139,7 @@ int32_t si_engine_scan_apple_aus_fast(SIEngine* engine)
 
 int32_t si_engine_scan_plugins(SIEngine* engine, bool includeAU, bool includeVST3)
 {
-    return withEngine(engine, [&](auto& core) { return core.plugins.scan(includeAU, includeVST3); });
+    return withEngine<-1>(engine, [&](auto& core) { return core.plugins.scan(includeAU, includeVST3); });
 }
 
 int32_t si_engine_write_scan_manifest(SIEngine* engine, bool includeAU, bool includeVST3,

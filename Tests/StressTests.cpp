@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -275,6 +276,113 @@ struct AllocationGuard
         g_rtAllocCheckActive.store(false, std::memory_order_release);
     }
 };
+
+class ActiveProcessorCall
+{
+public:
+    ActiveProcessorCall(std::atomic<int>& count, std::atomic<bool>& overlap) : activeCount(count)
+    {
+        if (activeCount.fetch_add(1) != 0)
+            overlap.store(true);
+    }
+
+    ~ActiveProcessorCall() { activeCount.fetch_sub(1); }
+
+private:
+    std::atomic<int>& activeCount;
+};
+
+class StatefulOverlapProcessor final : public MockProcessor
+{
+public:
+    StatefulOverlapProcessor() : MockProcessor(true, 0.5f, 0) {}
+
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) override
+    {
+        const ActiveProcessorCall call(activeCount, overlapDetected);
+        ++audioCalls;
+        std::this_thread::yield();
+        MockProcessor::processBlock(audio, midi);
+    }
+
+    void setStateInformation(const void* data, int size) override
+    {
+        using namespace std::chrono_literals;
+        const ActiveProcessorCall call(activeCount, overlapDetected);
+        require(size == sizeof(int), "Unexpected stress state size");
+        int latency = 0;
+        std::memcpy(&latency, data, sizeof(latency));
+        // A block already past this slot at entry may finish first. Wait for
+        // two completions so the audio thread must also traverse this slot
+        // while setStateInformation is active.
+        const int before = finishedBlocks.load();
+        const auto deadline = std::chrono::steady_clock::now() + 50ms;
+        while (finishedBlocks.load() - before < 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        require(finishedBlocks.load() - before >= 2, "Audio did not progress inside state restore");
+        setLatencySamples(latency);
+        ++stateCalls;
+    }
+
+    std::atomic<int> activeCount{0}, audioCalls{0}, stateCalls{0}, finishedBlocks{0};
+    std::atomic<bool> overlapDetected{false};
+};
+
+void concurrentStateRestoreAndDsp()
+{
+    using namespace std::chrono_literals;
+    SIEngine engine;
+    si_engine_set_multicore_enabled(&engine, false);
+    const int id = si_engine_add_chain(&engine, "State restore stress", true, 0, 0);
+    require(id > 0, "Create state restore stress chain");
+    auto plugin = std::make_unique<StatefulOverlapProcessor>();
+    auto* processor = plugin.get();
+    inject(engine, id, 0, std::move(plugin));
+
+    for (auto& thread : g_dspThreads)
+        thread.store(nullptr, std::memory_order_relaxed);
+    g_rtAllocCount.store(0, std::memory_order_relaxed);
+    std::atomic<bool> unsafeOutput{false};
+    std::jthread audio([&](std::stop_token stop) {
+        Signal signal;
+        trackDspThread();
+        while (!stop.stop_requested())
+        {
+            signal.fill(maxSamples);
+            {
+                const AllocationGuard guard;
+                signal.process(engine, maxSamples);
+            }
+            ++processor->finishedBlocks;
+            if (!signal.safe(maxSamples))
+                unsafeOutput.store(true);
+        }
+    });
+
+    constexpr int writes = 180;
+    juce::String error;
+    for (int i = 0; i < writes; ++i)
+    {
+        // Require a fresh DSP entry between writes so neither side can run its
+        // entire workload before the other starts.
+        const int before = processor->audioCalls.load();
+        const auto deadline = std::chrono::steady_clock::now() + 100ms;
+        while (processor->audioCalls.load() == before && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        require(processor->audioCalls.load() > before, "DSP did not make progress during state restore stress");
+        const int latency = (i % 31) + 1;
+        if (!engine.core.setSlotState(id, 0, &latency, sizeof(latency), error))
+            throw std::runtime_error("Concurrent state restore failed: " + error.toStdString());
+        require(engine.core.findSlot(id, 0)->pluginLatency() == latency, "Concurrent restore left stale latency");
+    }
+    audio.request_stop();
+    audio.join();
+    require(processor->stateCalls.load() == writes && processor->activeCount.load() == 0,
+            "All state calls and DSP calls must complete");
+    require(!processor->overlapDetected.load(), "Processing overlapped state restore");
+    require(!unsafeOutput.load(), "State restore stress produced unsafe output");
+    require(g_rtAllocCount.load(std::memory_order_relaxed) == 0, "DSP allocated during concurrent state restore");
+}
 
 void zeroAllocationRtProcess()
 {
@@ -561,6 +669,162 @@ void telemetryAndControls()
 }
 
 namespace {
+struct WorkerStallControl
+{
+    const std::thread::id audioThreadId = std::this_thread::get_id();
+    std::atomic<int> stalledChain{-1};
+    std::atomic<bool> release{false}, doubleEnterDetected{false};
+
+    void unblock()
+    {
+        release.store(true);
+        release.notify_all();
+    }
+};
+
+class WorkerStallProcessor final : public MockProcessor
+{
+public:
+    WorkerStallProcessor(int channel, std::shared_ptr<WorkerStallControl> control)
+        : MockProcessor(false, 0.5f, 0), channel(channel), control(std::move(control)) {}
+
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) override
+    {
+        using namespace std::chrono_literals;
+        const ActiveProcessorCall call(activeInChain, control->doubleEnterDetected);
+        if (!control->release.load())
+        {
+            if (std::this_thread::get_id() == control->audioThreadId)
+            {
+                // Give a woken worker time to claim work before the caller drains the batch.
+                const auto deadline = std::chrono::steady_clock::now() + 5ms;
+                while (control->stalledChain.load() < 0 && !control->release.load()
+                       && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+            }
+            else
+            {
+                int unclaimed = -1;
+                if (control->stalledChain.compare_exchange_strong(unclaimed, channel))
+                    control->release.wait(false);
+            }
+        }
+        MockProcessor::processBlock(audio, midi);
+    }
+
+    std::atomic<int> activeInChain{0};
+
+private:
+    int channel;
+    std::shared_ptr<WorkerStallControl> control;
+};
+
+void workgroupStalledWorkerRecovery()
+{
+    using namespace std::chrono_literals;
+    const auto control = std::make_shared<WorkerStallControl>();
+    std::atomic<bool> multicore{true};
+    si::AudioWorkgroupPool pool;
+    pool.setDispatchTimeoutOverrideNs(2'000'000ULL);
+    si::AudioGraph graph;
+    graph.workgroupPool = &pool;
+    graph.multicoreEnabled = &multicore;
+    graph.forceMulticoreForTest = true;
+    graph.prepare(48000.0, maxSamples);
+
+    auto initial = std::make_unique<si::AudioSnapshot>();
+    std::array<WorkerStallProcessor*, 4> processors{};
+    for (int c = 0; c < 4; ++c)
+    {
+        si::Chain chain{};
+        chain.id = c + 1;
+        chain.input = chain.output = c;
+        chain.width = 1;
+        chain.state = std::make_shared<si::ChainState>(48000.0);
+        chain.state->prepare(48000.0, maxSamples);
+        if (c != 0)
+        {
+            auto plugin = std::make_unique<WorkerStallProcessor>(c, control);
+            processors[c] = plugin.get();
+            chain.slots[0] = std::make_shared<si::Slot>(std::move(plugin), "test", 1, 48000.0, maxSamples);
+        }
+        initial->chains.push_back(std::move(chain));
+    }
+    graph.publish(std::move(initial));
+
+    // Release even if a regression makes process() or publish() wait on the worker.
+    // The test checks the release flag before accepting any result from the stalled phase.
+    std::jthread watchdog([control](std::stop_token stop) {
+        const auto deadline = std::chrono::steady_clock::now() + 150ms;
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        control->unblock();
+    });
+
+    Signal signal;
+    constexpr int samples = 64;
+    for (int c = 0; c < channels; ++c)
+        signal.input[c].fill((c + 1) * 0.125f);
+    const auto process = [&] {
+        graph.process(signal.inputs.data(), channels, signal.outputs.data(), channels, samples, maxSamples);
+    };
+    const auto checkOutputs = [&](int stalled, int firstInput) {
+        for (int c = 0; c < channels; ++c)
+        {
+            const float expected = c == stalled || c >= 4 ? 0.0f
+                : c == 0 ? signal.input[firstInput][0] : 0.5f * signal.input[c][0];
+            for (int i = 0; i < samples; ++i)
+                require(signal.output[c][i] == expected, "Unexpected output during workgroup stall or recovery");
+        }
+    };
+    const auto start = std::chrono::steady_clock::now();
+    process();
+    require(std::chrono::steady_clock::now() - start < 100ms && !control->release.load(),
+            "AudioGraph::process waited for the stalled worker");
+    const int stalled = control->stalledChain.load();
+    require(stalled > 0 && stalled < 4 && pool.stallCount() >= 1 && pool.inFlightWorkerCount() > 0,
+            "Expected timed-out dispatch with a worker still in flight");
+    require(processors[stalled]->activeInChain.load() == 1, "Stalled processor must still be active");
+    checkOutputs(stalled, 0);
+
+    const std::weak_ptr<si::ChainState> retiredState = graph.current().chains.front().state;
+    for (int n = 0; n < 10; ++n)
+    {
+        if (n == 5)
+        {
+            auto updated = std::make_unique<si::AudioSnapshot>(graph.current());
+            updated->chains.front().input = 4;
+            updated->chains.front().state = std::make_shared<si::ChainState>(48000.0);
+            updated->chains.front().state->prepare(48000.0, maxSamples);
+            const auto publishStart = std::chrono::steady_clock::now();
+            graph.publish(std::move(updated));
+            require(std::chrono::steady_clock::now() - publishStart < 100ms && !control->release.load(),
+                    "AudioGraph::publish waited for the stalled worker");
+            require(!retiredState.expired(), "Publication reclaimed the old snapshot while a worker held it");
+        }
+        process();
+        require(!control->release.load() && processors[stalled]->activeInChain.load() == 1,
+                "Worker must stay stalled through serial fallback and publication");
+        require(!control->doubleEnterDetected.load(), "A stalled chain was entered twice");
+        checkOutputs(stalled, n >= 5 ? 4 : 0);
+    }
+
+    control->unblock();
+    watchdog.request_stop();
+    watchdog.join();
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (pool.inFlightWorkerCount() != 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    require(pool.inFlightWorkerCount() == 0, "Released worker did not quiesce");
+    const auto stallsBeforeRecovery = pool.stallCount();
+    graph.publish(std::make_unique<si::AudioSnapshot>(graph.current()));
+    require(retiredState.expired(), "Quiescent publication did not reclaim the retired snapshot");
+    process();
+    checkOutputs(-1, 4);
+    require(!control->doubleEnterDetected.load() && pool.stallCount() == stallsBeforeRecovery,
+            "Workgroup did not recover cleanly");
+}
+
 void workgroupConcurrentConfigureAndClosedBatch()
 {
     si::AudioWorkgroupPool pool;
@@ -601,6 +865,8 @@ int main()
         {"perSlotNanIsolationAndClamp", perSlotNanIsolationAndClamp},
         {"coreAudioMonitorReconnect", coreAudioMonitorReconnect},
         {"telemetryAndControls", telemetryAndControls},
+        {"concurrentStateRestoreAndDsp", concurrentStateRestoreAndDsp},
+        {"workgroupStalledWorkerRecovery", workgroupStalledWorkerRecovery},
     };
     int failures = 0;
     for (const auto& test : tests)
