@@ -3,6 +3,7 @@ import CStageInsertEngine
 
 struct ChainRowView: View {
     @ObservedObject var chain: Chain
+    @ObservedObject private var dragState = ChainReorderDragState.shared
     let position: Int
     let engine: EngineController
     let isSelected: Bool
@@ -109,6 +110,8 @@ struct ChainRowView: View {
         .overlay {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical, isDropTarget: $reorderDropTarget)
         }
+        .opacity(dragState.draggingChainID == chain.id ? 0.35 : 1)
+        .animation(.easeOut(duration: 0.12), value: dragState.draggingChainID == chain.id)
         .animation(.easeOut(duration: 0.14), value: isSelected)
     }
 

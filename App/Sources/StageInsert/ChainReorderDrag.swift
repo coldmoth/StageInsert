@@ -9,8 +9,34 @@ private struct ChainReorderPayload: Codable {
     let graphRevision: UInt64
 }
 
-private enum ChainReorderDragState {
-    @MainActor static var active: NSDraggingSession?
+@MainActor
+final class ChainReorderDragState: ObservableObject {
+    static let shared = ChainReorderDragState()
+
+    var active: NSDraggingSession?
+    @Published var draggingChainID: Int32?
+
+    private struct WeakCardView {
+        weak var view: NSView?
+    }
+
+    private var cardViews: [Int32: WeakCardView] = [:]
+
+    private init() {}
+
+    func registerCardView(_ view: NSView, for chainID: Int32) {
+        cardViews[chainID] = WeakCardView(view: view)
+    }
+
+    func unregisterCardView(_ view: NSView, for chainID: Int32) {
+        if cardViews[chainID]?.view === view {
+            cardViews.removeValue(forKey: chainID)
+        }
+    }
+
+    func cardView(for chainID: Int32) -> NSView? {
+        cardViews[chainID]?.view
+    }
 }
 
 struct ChainReorderDragSource: NSViewRepresentable {
@@ -81,7 +107,9 @@ struct ChainReorderDragSource: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard !owner.engine.showMode, owner.enabled, let startPoint else { return }
+            let dragState = ChainReorderDragState.shared
+            guard !owner.engine.showMode, owner.enabled, dragState.active == nil,
+                  let window, let startPoint else { return }
             let point = event.locationInWindow
             guard hypot(startPoint.x - point.x, startPoint.y - point.y) >= 5 else { return }
             self.startPoint = nil
@@ -92,16 +120,74 @@ struct ChainReorderDragSource: NSViewRepresentable {
             guard let data = try? JSONEncoder().encode(payload),
                   pasteboardItem.setData(data, forType: ChainReorderPayload.pasteboardType) else { return }
 
-            guard let ghost = ChainDragGhost(source: owner).image(scale: window?.backingScaleFactor ?? 2) else { return }
-            let location = convert(point, from: nil)
-            let size = ghost.size
-            let anchor = owner.axis == .horizontal
-                ? NSPoint(x: size.width / 2, y: size.height - 24)
-                : NSPoint(x: min(80, size.width * 0.25), y: size.height / 2)
             let item = NSDraggingItem(pasteboardWriter: pasteboardItem)
-            item.setDraggingFrame(NSRect(x: location.x - anchor.x, y: location.y - anchor.y,
-                                        width: size.width, height: size.height), contents: ghost)
-            ChainReorderDragState.active = beginDraggingSession(with: [item], event: event, source: self)
+            let location = convert(point, from: nil)
+            if let (ghost, baseFrame) = liveGhost(in: window, chainID: payload.sourceChainID) {
+                let grab = convert(startPoint, from: nil)
+                let frame = baseFrame.offsetBy(dx: location.x - grab.x, dy: location.y - grab.y)
+                item.setDraggingFrame(frame, contents: ghost)
+            } else {
+                guard let ghost = ChainDragGhost(source: owner).image(scale: window.backingScaleFactor) else { return }
+                let size = ghost.size
+                let anchor = owner.axis == .horizontal
+                    ? NSPoint(x: size.width / 2, y: size.height - 24)
+                    : NSPoint(x: min(80, size.width * 0.25), y: size.height / 2)
+                item.setDraggingFrame(NSRect(x: location.x - anchor.x, y: location.y - anchor.y,
+                                            width: size.width, height: size.height), contents: ghost)
+            }
+
+            let session = beginDraggingSession(with: [item], event: event, source: self)
+            dragState.active = session
+            dragState.draggingChainID = payload.sourceChainID
+        }
+
+        private func liveGhost(in window: NSWindow, chainID: Int32) -> (NSImage, NSRect)? {
+            guard let cardView = ChainReorderDragState.shared.cardView(for: chainID),
+                  cardView.window === window, let contentView = window.contentView else { return nil }
+            let visibleInCard = cardView.visibleRect
+            guard !visibleInCard.isEmpty else { return nil }
+            let captureRect = contentView.convert(visibleInCard, from: cardView).intersection(contentView.bounds)
+            guard captureRect.width >= 20, captureRect.height >= 20,
+                  let snapshot = contentView.bitmapImageRepForCachingDisplay(in: captureRect) else { return nil }
+            contentView.cacheDisplay(in: captureRect, to: snapshot)
+
+            let size = captureRect.size
+            let bounds = NSRect(origin: .zero, size: size)
+            let pixelsWide = Int(ceil(size.width * window.backingScaleFactor))
+            let pixelsHigh = Int(ceil(size.height * window.backingScaleFactor))
+            guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh,
+                                                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = graphics
+            let context = graphics.cgContext
+            context.scaleBy(x: CGFloat(pixelsWide) / size.width, y: CGFloat(pixelsHigh) / size.height)
+            context.clear(bounds)
+
+            let radius = Desk.Radius.card
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).addClip()
+            let drewSnapshot = snapshot.draw(in: bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            guard drewSnapshot else { return nil }
+
+            NSColor(Desk.blue).withAlphaComponent(0.75).setStroke()
+            let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                      xRadius: radius - 0.5, yRadius: radius - 0.5)
+            border.lineWidth = 1
+            border.stroke()
+
+            context.setBlendMode(.destinationIn)
+            context.setFillColor(NSColor.white.withAlphaComponent(0.78).cgColor)
+            context.fill(bounds)
+
+            bitmap.size = size
+            let ghost = NSImage(size: size)
+            ghost.addRepresentation(bitmap)
+            return (ghost, convert(captureRect, from: contentView))
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -109,7 +195,10 @@ struct ChainReorderDragSource: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            if ChainReorderDragState.active === session { ChainReorderDragState.active = nil }
+            let dragState = ChainReorderDragState.shared
+            guard dragState.active === session else { return }
+            dragState.active = nil
+            dragState.draggingChainID = nil
         }
 
     }
@@ -285,7 +374,7 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
     @Binding var isDropTarget: Bool
 
     func makeNSView(context: Context) -> DropReceiver { DropReceiver(self) }
-    func updateNSView(_ view: DropReceiver, context: Context) { view.owner = self }
+    func updateNSView(_ view: DropReceiver, context: Context) { view.updateOwner(self) }
 
     final class DropReceiver: NSView {
         var owner: ChainReorderDropOverlay
@@ -305,12 +394,38 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
             self.owner = owner
             super.init(frame: .zero)
             registerForDraggedTypes([ChainReorderPayload.pasteboardType])
+            ChainReorderDragState.shared.registerCardView(self, for: owner.chain.id)
         }
 
         required init?(coder: NSCoder) { nil }
 
+        func updateOwner(_ owner: ChainReorderDropOverlay) {
+            let dragState = ChainReorderDragState.shared
+            if self.owner.chain.id != owner.chain.id {
+                dragState.unregisterCardView(self, for: self.owner.chain.id)
+            }
+            self.owner = owner
+            if window != nil {
+                dragState.registerCardView(self, for: owner.chain.id)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                ChainReorderDragState.shared.registerCardView(self, for: owner.chain.id)
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil {
+                ChainReorderDragState.shared.unregisterCardView(self, for: owner.chain.id)
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
         override func hitTest(_ point: NSPoint) -> NSView? {
-            owner.engine.showMode || ChainReorderDragState.active == nil ? nil : super.hitTest(point)
+            owner.engine.showMode || ChainReorderDragState.shared.active == nil ? nil : super.hitTest(point)
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -357,7 +472,7 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
         }
 
         private func resolveSource(_ sender: NSDraggingInfo) -> Int32? {
-            guard !owner.engine.showMode, ChainReorderDragState.active != nil,
+            guard !owner.engine.showMode, ChainReorderDragState.shared.active != nil,
                   let data = sender.draggingPasteboard.data(forType: ChainReorderPayload.pasteboardType),
                   let payload = try? JSONDecoder().decode(ChainReorderPayload.self, from: data),
                   payload.sessionUUID == owner.engine.sessionUUID,

@@ -51,7 +51,7 @@
   - Honest CoreAudio Round-Trip Latency (`input_latency_samples + output_latency_samples + max_plugin_latency_samples` incl. `chain + bus` paths, zero buffer double-counting) + RT-safe 2s Peak-Hold DSP load in TopBar & latency/worker breakdown in `AudioDeviceView`.
   - CoreAudio Audio Workgroups (`AudioWorkgroupPool`, `juce::AudioWorkgroup` + per-worker `WorkgroupToken`, lock-free Darwin `os_sync_wake_by_address`, late-worker-immune `kClosedBit` batch protocol, 2-phase race-free `Chain::render` -> deterministic `sumToOutputs`, `Multicore DSP` toggle persisted in `UserDefaults`).
   - Dedicated C++ RT stress & soak suite (`Tests/StressTests.cpp` / `StageInsertStressTests`: DSP-thread zero-alloc verifier, serial vs multicore bit-exact equivalence, 2,000-block concurrent RCU chaos soak, per-slot NaN isolation, `CoreAudioMonitor` reconnect backoff, concurrent `configureWorkgroup` safety). All Critical/Major blind-review findings fixed and verified.
-- [ ] **UX Backlog (deferred from Polish Stage 1):**
-  - Full-size semi-transparent channel drag ghost (1:1 live snapshot of the actual strip/row anchored at cursor grab point, ~75–80% opacity, replacing the compact stylized ghost).
-  - Unified single `Audio Device` picker by default (sets both Input & Output on duplex interfaces to avoid CoreAudio aggregate drift/latency), with opt-in `Separate Input / Output` toggle for split setups (e.g. MacBook built-in mic/speakers or PFL-to-headphones).
+- [x] **UX Backlog (completed post-Stage 2):**
+  - Full-size semi-transparent channel drag ghost (1:1 live AppKit `cacheDisplay` snapshot of the visible strip/row anchored at exact cursor grab point, 78% opacity, 1pt blue border, with source card dimmed to 35% during drag and stylized fallback).
+  - Unified single `Audio Device` picker by default (duplex devices with `in/out` channel counts + `System Default`, `Split (Custom)` + `IN/OUT` summary when active setup is split without breaking split I/O on rate/buffer Apply), with opt-in `Separate Input / Output` toggle.
 - *Explicitly deferred/skipped by user:* MIDI Snapshot/Bypass control.

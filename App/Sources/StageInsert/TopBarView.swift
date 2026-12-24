@@ -391,8 +391,13 @@ struct ProFlatSlider: View {
 }
 
 private struct AudioDeviceView: View {
+    private enum UnifiedDeviceChoice: Hashable {
+        case systemDefault, device(String), split
+    }
+
     @ObservedObject var engine: EngineController
     @Environment(\.dismiss) private var dismiss
+    @State private var separateIO = false
     @State private var input: String?
     @State private var output: String?
     @State private var rate: Double = 0
@@ -413,16 +418,21 @@ private struct AudioDeviceView: View {
                     .foregroundStyle(Desk.amber)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Picker("Input", selection: $input) {
-                Text("System Default").tag(nil as String?)
-                Text("Disabled").tag(Optional(""))
-                ForEach(engine.devices.filter { $0.inputs > 0 }) { Text($0.name).tag(Optional($0.name)) }
+            if separateIO {
+                Picker("Input", selection: $input) {
+                    Text("System Default").tag(nil as String?)
+                    Text("Disabled").tag(Optional(""))
+                    ForEach(engine.devices.filter { $0.inputs > 0 }) { Text($0.name).tag(Optional($0.name)) }
+                }
+                Picker("Output", selection: $output) {
+                    Text("System Default").tag(nil as String?)
+                    Text("Disabled").tag(Optional(""))
+                    ForEach(engine.devices.filter { $0.outputs > 0 }) { Text($0.name).tag(Optional($0.name)) }
+                }
+            } else {
+                unifiedDevicePicker
             }
-            Picker("Output", selection: $output) {
-                Text("System Default").tag(nil as String?)
-                Text("Disabled").tag(Optional(""))
-                ForEach(engine.devices.filter { $0.outputs > 0 }) { Text($0.name).tag(Optional($0.name)) }
-            }
+            Toggle("Separate Input / Output", isOn: $separateIO)
             Picker("Sample Rate", selection: $rate) {
                 Text("Device Default").tag(0.0)
                 ForEach(rates, id: \.self) {
@@ -451,7 +461,7 @@ private struct AudioDeviceView: View {
                     if engine.selectDevice(input: input, output: output, rate: rate, buffer: buffer) { dismiss() }
                 }
                 .buttonStyle(DeskButton(signal: Desk.blue))
-                .disabled(input == "" && output == "")
+                .disabled(engine.showMode || (input == "" && output == ""))
             }
         }
         .font(.system(size: 12).monospacedDigit())
@@ -459,9 +469,12 @@ private struct AudioDeviceView: View {
         .frame(width: 350)
         .background(Desk.surface)
         .onAppear {
-            if engine.audio.is_running {
+            separateIO = false
+            if engine.audio.is_running || engine.audio.device_disconnected {
                 input = engine.inputDevice
                 output = engine.outputDevice
+            }
+            if engine.audio.is_running {
                 rate = engine.audio.sample_rate
                 buffer = engine.audio.buffer_size
             }
@@ -469,6 +482,66 @@ private struct AudioDeviceView: View {
         }
         .onChange(of: input) { refreshCapabilities() }
         .onChange(of: output) { refreshCapabilities() }
+    }
+
+    private var duplexDevices: [AudioDevice] {
+        engine.devices.filter { $0.inputs > 0 && $0.outputs > 0 }
+    }
+
+    private var unifiedDeviceChoice: UnifiedDeviceChoice {
+        get {
+            if input == nil && output == nil { return .systemDefault }
+            if input == output, let name = input, duplexDevices.contains(where: { $0.name == name }) {
+                return .device(name)
+            }
+            return .split
+        }
+        nonmutating set {
+            switch newValue {
+            case .systemDefault:
+                input = nil
+                output = nil
+            case .device(let name):
+                input = name
+                output = name
+            case .split:
+                break
+            }
+        }
+    }
+
+    private var unifiedDevicePicker: some View {
+        let isSplit = unifiedDeviceChoice == .split
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Audio Device", selection: Binding(
+                get: { unifiedDeviceChoice },
+                set: { unifiedDeviceChoice = $0 }
+            )) {
+                if isSplit {
+                    Text("Split (Custom)").tag(UnifiedDeviceChoice.split)
+                }
+                Text("System Default").tag(UnifiedDeviceChoice.systemDefault)
+                ForEach(duplexDevices) { device in
+                    Text("\(device.name) (\(device.inputs) in / \(device.outputs) out)")
+                        .monospacedDigit()
+                        .tag(UnifiedDeviceChoice.device(device.name))
+                }
+            }
+            if isSplit {
+                let summary = "IN: \(deviceLabel(input)) · OUT: \(deviceLabel(output))"
+                Text(summary)
+                    .font(Desk.label.monospacedDigit())
+                    .foregroundStyle(Desk.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(summary)
+            }
+        }
+    }
+
+    private func deviceLabel(_ name: String?) -> String {
+        guard let name else { return "System Default" }
+        return name.isEmpty ? "Disabled" : name
     }
 
     private var multicoreStatus: String {

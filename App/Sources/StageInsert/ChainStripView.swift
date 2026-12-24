@@ -4,6 +4,7 @@ import SwiftUI
 
 struct ChainStripView: View {
     @ObservedObject var chain: Chain
+    @ObservedObject private var dragState = ChainReorderDragState.shared
     let position: Int
     let engine: EngineController
     let isSelected: Bool
@@ -155,6 +156,8 @@ struct ChainStripView: View {
         .overlay {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal, isDropTarget: $reorderDropTarget)
         }
+        .opacity(dragState.draggingChainID == chain.id ? 0.35 : 1)
+        .animation(.easeOut(duration: 0.12), value: dragState.draggingChainID == chain.id)
         .animation(.easeOut(duration: 0.14), value: isSelected)
     }
 }
