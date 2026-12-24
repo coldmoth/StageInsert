@@ -8,6 +8,14 @@ struct PluginPickerSheet: View {
     @State private var search = ""
     @State private var format = "All"
     @State private var selection: Plugin.ID?
+    @State private var selectedTab: Tab = .plugins
+
+    private enum Tab {
+        case plugins
+        case loadLog
+    }
+
+    private var showsLoadLog: Bool { address == nil && selectedTab == .loadLog }
 
     private var formatFiltered: [Plugin] {
         format == "All" ? engine.plugins : engine.plugins.filter { $0.format == format }
@@ -44,92 +52,32 @@ struct PluginPickerSheet: View {
                 Text(address != nil ? "Add Plugin" : "Plugins & Scanner")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text(countSummary)
-                    .font(Desk.number.monospacedDigit())
-                    .foregroundStyle(Desk.secondary)
-            }
-            HStack {
-                TextField("Search plugins (typo-tolerant)…", text: $search)
-                    .focused($searchFocused)
-                    .onSubmit { if address != nil { addSelection() } }
-                Picker("Format", selection: $format) {
-                    ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
-                }
-                .labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-            Table(matches, selection: $selection) {
-                TableColumn("Plugin") { (plugin: Plugin) in
-                    cell(plugin.name, plugin: plugin)
-                }
-                TableColumn("Manufacturer") { (plugin: Plugin) in
-                    cell(plugin.manufacturer, plugin: plugin)
-                }
-                TableColumn("Format") { (plugin: Plugin) in
-                    cell(plugin.format, plugin: plugin)
-                }
-                .width(62)
-            }
-            .scrollContentBackground(.hidden)
-            .background(Desk.canvas)
-            .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
-            .overlay {
-                if matches.isEmpty {
-                    Text(engine.scanning ? "Scanning plugins…" : "No matching plugins")
+                if !showsLoadLog {
+                    Text(countSummary)
+                        .font(Desk.number.monospacedDigit())
                         .foregroundStyle(Desk.secondary)
-                        .allowsHitTesting(false)
+                }
+                if address == nil {
+                    Picker("View", selection: $selectedTab) {
+                        Text("Plugins").tag(Tab.plugins)
+                        Text(engine.loadDiagnostics.isEmpty ? "Load Log" : "Load Log (\(engine.loadDiagnostics.count))")
+                            .monospacedDigit()
+                            .tag(Tab.loadLog)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+                if showsLoadLog {
+                    Button("Close") { dismiss() }
+                        .buttonStyle(DeskButton())
+                        .keyboardShortcut(.cancelAction)
                 }
             }
-            if engine.scanning {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        ProgressView(value: Double(engine.scanCompleted), total: Double(max(1, engine.scanTotal)))
-                            .progressViewStyle(.linear)
-                            .tint(Desk.blue)
-                        Text("\(engine.scanCompleted)/\(engine.scanTotal)")
-                            .font(Desk.number.monospacedDigit())
-                            .foregroundStyle(Desk.text)
-                            .fixedSize()
-                    }
-                    if !engine.scanCurrentItem.isEmpty {
-                        Text(engine.scanCurrentItem)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Desk.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-            }
-            HStack(spacing: 6) {
-                if engine.scanning {
-                    Button("Stop Scan") { engine.stopScan() }
-                        .buttonStyle(DeskButton(signal: Desk.red))
-                        .help("Stop scanning now — already scanned plugins are kept")
-                } else {
-                    Button("Scan New") { engine.scan(rescanAll: false) }
-                        .buttonStyle(DeskButton())
-                        .help("Resume / scan only new plugins not yet cached")
-                    Button("Full Rescan") { engine.scan(rescanAll: true) }
-                        .buttonStyle(DeskButton())
-                        .help("Clear blacklist and rescan all AU and VST3 plugins from scratch")
-                    if !engine.scanStatus.isEmpty {
-                        Text(engine.scanStatus)
-                            .font(Desk.number.monospacedDigit())
-                            .foregroundStyle(Desk.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-                Spacer()
-                Button(engine.scanning ? "Hide" : "Close") { dismiss() }
-                    .buttonStyle(DeskButton())
-                    .keyboardShortcut(.cancelAction)
-                    .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close window")
-                if address != nil {
-                    Button("Add") { addSelection() }
-                        .buttonStyle(DeskButton(signal: Desk.blue))
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!matches.contains { $0.id == selection })
-                }
+            if showsLoadLog {
+                PluginLoadDiagnosticsView(engine: engine)
+            } else {
+                pluginContent
             }
         }
         .font(.system(size: 12).monospacedDigit())
@@ -138,11 +86,101 @@ struct PluginPickerSheet: View {
         .frame(width: 640, height: 460)
         .background(Desk.surface)
         .defaultFocus($searchFocused, true)
-        .onAppear(perform: selectFirstMatchIfNeeded)
+        .onAppear {
+            if address == nil { engine.refreshLoadDiagnostics() }
+            selectFirstMatchIfNeeded()
+        }
         .onChange(of: search) { selectFirstMatchIfNeeded() }
         .onChange(of: format) { selectFirstMatchIfNeeded() }
         .onChange(of: engine.plugins.count) { selectFirstMatchIfNeeded() }
         .engineAlert(engine)
+    }
+
+    @ViewBuilder
+    private var pluginContent: some View {
+        HStack {
+            TextField("Search plugins (typo-tolerant)…", text: $search)
+                .focused($searchFocused)
+                .onSubmit { if address != nil { addSelection() } }
+            Picker("Format", selection: $format) {
+                ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
+        Table(matches, selection: $selection) {
+            TableColumn("Plugin") { (plugin: Plugin) in
+                cell(plugin.name, plugin: plugin)
+            }
+            TableColumn("Manufacturer") { (plugin: Plugin) in
+                cell(plugin.manufacturer, plugin: plugin)
+            }
+            TableColumn("Format") { (plugin: Plugin) in
+                cell(plugin.format, plugin: plugin)
+            }
+            .width(62)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Desk.canvas)
+        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+        .overlay {
+            if matches.isEmpty {
+                Text(engine.scanning ? "Scanning plugins…" : "No matching plugins")
+                    .foregroundStyle(Desk.secondary)
+                    .allowsHitTesting(false)
+            }
+        }
+        if engine.scanning {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    ProgressView(value: Double(engine.scanCompleted), total: Double(max(1, engine.scanTotal)))
+                        .progressViewStyle(.linear)
+                        .tint(Desk.blue)
+                    Text("\(engine.scanCompleted)/\(engine.scanTotal)")
+                        .font(Desk.number.monospacedDigit())
+                        .foregroundStyle(Desk.text)
+                        .fixedSize()
+                }
+                if !engine.scanCurrentItem.isEmpty {
+                    Text(engine.scanCurrentItem)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Desk.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+        HStack(spacing: 6) {
+            if engine.scanning {
+                Button("Stop Scan") { engine.stopScan() }
+                    .buttonStyle(DeskButton(signal: Desk.red))
+                    .help("Stop scanning now — already scanned plugins are kept")
+            } else {
+                Button("Scan New") { engine.scan(rescanAll: false) }
+                    .buttonStyle(DeskButton())
+                    .help("Resume / scan only new plugins not yet cached")
+                Button("Full Rescan") { engine.scan(rescanAll: true) }
+                    .buttonStyle(DeskButton())
+                    .help("Clear blacklist and rescan all AU and VST3 plugins from scratch")
+                if !engine.scanStatus.isEmpty {
+                    Text(engine.scanStatus)
+                        .font(Desk.number.monospacedDigit())
+                        .foregroundStyle(Desk.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer()
+            Button(engine.scanning ? "Hide" : "Close") { dismiss() }
+                .buttonStyle(DeskButton())
+                .keyboardShortcut(.cancelAction)
+                .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close window")
+            if address != nil {
+                Button("Add") { addSelection() }
+                    .buttonStyle(DeskButton(signal: Desk.blue))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!matches.contains { $0.id == selection })
+            }
+        }
     }
 
     private func cell(_ text: String, plugin: Plugin) -> some View {

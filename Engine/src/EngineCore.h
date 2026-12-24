@@ -10,6 +10,7 @@
 #include <thread>
 #include <utility>
 #include "PluginHost.h"
+#include "PluginLoadDiagnostics.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
 namespace si
@@ -43,6 +44,9 @@ public:
     bool loadPlugin(int32_t id, int index, const char* identifier, juce::String& error);
     using LoadPluginCallback = std::function<void(int32_t, int32_t, int32_t, const juce::String&)>;
     bool loadPluginAsync(int32_t id, int index, const char* identifier, LoadPluginCallback callback);
+    bool cancelPluginLoad(int32_t id, int index);
+    bool openSlotEditor(int32_t id, int index, void* parent, int32_t& width, int32_t& height);
+    PluginLoadDiagnostics loadDiagnostics;
     bool injectPlugin(int32_t id, int index, std::unique_ptr<juce::AudioProcessor>,
                       juce::String& error, juce::String format = {}, juce::String identifier = {});
     // Offline tests supply separate input and output buffers with no running device.
@@ -66,7 +70,33 @@ public:
 private:
     bool anyParamLinkActive() const;
     void resetParamLinks();
+    struct LoadOutcome
+    {
+        std::shared_ptr<Slot> slot;
+        juce::String error;
+        SILoadPhase phase = SI_LOAD_PHASE_FAILED;
+    };
+
+    struct AsyncLoad
+    {
+        PluginLoadDiagnostics::Handle request;
+        std::optional<juce::PluginDescription> description;
+        juce::String identifier;
+        LoadPluginCallback callback;
+        int32_t chain;
+        int index;
+        uint64_t expectedInstanceId;
+        double rate;
+        int size;
+        int width;
+    };
+
     void runPluginLoader();
+    LoadOutcome createLoadSlot(const PluginLoadDiagnostics::Handle&, const std::optional<juce::PluginDescription>&,
+                               const juce::String& identifier, int width, double rate, int size);
+    void completeAsyncLoad(const AsyncLoad&, LoadOutcome, bool createOnMessageThread);
+    void postAsyncLoad(std::shared_ptr<AsyncLoad>, LoadOutcome);
+    bool validateAsyncSlot(const AsyncLoad&, juce::String& error) const;
     void publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot);
     int cloneSlot(const Slot&, std::shared_ptr<Slot>&);
     int cloneSlots(const Chain&, Chain&);
@@ -105,7 +135,7 @@ private:
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::mutex loaderMutex;
     std::condition_variable loaderReady;
-    std::deque<std::function<void()>> loaderJobs;
+    std::deque<std::shared_ptr<AsyncLoad>> loaderJobs;
     bool stopping = false;
     juce::WaitableEvent loaderExited;
     std::thread loader;

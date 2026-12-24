@@ -557,6 +557,27 @@ void appleAU()
     if (!loaded)
         throw std::runtime_error("Could not instantiate an Apple AU effect: " + error.toStdString());
 
+    SIPluginLoadDiagnostic completed{};
+    require(core.loadDiagnostics.get(0, completed) && completed.request_id > 0
+            && completed.chain_id == id && completed.slot_index == 0
+            && completed.phase == SI_LOAD_PHASE_COMPLETED && completed.result == 0
+            && juce::String(completed.format) == "AudioUnit" && completed.plugin_name[0] != '\0'
+            && completed.on_main_thread && completed.error_message[0] == '\0',
+            "Sync AudioUnit load records metadata and completion");
+    require(completed.queue_ms >= 0 && completed.create_ms >= 0 && completed.prepare_ms >= 0
+            && completed.publish_ms >= 0 && completed.editor_ms == 0
+            && completed.total_ms >= completed.queue_ms + completed.create_ms
+                                     + completed.prepare_ms + completed.publish_ms,
+            "Load phase durations fit within elapsed time");
+
+    require(!core.loadPlugin(id, 1, "unknown", error), "Reject unknown sync plugin");
+    SIPluginLoadDiagnostic failed{};
+    require(core.loadDiagnostics.get(0, failed) && failed.request_id > completed.request_id
+            && failed.phase == SI_LOAD_PHASE_FAILED && failed.result == -1
+            && juce::String(failed.plugin_identifier) == "unknown"
+            && juce::String(failed.error_message) == "Unknown plugin identifier.",
+            "Unknown sync plugin records a failure");
+
     require(core.copySlot(id, 0, id, 1, false) == 0
             && core.findSlot(id, 0)->pluginIdentifier == core.findSlot(id, 1)->pluginIdentifier
             && core.findSlot(id, 0)->instanceID != core.findSlot(id, 1)->instanceID, "Apple AU clone");
@@ -587,7 +608,7 @@ void asyncAppleAU()
         int32_t chain = -1, slot = -1, result = -1;
         juce::String error;
     };
-    Completion success, removed, unknown, cancelled;
+    Completion success, removed, unknown, cancelled, shutdown;
     const auto callback = [](void* context, int32_t chain, int32_t slot, int32_t result, const char* error)
     {
         auto& completion = *static_cast<Completion*>(context);
@@ -647,13 +668,44 @@ void asyncAppleAU()
         }
     }
     require(audible, "Async AudioUnit must pass audio");
-    require(si_engine_load_plugin_async(engine.get(), id, 1, identifier.toRawUTF8(), callback, &cancelled),
+    require(!si_engine_cancel_plugin_load(engine.get(), id, 0), "Cannot cancel an idle slot");
+    SIPluginLoadDiagnostic active{};
+    require(si_engine_load_plugin_async(engine.get(), id, 0, identifier.toRawUTF8(), callback, &cancelled)
+            && si_engine_get_slot_load_status(engine.get(), id, 0, &active)
+            && active.request_id > 0 && active.phase >= SI_LOAD_PHASE_QUEUED
+            && active.phase <= SI_LOAD_PHASE_PREPARING && active.total_ms >= 0,
+            "Query a pending AudioUnit load");
+    const auto previousInstance = si_engine_get_slot_instance_id(engine.get(), id, 0);
+    require(si_engine_get_load_diagnostic_count(engine.get()) == 3, "Record all finished async loads");
+    si_engine_clear_load_diagnostics(engine.get());
+    require(si_engine_get_load_diagnostic_count(engine.get()) == 0
+            && !si_engine_get_load_diagnostic(engine.get(), 0, &active)
+            && si_engine_get_slot_load_status(engine.get(), id, 0, &active),
+            "Clear history while preserving pending loads");
+
+    require(si_engine_cancel_plugin_load(engine.get(), id, 0) && cancelled.calls == 0,
+            "Accept cancellation and defer its callback");
+    const auto cancelDeadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+    while (!cancelled.calls && juce::Time::getMillisecondCounterHiRes() < cancelDeadline)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    require(cancelled.calls == 1 && cancelled.onMainThread && cancelled.chain == id && cancelled.slot == 0
+            && cancelled.result == -2 && cancelled.error == "Plugin load cancelled."
+            && previousInstance == si_engine_get_slot_instance_id(engine.get(), id, 0),
+            "Cancelled AudioUnit preserves the slot and completes on the message thread");
+    SIPluginLoadDiagnostic record{};
+    require(!si_engine_get_slot_load_status(engine.get(), id, 0, &record)
+            && si_engine_get_load_diagnostic(engine.get(), 0, &record)
+            && record.request_id == active.request_id && record.phase == SI_LOAD_PHASE_CANCELLED
+            && record.result == -2 && juce::String(record.error_message) == cancelled.error,
+            "Cancellation moves the active request into history");
+
+    require(si_engine_load_plugin_async(engine.get(), id, 1, identifier.toRawUTF8(), callback, &shutdown),
             "Accept AudioUnit load before shutdown");
-    require(si_engine_load_plugin_async(engine.get(), id, 1, "unknown", callback, &cancelled),
+    require(si_engine_load_plugin_async(engine.get(), id, 1, "unknown", callback, &shutdown),
             "Post a completion before shutdown");
     engine.reset();
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
-    require(cancelled.calls == 0, "Engine destruction suppresses pending completions");
+    require(shutdown.calls == 0, "Engine destruction suppresses pending completions");
 }
 
 void moveSlots()

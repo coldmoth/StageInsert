@@ -119,10 +119,47 @@ int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_i
    The error string is valid only for the duration of the callback. */
 typedef void (*SILoadPluginCallback)(void* context, int32_t chain_id, int32_t slot_index,
                                      int32_t result, const char* error_message);
-/* Returns true when accepted. Completion is delivered once unless the engine is destroyed first.
+/* Returns true when accepted. Completion is delivered once while the engine and message queue are available.
    Unknown plugins report an asynchronous error. Invalid arguments return false without a callback. */
 bool si_engine_load_plugin_async(SIEngine* engine, int32_t chain_id, int32_t slot_index,
                                  const char* plugin_identifier, SILoadPluginCallback callback, void* context);
+typedef enum SILoadPhase {
+    SI_LOAD_PHASE_IDLE = 0,
+    SI_LOAD_PHASE_QUEUED = 1,
+    SI_LOAD_PHASE_CREATING = 2,
+    SI_LOAD_PHASE_PREPARING = 3,
+    SI_LOAD_PHASE_PUBLISHING = 4,
+    SI_LOAD_PHASE_OPENING_EDITOR = 5,
+    SI_LOAD_PHASE_COMPLETED = 6,
+    SI_LOAD_PHASE_FAILED = 7,
+    SI_LOAD_PHASE_CANCELLED = 8,
+    SI_LOAD_PHASE_TIMED_OUT = 9
+} SILoadPhase;
+
+typedef struct SIPluginLoadDiagnostic {
+    uint64_t request_id;
+    int32_t chain_id;
+    int32_t slot_index;
+    char plugin_name[128];
+    char plugin_identifier[256];
+    char format[16];
+    int32_t phase;
+    int32_t result;
+    int32_t queue_ms, create_ms, prepare_ms, publish_ms, editor_ms, total_ms;
+    bool on_main_thread;
+    char error_message[256];
+} SIPluginLoadDiagnostic;
+
+/* Requests cancellation before publication. Async cancellation completes with result -2. */
+bool si_engine_cancel_plugin_load(SIEngine* engine, int32_t chain_id, int32_t slot_index);
+/* Returns the newest active request for the slot. */
+bool si_engine_get_slot_load_status(SIEngine* engine, int32_t chain_id, int32_t slot_index,
+                                    SIPluginLoadDiagnostic* out_diag);
+/* History is indexed newest first. Clearing history leaves active requests intact. */
+int32_t si_engine_get_load_diagnostic_count(SIEngine* engine);
+bool si_engine_get_load_diagnostic(SIEngine* engine, int32_t index, SIPluginLoadDiagnostic* out_diag);
+void si_engine_clear_load_diagnostics(SIEngine* engine);
+
 bool si_engine_move_slot(SIEngine* engine, int32_t from_chain_id, int32_t from_slot_index, int32_t to_chain_id, int32_t to_slot_index);
 bool si_engine_unload_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index);
 bool si_engine_set_slot_bypass(SIEngine* engine, int32_t chain_id, int32_t slot_index, bool bypassed);

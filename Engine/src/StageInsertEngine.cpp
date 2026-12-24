@@ -5,7 +5,7 @@
 
 namespace
 {
-template <int Error = 0, typename Operation>
+template <int Error = 0, bool LockControl = true, typename Operation>
 auto withEngine(SIEngine* engine, Operation operation) noexcept
     -> std::invoke_result_t<Operation, si::EngineCore&>
 {
@@ -13,7 +13,11 @@ auto withEngine(SIEngine* engine, Operation operation) noexcept
     {
         if (engine)
         {
-            std::lock_guard lock(engine->core.controlMutex);
+            if constexpr (LockControl)
+            {
+                std::lock_guard lock(engine->core.controlMutex);
+                return operation(engine->core);
+            }
             return operation(engine->core);
         }
     }
@@ -258,6 +262,31 @@ bool si_engine_load_plugin_async(SIEngine* engine, int32_t id, int32_t index, co
     }
 }
 
+bool si_engine_cancel_plugin_load(SIEngine* engine, int32_t id, int32_t index)
+{
+    return withEngine<0, false>(engine, [&](auto& core) { return core.cancelPluginLoad(id, index); });
+}
+
+bool si_engine_get_slot_load_status(SIEngine* engine, int32_t id, int32_t index, SIPluginLoadDiagnostic* out)
+{
+    return out && withEngine<0, false>(engine, [&](auto& core) { return core.loadDiagnostics.status(id, index, *out); });
+}
+
+int32_t si_engine_get_load_diagnostic_count(SIEngine* engine)
+{
+    return withEngine<0, false>(engine, [](auto& core) { return core.loadDiagnostics.size(); });
+}
+
+bool si_engine_get_load_diagnostic(SIEngine* engine, int32_t index, SIPluginLoadDiagnostic* out)
+{
+    return out && withEngine<0, false>(engine, [&](auto& core) { return core.loadDiagnostics.get(index, *out); });
+}
+
+void si_engine_clear_load_diagnostics(SIEngine* engine)
+{
+    withEngine<0, false>(engine, [](auto& core) { core.loadDiagnostics.clear(); });
+}
+
 bool si_engine_unload_plugin(SIEngine* engine, int32_t id, int32_t index)
 {
     return withEngine(engine, [&](auto& core) { return core.unloadPlugin(id, index); });
@@ -343,21 +372,7 @@ bool si_engine_open_slot_editor(SIEngine* engine, int32_t id, int32_t index, voi
 {
     return isMessageThread() && parent && width && height && withEngine(engine, [&](auto& core)
     {
-        auto* slot = core.findSlot(id, index);
-        if (!slot || !slot->hasEditor)
-            return false;
-        if (!slot->editor)
-            slot->editor.reset(slot->processor->createEditorAndMakeActive());
-        if (!slot->editor)
-            return false;
-        slot->session.reset();
-        slot->editor->removeFromDesktop();
-        slot->session = std::make_unique<si::EditorSession>(*slot->editor, slot->instanceID, core.editorCallback);
-        slot->editor->addToDesktop(0, parent);
-        slot->editor->setVisible(true);
-        *width = slot->editor->getWidth();
-        *height = slot->editor->getHeight();
-        return true;
+        return core.openSlotEditor(id, index, parent, *width, *height);
     });
 }
 

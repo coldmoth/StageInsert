@@ -79,18 +79,45 @@ struct PluginSlotView: View {
     }
 
     private func loadingIndicator(_ name: String) -> some View {
+        let load = engine.activeSlotLoads[address]
+        let pluginName = load?.pluginName ?? name
+        let elapsedMs = load?.elapsedMs ?? 0
+        let elapsed = String(format: "%.1fs", Double(elapsedMs) / 1000)
+        let phase = load?.phase ?? .queued
+        let tooltip = "Loading \(pluginName) (\(phase.label) · \(elapsed))"
         let layout = list ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 5))
         return layout {
             ProgressView().controlSize(.mini)
-            Text(name)
+            Text(pluginName)
                 .foregroundStyle(Desk.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            if elapsedMs >= 1000 {
+                Text(elapsed)
+                    .font(Desk.number.monospacedDigit())
+                    .foregroundStyle(elapsedMs >= 10_000 ? Desk.red : elapsedMs >= 3000 ? Desk.amber : Desk.secondary)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 4)
-        .help("Loading \(name)…")
+        .padding(.top, list ? 16 : 0)
+        .padding(.trailing, list ? 0 : 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .help(tooltip)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Loading \(name)…")
+        .accessibilityLabel(tooltip)
+        .overlay(alignment: list ? .topTrailing : .trailing) {
+            Button { engine.cancelPluginLoad(at: address) } label: {
+                Text("×")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Desk.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cancel plugin load")
+            .help("Cancel plugin load")
+        }
     }
 
     private func previewBackdrop(_ frame: CGImage, slot: Slot) -> some View {

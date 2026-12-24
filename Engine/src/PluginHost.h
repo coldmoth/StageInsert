@@ -1,11 +1,16 @@
 #pragma once
 
+#include <atomic>
+
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <optional>
 
 namespace si
 {
 class DirectAudioUnitFormat;
+
+// Host-side cleanup must survive a stopped JUCE message queue.
+void disposeOnMessageThread(std::function<void()> cleanup);
 
 class PluginHost
 {
@@ -24,8 +29,11 @@ public:
     juce::Array<juce::PluginDescription> descriptions() const { return known.getTypes(); }
     std::optional<juce::PluginDescription> findDescription(const juce::String& identifier) const;
     std::unique_ptr<juce::AudioPluginInstance> create(const juce::String&, double, int, juce::String& error);
+    std::unique_ptr<juce::AudioPluginInstance> create(const juce::PluginDescription&, double, int, juce::String& error);
     std::unique_ptr<juce::AudioPluginInstance> createDirectAU(const juce::PluginDescription&, double, int,
-                                                            juce::String& error) const;
+                                                            juce::String& error, int timeoutMs = 30000,
+                                                            const std::atomic<bool>* cancelFlag = nullptr,
+                                                            bool* timedOut = nullptr, bool* cancelled = nullptr) const;
 
 private:
     int scanFormats(bool includeAU, bool includeVST3, bool appleOnly);

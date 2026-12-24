@@ -3,13 +3,13 @@ import Combine
 import CStageInsertEngine
 import Darwin
 
-private func cString<T>(_ value: T) -> String {
+func cString<T>(_ value: T) -> String {
     withUnsafeBytes(of: value) { bytes in
         String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
     }
 }
 
-private func formatName(_ name: String) -> String {
+func formatName(_ name: String) -> String {
     name == "AudioUnit" ? "AU" : name
 }
 
@@ -147,6 +147,8 @@ final class EngineController: ObservableObject {
     @Published private(set) var blacklistedCount: Int32 = 0
     @Published private(set) var openEditors: Set<SlotAddress> = []
     @Published private(set) var loadingSlots: [SlotAddress: String] = [:]
+    @Published var activeSlotLoads: [SlotAddress: ActiveSlotLoad] = [:]
+    @Published var loadDiagnostics: [PluginLoadDiagnostic] = []
     private var activeLoadTokens: [SlotAddress: UUID] = [:]
     private var pendingLoadContexts: [UUID: UnsafeMutableRawPointer] = [:]
     @Published var sessionURL: URL?
@@ -214,6 +216,7 @@ final class EngineController: ObservableObject {
         windows.closeAll()
         activeLoadTokens.removeAll()
         loadingSlots.removeAll()
+        activeSlotLoads.removeAll()
         if let handle { si_engine_destroy(handle) }
         handle = nil
         // The engine suppresses pending callbacks when it is destroyed.
@@ -225,6 +228,7 @@ final class EngineController: ObservableObject {
 
     private func poll() {
         guard let handle else { return }
+        pollActiveSlotLoads()
         if anyParamLinkActive { si_engine_pump_link_events(handle) }
         var status = SIAudioStatus()
         if si_engine_get_audio_status(handle, &status) { audio = status }
@@ -361,6 +365,7 @@ final class EngineController: ObservableObject {
         }
         activeLoadTokens.removeAll()
         loadingSlots.removeAll()
+        activeSlotLoads.removeAll()
         windows.closeAll()
         for chain in chains {
             chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
@@ -430,6 +435,7 @@ final class EngineController: ObservableObject {
         guard si_engine_remove_chain(handle, chain.id) else { error = "Could not delete the chain."; return }
         activeLoadTokens = activeLoadTokens.filter { $0.key.chain != chain.id }
         loadingSlots = loadingSlots.filter { $0.key.chain != chain.id }
+        activeSlotLoads = activeSlotLoads.filter { $0.key.chain != chain.id }
         graphRevision &+= 1
         chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
@@ -622,6 +628,7 @@ final class EngineController: ObservableObject {
         let old = chain.slots[Int(address.index)]
         if old != nil { windows.close(address) }
         let result = si_engine_load_plugin(handle, address.chain, address.index, plugin.id, &message, Int32(message.count))
+        defer { refreshLoadDiagnostics() }
         guard result == 0 else {
             error = message[0] == 0 ? "Could not load \(plugin.name)." : String(cString: message)
             return false
@@ -661,7 +668,8 @@ final class EngineController: ObservableObject {
             pendingLoadContexts.removeValue(forKey: box.token)
             Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
             activeLoadTokens.removeValue(forKey: address)
-            loadingSlots.removeValue(forKey: address)
+            clearLoadingSlot(address)
+            refreshLoadDiagnostics()
             error = "Could not start loading \(plugin.name)."
             return
         }
@@ -669,10 +677,12 @@ final class EngineController: ObservableObject {
 
     private func finishAsyncLoad(_ box: AsyncLoadBox, result: Int32, errorMessage: String) {
         pendingLoadContexts.removeValue(forKey: box.token)
+        defer { refreshLoadDiagnostics() }
         guard activeLoadTokens[box.address] == box.token else { return }
         activeLoadTokens.removeValue(forKey: box.address)
-        loadingSlots.removeValue(forKey: box.address)
+        clearLoadingSlot(box.address)
 
+        guard result != -2 else { return }
         guard result == 0 else {
             error = errorMessage.isEmpty ? "Could not load \(box.pluginName)." : errorMessage
             return
@@ -694,7 +704,18 @@ final class EngineController: ObservableObject {
                 }
             }
         }
-        if box.openEditor { openEditorIfAvailable(box.address) }
+        if box.openEditor, let instanceID = chain.slots[Int(box.address.index)]?.instanceID {
+            DispatchQueue.main.async { [weak self, weak chain] in
+                guard let self, let chain, self.chains.contains(where: { $0 === chain }),
+                      chain.slots[Int(box.address.index)]?.instanceID == instanceID else { return }
+                self.openEditorIfAvailable(box.address, in: chain)
+            }
+        }
+    }
+
+    func clearLoadingSlot(_ address: SlotAddress) {
+        if loadingSlots[address] != nil { loadingSlots.removeValue(forKey: address) }
+        if activeSlotLoads[address] != nil { activeSlotLoads.removeValue(forKey: address) }
     }
 
     func moveSlot(from: SlotAddress, to: SlotAddress) -> Bool {
@@ -786,6 +807,7 @@ final class EngineController: ObservableObject {
         guard loadingSlots[address] == nil, chain.slots.indices.contains(index),
               chain.slots[index]?.hasEditor == true else { return }
         if !windows.open(address, chain: chain) { error = "Could not open the plugin editor." }
+        refreshLoadDiagnostics()
     }
 
     func updateOpenEditors(_ addresses: Set<SlotAddress>) {

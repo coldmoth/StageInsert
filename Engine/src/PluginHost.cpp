@@ -1,13 +1,41 @@
 #include "PluginHost.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <dispatch/dispatch.h>
+#include <mutex>
+#include <thread>
+
+#include "PluginLoadDiagnostics.h"
 
 namespace si
 {
+void disposeOnMessageThread(std::function<void()> cleanup)
+{
+    const auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+    if (!manager || manager->isThisTheMessageThread())
+    {
+        cleanup();
+        return;
+    }
+
+    dispatch_async_f(dispatch_get_main_queue(), new std::function<void()>(std::move(cleanup)),
+                     [](void* context)
+                     {
+                         const std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(context));
+                         (*task)();
+                     });
+}
+
 #if JUCE_PLUGINHOST_AU
 class DirectAudioUnitFormat final : public juce::AudioUnitPluginFormat
 {
 public:
     std::unique_ptr<juce::AudioPluginInstance> createDirect(const juce::PluginDescription& description,
-                                                          double rate, int blockSize, juce::String& error)
+                                                          double rate, int blockSize, juce::String& error,
+                                                          int timeoutMs = 30000,
+                                                          const std::atomic<bool>* cancelFlag = nullptr,
+                                                          bool* timedOut = nullptr, bool* cancelled = nullptr)
     {
         // The AU override is private. A pointer to the protected base virtual
         // dispatches to it on this thread without JUCE's message-thread hop.
@@ -15,17 +43,106 @@ public:
         {
             using juce::AudioPluginFormat::createPluginInstance;
         };
-        juce::WaitableEvent finished;
-        std::unique_ptr<juce::AudioPluginInstance> plugin;
-        (this->*&FormatAccess::createPluginInstance)(description, rate, blockSize,
-            [&](std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& message)
+        struct State
+        {
+            std::mutex mutex;
+            juce::WaitableEvent done;
+            std::unique_ptr<juce::AudioPluginInstance> plugin;
+            juce::String error;
+            bool finished = false;
+            bool abandoned = false;
+        };
+
+        const auto configured = juce::SystemStats::getEnvironmentVariable("STAGEINSERT_PLUGIN_LOAD_TIMEOUT_MS", {});
+        const auto* setting = configured.toRawUTF8();
+        char* end = nullptr;
+        const auto value = std::strtol(setting, &end, 10);
+        if (end != setting && *end == '\0')
+            timeoutMs = static_cast<int>(std::clamp(value, 100L, 120000L));
+        timeoutMs = std::clamp(timeoutMs, 100, 120000);
+
+        const auto isCancelled = [cancelFlag] { return cancelFlag && cancelFlag->load(); };
+        if (isCancelled())
+        {
+            if (cancelled)
+                *cancelled = true;
+            error = pluginLoadCancelled;
+            return {};
+        }
+
+        auto state = std::make_shared<State>();
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        auto isolatedFormat = std::make_shared<DirectAudioUnitFormat>();
+        std::thread loader(
+            [isolatedFormat = std::move(isolatedFormat), description, rate, blockSize, state, deadline]()
             {
-                plugin = std::move(instance);
-                error = message;
-                finished.signal();
+                (isolatedFormat.get()->*&FormatAccess::createPluginInstance)(description, rate, blockSize,
+                    [state, deadline](std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& message)
+                    {
+                        {
+                            std::lock_guard lock(state->mutex);
+                            if (!state->abandoned && Clock::now() < deadline)
+                            {
+                                state->plugin = std::move(instance);
+                                state->error = message;
+                                state->finished = true;
+                                state->done.signal();
+                                return;
+                            }
+                        }
+
+                        if (instance)
+                            disposeOnMessageThread([late = std::shared_ptr(std::move(instance))]() mutable { late.reset(); });
+                    });
             });
-        finished.wait();
-        return plugin;
+
+        for (;;)
+        {
+            std::unique_ptr<juce::AudioPluginInstance> result;
+            bool done = false;
+            bool aborted = false;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->finished)
+                {
+                    error = state->error;
+                    result = std::move(state->plugin);
+                    done = true;
+                }
+                else
+                {
+                    const bool cancel = isCancelled();
+                    if (cancel || Clock::now() >= deadline)
+                    {
+                        state->abandoned = true;
+                        if (cancelled)
+                            *cancelled = cancel;
+                        if (timedOut)
+                            *timedOut = !cancel;
+                        error = cancel ? juce::String(pluginLoadCancelled)
+                                       : "Plugin load timed out after " + juce::String(timeoutMs) + " ms.";
+                        aborted = true;
+                    }
+                }
+            }
+
+            if (done)
+            {
+                if (loader.joinable())
+                    loader.join();
+                return result;
+            }
+            if (aborted)
+            {
+                if (loader.joinable())
+                    loader.detach();
+                return {};
+            }
+
+            const auto remaining = std::chrono::duration<double, std::milli>(deadline - Clock::now()).count();
+            state->done.wait(std::clamp(remaining, 0.0, 50.0));
+        }
     }
 };
 #endif
@@ -265,16 +382,36 @@ std::unique_ptr<juce::AudioPluginInstance> PluginHost::create(const juce::String
         error = "Unknown plugin identifier.";
         return {};
     }
-    return formats.createPluginInstance(*description, rate, blockSize, error);
+    return create(*description, rate, blockSize, error);
+}
+
+std::unique_ptr<juce::AudioPluginInstance> PluginHost::create(const juce::PluginDescription& description,
+                                                             double rate, int blockSize, juce::String& error)
+{
+    return formats.createPluginInstance(description, rate, blockSize, error);
 }
 
 std::unique_ptr<juce::AudioPluginInstance> PluginHost::createDirectAU(
     [[maybe_unused]] const juce::PluginDescription& description, [[maybe_unused]] double rate,
-    [[maybe_unused]] int blockSize, juce::String& error) const
+    [[maybe_unused]] int blockSize, juce::String& error, [[maybe_unused]] int timeoutMs,
+    [[maybe_unused]] const std::atomic<bool>* cancelFlag, bool* timedOut, bool* cancelled) const
 {
+    if (timedOut)
+        *timedOut = false;
+    if (cancelled)
+        *cancelled = false;
 #if JUCE_PLUGINHOST_AU
     if (directAUFormat)
-        return directAUFormat->createDirect(description, rate, blockSize, error);
+    {
+        const auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+        const auto& format = static_cast<const juce::AudioPluginFormat&>(*directAUFormat);
+        if (manager && manager->isThisTheMessageThread() && format.requiresUnblockedMessageThreadDuringCreation(description))
+        {
+            error = "This plug-in cannot be instantiated synchronously";
+            return {};
+        }
+        return directAUFormat->createDirect(description, rate, blockSize, error, timeoutMs, cancelFlag, timedOut, cancelled);
+    }
 #endif
     error = "AudioUnit hosting is unavailable.";
     return {};
