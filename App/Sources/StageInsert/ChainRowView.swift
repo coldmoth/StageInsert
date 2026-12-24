@@ -7,6 +7,8 @@ struct ChainRowView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
+    var isSearchDimmed = false
+    var isActiveSearchMatch = false
     let linkGroup: ChannelLinkGroup?
     let selectedCount: Int
     let loadingSlots: [SlotAddress: String]
@@ -101,9 +103,9 @@ struct ChainRowView: View {
                             .foregroundStyle(Desk.blue)
                     }
                     .allowsHitTesting(false)
-            } else if selected {
+            } else if isActiveSearchMatch || selected {
                 RoundedRectangle(cornerRadius: Desk.Radius.card)
-                    .strokeBorder(Desk.blue.opacity(0.8), lineWidth: 1.5)
+                    .strokeBorder(Desk.blue.opacity(isActiveSearchMatch ? 1 : 0.8), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
@@ -111,6 +113,7 @@ struct ChainRowView: View {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .vertical, isDropTarget: $reorderDropTarget)
         }
         .opacity(dragState.draggingChainID == chain.id ? 0.35 : 1)
+        .opacity(isSearchDimmed ? 0.42 : 1)
         .animation(.easeOut(duration: 0.12), value: dragState.draggingChainID == chain.id)
         .animation(.easeOut(duration: 0.14), value: isSelected)
     }

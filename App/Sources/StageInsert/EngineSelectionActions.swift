@@ -1,4 +1,5 @@
 import CStageInsertEngine
+import Foundation
 
 enum RoutingDirection {
     case input, output
@@ -11,6 +12,10 @@ extension EngineController {
 
     func toggleMuteSelected() {
         let targets = selectedChainsOrdered
+        guard !targets.isEmpty else { return }
+        rackUndo.endCoalescedMixerEdit(engine: self)
+        rackUndo.beginMixerEdit(title: "Mute Selection", chains: targets, engine: self)
+        defer { rackUndo.endCoalescedMixerEdit(engine: self) }
         let muted = targets.contains { !$0.muted }
         for chain in selectionControlTargets(targets.filter { $0.muted != muted }, when: \.mute) {
             setParams(chain, muted: muted)
@@ -19,6 +24,10 @@ extension EngineController {
 
     func toggleBypassSelected() {
         let targets = selectedChainsOrdered
+        guard !targets.isEmpty else { return }
+        rackUndo.endCoalescedMixerEdit(engine: self)
+        rackUndo.beginMixerEdit(title: "Bypass Selection", chains: targets, engine: self)
+        defer { rackUndo.endCoalescedMixerEdit(engine: self) }
         let bypassed = targets.contains { !$0.bypassed }
         for chain in selectionControlTargets(targets.filter { $0.bypassed != bypassed }, when: \.bypass) {
             setParams(chain, bypassed: bypassed)
@@ -98,6 +107,8 @@ extension EngineController {
             return channel != chain.output || (channel == -1 && chain.outputBusID != 0)
         }
         guard !planned.isEmpty else { return }
+        let before = routingUndoSnapshot()
+        defer { recordRoutingUndo("Route Channels", before: before) }
         var applied: [(chain: Chain, input: Int32, output: Int32, bus: Int32)] = []
         var failure: String?
         for (chain, channel) in planned {

@@ -85,6 +85,12 @@ final class RackFocus: ObservableObject {
 struct RackCommands: Commands {
     @ObservedObject var focus: RackFocus
     @ObservedObject var engine: EngineController
+    @ObservedObject var rackUndo: RackUndoManager
+    @ObservedObject var searchState: ChannelSearchState
+    @Binding var showShortcutsReference: Bool
+    let onJumpToChain: (Int32) -> Void
+    @State private var templateRefreshToken = 0
+    @MainActor private static var userTemplates = SessionTemplateStore.listUserTemplates()
     var prefs = RackPreferences()
 
     private var hasSelectionOutsideSheet: Bool {
@@ -92,7 +98,7 @@ struct RackCommands: Commands {
     }
 
     private var routingCommandsEnabled: Bool {
-        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix
+        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix && !showShortcutsReference
     }
 
     private var selectionCommandsEnabled: Bool { focus.acceptsCommands && hasSelectionOutsideSheet }
@@ -102,11 +108,48 @@ struct RackCommands: Commands {
         action()
     }
 
+    private var handlesRackUndo: Bool { focus.canHandleCommands && routingCommandsEnabled }
+
+    private func undoTitle(_ verb: String, actionName: String?) -> String {
+        guard handlesRackUndo, let actionName else { return verb }
+        return "\(verb) \(actionName)"
+    }
+
+    private var templateMenu: some View {
+        Menu("New from Template") {
+            ForEach(SessionTemplateStore.builtInTemplates) { template in
+                Button(template.name) { engine.newSessionFromTemplate(template.build(), templateName: template.name) }
+            }
+            Divider()
+            let templates = Self.userTemplates
+            if templates.isEmpty {
+                Button("No Saved Templates") {}.disabled(true)
+            } else {
+                ForEach(templates) { template in
+                    Button(template.name) {
+                        guard !engine.showMode else { return }
+                        do {
+                            let session = try SessionTemplateStore.loadTemplate(from: template.url)
+                            engine.newSessionFromTemplate(session, templateName: template.name)
+                        } catch {
+                            showRackFileError("Could Not Load Template", error: error)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Reveal Templates Folder") { SessionTemplateStore.revealInFinder() }
+        }
+        .id(templateRefreshToken)
+        .disabled(engine.showMode)
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Session") { if !engine.showMode { engine.newSession() } }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(engine.showMode)
+            templateMenu
             Button("Open Session…") { engine.openUnlockedSessionPanel() }
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(engine.showMode)
@@ -128,6 +171,47 @@ struct RackCommands: Commands {
                 .keyboardShortcut("s", modifiers: .command)
             Button("Save Session As…") { _ = engine.saveSessionAs() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
+            Button("Save as Template…") {
+                if saveNamedRackItem(title: "Save as Template", defaultName: engine.sessionTitle, kind: "Template",
+                                     save: { engine.saveAsTemplate(named: $0, overwrite: $1) }) {
+                    Self.userTemplates = SessionTemplateStore.listUserTemplates()
+                    templateRefreshToken &+= 1
+                }
+            }
+        }
+        CommandGroup(replacing: .undoRedo) {
+            // First responder can change independently of the rack undo stack.
+            Button(undoTitle("Undo", actionName: rackUndo.undoActionName)) {
+                if handlesRackUndo { _ = rackUndo.undo(on: engine) }
+                else { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+            }
+            .keyboardShortcut("z", modifiers: .command)
+            Button(undoTitle("Redo", actionName: rackUndo.redoActionName)) {
+                if handlesRackUndo { _ = rackUndo.redo(on: engine) }
+                else { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
+            }
+            .keyboardShortcut("z", modifiers: [.command, .shift])
+        }
+        CommandGroup(after: .textEditing) {
+            Button("Find Channel or Plugin…") {
+                showShortcutsReference = false
+                searchState.open()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            Button("Find Next Match") {
+                if searchState.isPresented, let id = searchState.nextMatch() { onJumpToChain(id) }
+            }
+            .keyboardShortcut("g", modifiers: .command)
+            .disabled(!searchState.isPresented)
+            Button("Find Previous Match") {
+                if searchState.isPresented, let id = searchState.previousMatch() { onJumpToChain(id) }
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(!searchState.isPresented)
+        }
+        CommandGroup(replacing: .help) {
+            Button("Keyboard Shortcuts & Gestures") { showShortcutsReference.toggle() }
+                .keyboardShortcut("/", modifiers: .command)
         }
         CommandGroup(after: .toolbar) {
             Button("I/O Matrix") { engine.showingIOMatrix = true }

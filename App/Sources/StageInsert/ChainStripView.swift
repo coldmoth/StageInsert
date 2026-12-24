@@ -8,6 +8,8 @@ struct ChainStripView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
+    var isSearchDimmed = false
+    var isActiveSearchMatch = false
     let linkGroup: ChannelLinkGroup?
     let selectedCount: Int
     let loadingSlots: [SlotAddress: String]
@@ -147,9 +149,9 @@ struct ChainStripView: View {
                             .foregroundStyle(Desk.blue)
                     }
                     .allowsHitTesting(false)
-            } else if selected {
+            } else if isActiveSearchMatch || selected {
                 RoundedRectangle(cornerRadius: Desk.Radius.card)
-                    .strokeBorder(Desk.blue.opacity(0.8), lineWidth: 1.5)
+                    .strokeBorder(Desk.blue.opacity(isActiveSearchMatch ? 1 : 0.8), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
@@ -157,6 +159,7 @@ struct ChainStripView: View {
             ChainReorderDropOverlay(chain: chain, engine: engine, axis: .horizontal, isDropTarget: $reorderDropTarget)
         }
         .opacity(dragState.draggingChainID == chain.id ? 0.35 : 1)
+        .opacity(isSearchDimmed ? 0.42 : 1)
         .animation(.easeOut(duration: 0.12), value: dragState.draggingChainID == chain.id)
         .animation(.easeOut(duration: 0.14), value: isSelected)
     }
@@ -423,7 +426,7 @@ struct ChainLevelsView: View {
     var body: some View {
         VStack(spacing: compact ? 0 : 6) {
             if input != false {
-                level("TRIM", value: chain.trim, display: Desk.db(chain.trim),
+                level("TRIM", undoTitle: "Trim", value: chain.trim, display: Desk.db(chain.trim),
                       raw: String(format: "%.1f", chain.trim),
                       unit: "dB", range: -24...12, defaultValue: 0) { value in
                     engine.setParams(chain, trim: (value * 10).rounded() / 10)
@@ -431,7 +434,7 @@ struct ChainLevelsView: View {
             }
             if input != true {
                 let mix = chain.mix * 100
-                level("MIX", value: mix, display: String(format: "%.0f%%", mix),
+                level("MIX", undoTitle: "Mix", value: mix, display: String(format: "%.0f%%", mix),
                       raw: mix.formatted(.number.precision(.fractionLength(0...3)).grouping(.never)
                           .locale(Locale(identifier: "en_US_POSIX"))),
                       unit: "%", range: 0...100, defaultValue: 100) { value in
@@ -442,10 +445,15 @@ struct ChainLevelsView: View {
         .controlSize(.mini)
     }
 
-    private func level(_ label: String, value: Float, display: String, raw: String, unit: String,
+    private func level(_ label: String, undoTitle: String, value: Float, display: String, raw: String, unit: String,
                        range: ClosedRange<Float>, defaultValue: Float,
                        set: @escaping (Float) -> Void) -> some View {
-        let slider = DeskLevelFader(value: value, range: range, defaultValue: defaultValue, set: set)
+        let slider = DeskLevelFader(
+            value: value, range: range, defaultValue: defaultValue,
+            onBeginEdit: { engine.rackUndo.beginCoalescedMixerEdit(title: undoTitle, chain: chain, engine: engine) },
+            onEndEdit: { engine.rackUndo.endCoalescedMixerEdit(engine: engine) },
+            set: set
+        )
             .accessibilityLabel(label)
             .accessibilityValue(display)
             .accessibilityAdjustableAction { direction in
@@ -485,28 +493,34 @@ private struct DeskLevelFader: NSViewRepresentable {
     let value: Float
     let range: ClosedRange<Float>
     let defaultValue: Float
+    var onBeginEdit: (() -> Void)? = nil
+    var onEndEdit: (() -> Void)? = nil
     let set: (Float) -> Void
 
-    func makeNSView(context: Context) -> LevelFaderView {
-        LevelFaderView()
+    func makeNSView(context: Context) -> DeskLevelFaderNSView {
+        DeskLevelFaderNSView()
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: LevelFaderView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DeskLevelFaderNSView, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 80, height: 28)
     }
 
-    func updateNSView(_ view: LevelFaderView, context: Context) {
+    func updateNSView(_ view: DeskLevelFaderNSView, context: Context) {
         view.value = value
         view.range = range
         view.defaultValue = defaultValue
+        view.onBeginEdit = onBeginEdit
+        view.onEndEdit = onEndEdit
         view.set = set
     }
 }
 
-private final class LevelFaderView: NSView {
+private final class DeskLevelFaderNSView: NSView {
     var value: Float = 0 { didSet { if value != oldValue { needsDisplay = true } } }
     var range: ClosedRange<Float> = 0...100 { didSet { if range != oldValue { needsDisplay = true } } }
     var defaultValue: Float = 100
+    var onBeginEdit: (() -> Void)? = nil
+    var onEndEdit: (() -> Void)? = nil
     var set: ((Float) -> Void)?
     private var tracking: NSTrackingArea?
     private var hovered = false { didSet { needsDisplay = true } }
@@ -560,11 +574,14 @@ private final class LevelFaderView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         if isResetClick(event.modifierFlags) || event.clickCount >= 2 {
+            onBeginEdit?()
             apply(defaultValue)
+            onEndEdit?()
             displayIfNeeded()
             return
         }
         window?.makeFirstResponder(self)
+        onBeginEdit?()
         let x = convert(event.locationInWindow, from: nil).x
         let fine = event.modifierFlags.contains(.shift)
         drag = (x, value, fine)
@@ -581,7 +598,18 @@ private final class LevelFaderView: NSView {
         }
     }
 
-    override func mouseUp(with event: NSEvent) { drag = nil }
+    override func mouseUp(with event: NSEvent) { finishDrag() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { finishDrag() }
+    }
+
+    private func finishDrag() {
+        guard drag != nil else { return }
+        drag = nil
+        onEndEdit?()
+    }
 
     override func keyDown(with event: NSEvent) {
         let step: Float = range.lowerBound < 0 ? 0.1 : 1

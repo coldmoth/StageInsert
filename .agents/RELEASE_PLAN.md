@@ -75,11 +75,11 @@
 ## Stage R4 — Undo/Redo & Workflow Essentials (`App/`)
 **Goal:** Make daily show building fast, fearless, and repeatable.
 
-- [ ] **Structural Undo/Redo (`⌘Z` / `⇧⌘Z`):** Wire `UndoManager` into `EngineController` for chain/bus add, delete, rename, reorder; slot load, unload, move, swap, copy; routing edits & `Auto 1:1`; Link group changes.
-- [ ] **Channel Strip Presets (`.stagechain`):** Save/load a channel's insert chain + Trim/Mix/Phase via `ChainActionsMenu` into `~/Library/Application Support/StageInsert/Presets/`.
-- [ ] **Session Templates:** `File -> Save as Template…` and `File -> New from Template` (e.g., 8ch/16ch/32ch USB Insert starting points).
-- [ ] **Quick Channel Search (`⌘F`):** Lightweight filter/jump bar to focus/scroll to any channel or bus by name/number on large 24–64ch racks.
-- [ ] **Shortcuts & Gestures Reference (`⌘/`):** Compact, readable sheet listing keyboard shortcuts and mouse modifiers (`Option+Click` exclusive PFL / slot power-off, `Shift+Drag` fine adjust, `Option+Drag` copy, double-click inline edit).
+- [x] **Structural & Mixer Undo/Redo (`⌘Z` / `⇧⌘Z`):** Wired `RackUndoManager` into `EngineController` (`persistentID`-based hybrid delta undo, max 40 steps) covering chain/bus add, delete (with feeder bus & Link restore), rename, color, reorder, duplicate; slot load/unload/move/swap/copy/bypass/power-off; routing edits & `Auto 1:1`; Link group & scope changes; Channel Preset apply; plus per-field mixer Undo/Redo (Trim/Mix drag coalescing, Phase/Bypass/Mute, live-safe in Show Mode), responder-chain forwarding for `TextField` undo, live state recapture before undo, confirmation on unreadable state, and atomic rollback on restore failures.
+- [x] **Channel Strip Presets (`.stagechain`):** Save/load a channel's insert chain + Trim/Mix/Phase via `ChainActionsMenu` into `~/Library/Application Support/StageInsert/Presets/` (with strict state-read check, overwrite/replace confirmations, missing-plugin placeholder support, Undo round-trip, and Reveal in Finder).
+- [x] **Session Templates:** `File -> Save as Template…` and `File -> New from Template` (4 built-in 8ch/16ch/32ch Mono USB 1:1 & 8ch Stereo FX/Bus templates + user templates in `Templates/`, audio device stripped, opens Untitled with dirty check & out-of-range I/O fallback).
+- [x] **Quick Channel Search (`⌘F`):** Matte-graphite jump/highlight bar (`ChannelSearchBar.swift`) matching channel/bus numbers, names, and loaded plugins across `Strips` & `List` (`Enter`/`↓`/`↑`/`⌘G`/`⇧⌘G`, `Esc`, Show Mode safe) without hiding rack channels.
+- [x] **Shortcuts & Gestures Reference (`⌘/`):** Compact two-column sheet (`ShortcutsReferenceView.swift`) listing all live keyboard shortcuts and mouse modifiers.
 
 **Verify:** `./scripts/build.sh` + end-to-end test of Undo/Redo, Preset round-trip, Template creation, and Search jump.
 

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 func confirmReplacement(_ message: String, action: String = "Replace") -> Bool {
@@ -10,6 +11,54 @@ func confirmReplacement(_ message: String, action: String = "Replace") -> Bool {
     confirmButton.keyEquivalent = "\r"
     alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
     return alert.runModal() == .alertFirstButtonReturn
+}
+
+@MainActor
+func saveNamedRackItem(title: String, defaultName: String, kind: String,
+                       save: (String, Bool) -> Result<URL, Error>) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = title
+    let field = NSTextField(string: defaultName)
+    field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+    field.setAccessibilityLabel("Name")
+    alert.accessoryView = field
+    alert.addButton(withTitle: "Save")
+    alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+    alert.window.initialFirstResponder = field
+    guard alert.runModal() == .alertFirstButtonReturn else { return false }
+
+    let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    var result = save(name, false)
+    if case .failure(let error) = result,
+       (error as NSError).domain == NSCocoaErrorDomain,
+       (error as NSError).code == NSFileWriteFileExistsError {
+        guard confirmReplacement("Replace \(kind) \"\(name)\"?") else { return false }
+        result = save(name, true)
+    }
+
+    if case .failure(let error) = result {
+        showRackFileError("Could Not Save \(kind)", error: error)
+        return false
+    }
+    return true
+}
+
+@MainActor
+func showRackFileError(_ title: String, error: Error) {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = title
+    alert.informativeText = error.localizedDescription
+    alert.addButton(withTitle: "OK")
+    alert.runModal()
+}
+
+@MainActor
+private final class StripPresetMenuLibrary: ObservableObject {
+    static let shared = StripPresetMenuLibrary()
+    @Published private(set) var presets = ChannelPresetStore.listPresets()
+
+    func reload() { presets = ChannelPresetStore.listPresets() }
 }
 
 private enum ChainInsertsDragState {
@@ -300,6 +349,7 @@ struct ChainActionsMenu: View {
     let engine: EngineController
     @Binding var renameRequest: Int
     @State private var hovered = false
+    @ObservedObject private var presetLibrary = StripPresetMenuLibrary.shared
 
     var body: some View {
         let hasPlugins = chain.slots.contains { $0 != nil } || !chain.missingSlots.isEmpty
@@ -312,6 +362,19 @@ struct ChainActionsMenu: View {
                     engine.clearSlots(in: chain)
                 }
             }.disabled(engine.showMode || !hasPlugins)
+            Section("Preset") {
+                Button("Save Strip Preset…", action: savePreset)
+                Menu("Load Strip Preset") {
+                    ForEach(presetLibrary.presets) { preset in
+                        Button(preset.name) { applyPreset(from: preset.url, revision: engine.graphRevision) }
+                    }
+                    if !presetLibrary.presets.isEmpty { Divider() }
+                    Button("Load Preset File…", action: openPreset)
+                    Divider()
+                    Button("Reveal Presets Folder") { ChannelPresetStore.revealInFinder() }
+                }
+                .disabled(engine.showMode)
+            }
             Divider()
             Button("Delete Channel…", role: .destructive) {
                 deleteChannel(chain, engine: engine)
@@ -329,6 +392,41 @@ struct ChainActionsMenu: View {
         .background(hovered ? Desk.active : Color.clear, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
         .onHover { hovered = $0 }
         .help("Channel actions")
+    }
+
+    private func savePreset() {
+        if saveNamedRackItem(title: "Save Strip Preset", defaultName: chain.name, kind: "Strip Preset",
+                             save: { engine.saveChannelPreset(from: chain, named: $0, overwrite: $1) }) {
+            presetLibrary.reload()
+        }
+    }
+
+    private func openPreset() {
+        guard !engine.showMode else { return }
+        let revision = engine.graphRevision
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: ChannelPresetStore.fileExtension) ?? .data]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              url.pathExtension.lowercased() == ChannelPresetStore.fileExtension else { return }
+        applyPreset(from: url, revision: revision)
+    }
+
+    private func applyPreset(from url: URL, revision: UInt64) {
+        func canApply() -> Bool {
+            !engine.showMode && engine.graphRevision == revision && engine.chains.contains { $0 === chain }
+        }
+        guard canApply() else { return }
+        let missingSlots = chain.missingSlots
+        if chain.slots.contains(where: { $0 != nil }) || !missingSlots.isEmpty {
+            guard confirmReplacement("Replace Inserts on \"\(chain.name)\"?") else { return }
+        }
+        guard canApply(), chain.missingSlots == missingSlots else {
+            engine.statusMessage = "The rack changed. Choose the strip preset again."
+            return
+        }
+        engine.applyChannelPreset(from: url, to: chain)
     }
 }
 

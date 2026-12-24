@@ -9,26 +9,11 @@ extension EngineController {
     }
 
     @discardableResult
-    func addBus(name: String? = nil, stereo: Bool = true, output: Int32? = nil) -> Chain? {
-        guard !showMode, let handle else { return nil }
-        let title = name ?? "Bus \(busChains.count + 1)"
-        let channel = output ?? 0
-        let id = si_engine_add_bus(handle, title, stereo, channel)
-        guard id > 0 else {
-            error = "Could not add the bus."
-            return nil
-        }
-        let bus = Chain(id: id, name: title, isBus: true)
-        bus.stereo = stereo
-        bus.output = channel
-        append(bus)
-        return bus
-    }
-
-    @discardableResult
     func setOutputBus(_ chain: Chain, busID: Int32, markSessionDirty: Bool = true) -> Bool {
         guard !showMode, let handle, !chain.isBus else { return false }
         guard chain.outputBusID != busID else { return true }
+        let before = markSessionDirty ? routingUndoSnapshot() : nil
+        defer { recordRoutingUndo("Route to Bus", before: before) }
         guard si_engine_set_chain_output_bus(handle, chain.id, busID) else {
             error = "Could not change the bus routing."
             return false
@@ -40,11 +25,15 @@ extension EngineController {
 
     func routeToHardware(_ chain: Chain, output: Int32) {
         guard !showMode else { return }
+        let before = routingUndoSnapshot()
+        defer { recordRoutingUndo("Route to Hardware", before: before) }
         if output != chain.output {
             guard applyRouting(chain, stereo: chain.stereo, input: chain.input, output: output) else { return }
             markDirty()
         }
-        if !chain.isBus { setOutputBus(chain, busID: 0) }
+        if !chain.isBus, chain.outputBusID != 0, setOutputBus(chain, busID: 0, markSessionDirty: false) {
+            markDirty()
+        }
     }
 
     var requiredAutoPatchChannels: Int32 {
@@ -58,6 +47,8 @@ extension EngineController {
             error = "Auto 1:1 requires \(required) hardware inputs and outputs."
             return
         }
+        let before = routingUndoSnapshot()
+        defer { recordRoutingUndo("Auto 1:1 Routing", before: before) }
         let previous = insertChains.map {
             (chain: $0, stereo: $0.stereo, input: $0.input, output: $0.output, busID: $0.outputBusID)
         }

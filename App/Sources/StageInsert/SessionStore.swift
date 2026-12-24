@@ -76,7 +76,7 @@ struct SessionChain: Codable {
     var persistentID: UUID? = nil
 }
 
-struct SessionSlot: Codable {
+struct SessionSlot: Codable, Equatable {
     let index: Int32
     let pluginIdentifier: String
     let pluginName: String
@@ -309,7 +309,7 @@ extension EngineController {
     }
 
     func newSession(confirmDirty: Bool = true) {
-        guard handle != nil else { return }
+        guard !showMode, handle != nil else { return }
         refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
@@ -318,6 +318,8 @@ extension EngineController {
         }
         isLoadingSession = true
         defer { isLoadingSession = false }
+        rackUndo.clear()
+        statusMessage = nil
         clearAllPFL()
         configurePFLBus(outputChannel: -1, trimDB: 0)
         snapshots = []
@@ -383,7 +385,7 @@ extension EngineController {
     }
 
     func openSession(from url: URL, confirmDirty: Bool = true) {
-        guard let handle else { return }
+        guard !showMode, handle != nil else { return }
         refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
@@ -399,8 +401,37 @@ extension EngineController {
             return
         }
 
+        applySessionDocument(session, sourceURL: url, applyAudioDevice: true, displayName: nil)
+    }
+
+    func newSessionFromTemplate(_ session: StageInsertSession, templateName: String, confirmDirty: Bool = true) {
+        guard !showMode, handle != nil else { return }
+        refreshPluginDirtyState()
+        if confirmDirty && isDirty {
+            guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
+                return
+            }
+        }
+        applySessionDocument(session, sourceURL: nil, applyAudioDevice: false, displayName: templateName)
+    }
+
+    func saveAsTemplate(named name: String, overwrite: Bool = false) -> Result<URL, Error> {
+        Result {
+            let (session, failedSlots) = buildSessionSnapshot()
+            guard failedSlots.isEmpty else {
+                throw SessionError.corruptFile("Could not read plugin state for \(failedSlots.joined(separator: ", ")).")
+            }
+            return try SessionTemplateStore.saveTemplate(session, named: name, overwrite: overwrite)
+        }
+    }
+
+    func applySessionDocument(_ session: StageInsertSession, sourceURL: URL?, applyAudioDevice: Bool,
+                              displayName: String?) {
+        guard !showMode, let handle else { return }
         isLoadingSession = true
         defer { isLoadingSession = false }
+        rackUndo.clear()
+        statusMessage = nil
 
         var warnings: [String] = []
         clearAllPFL()
@@ -408,7 +439,7 @@ extension EngineController {
         activeSnapshotID = nil
         clearAllChainsForSession()
 
-        if let savedAudio = session.audio {
+        if applyAudioDevice, let savedAudio = session.audio {
             refreshDevices()
             let alreadyActive = savedAudio.inputDevice == inputDevice
                 && savedAudio.outputDevice == outputDevice
@@ -449,13 +480,18 @@ extension EngineController {
         }
 
         var restoredChainIDs: [Int: Int32] = [:]
+        var usedPersistentIDs = Set<UUID>()
         for (index, savedChain) in session.chains.enumerated() {
-            let safeInput = max(-1, savedChain.input)
-            let safeOutput = max(-1, savedChain.output)
+            let width: Int32 = savedChain.stereo ? 2 : 1
+            let inputFits = savedChain.input <= audio.input_channels - width
+            let outputFits = savedChain.output <= audio.output_channels - width
+            let safeInput = applyAudioDevice || inputFits ? max(-1, savedChain.input) : Int32(SI_CHANNEL_UNASSIGNED)
+            let safeOutput = applyAudioDevice || outputFits ? max(-1, savedChain.output) : Int32(SI_CHANNEL_UNASSIGNED)
             let isBus = savedChain.isBus == true
             let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (isBus ? "Bus" : "Insert") : savedChain.name
-            let persistentID = savedChain.persistentID ?? UUID()
+            var persistentID = savedChain.persistentID ?? UUID()
+            while !usedPersistentIDs.insert(persistentID).inserted { persistentID = UUID() }
             let restored = isBus
                 ? addBus(name: title, stereo: savedChain.stereo, output: safeOutput, persistentID: persistentID)
                 : addChain(named: title, stereo: savedChain.stereo, routing: (safeInput, safeOutput), persistentID: persistentID)
@@ -547,15 +583,16 @@ extension EngineController {
             setLinkGroup(group.index, members: members, scope: group.scope, markSessionDirty: false)
         }
         nextColorIndex = max(chains.count, (chains.map(\.colorIndex).max() ?? -1) + 1)
-        sessionURL = url
+        sessionURL = sourceURL
         isDirty = false
         dirtyTracker.resetBaseline(for: self)
-        recentSessionURLs = SessionStore.recordRecent(url)
+        if let sourceURL { recentSessionURLs = SessionStore.recordRecent(sourceURL) }
 
         if !warnings.isEmpty {
             let shown = warnings.prefix(8).map { "• \($0)" }.joined(separator: "\n")
             let extra = warnings.count > 8 ? "\n• …and \(warnings.count - 8) more." : ""
-            self.error = "Session loaded with warnings:\n\(shown)\(extra)"
+            let title = displayName.map { "Template “\($0)”" } ?? "Session"
+            self.error = "\(title) loaded with warnings:\n\(shown)\(extra)"
         }
     }
 

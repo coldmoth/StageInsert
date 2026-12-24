@@ -6,21 +6,34 @@ struct StageInsertApp: App {
     @NSApplicationDelegateAdaptor(StageInsertDelegate.self) private var delegate
 
     @StateObject private var focus = RackFocus()
+    @StateObject private var searchState = ChannelSearchState()
+    @State private var showShortcutsReference = false
+    @State private var searchJumpRequest: (id: Int32, nonce: Int)? = nil
 
     var body: some Scene {
         Window("StageInsert", id: "rack") {
-            RackView(engine: delegate.engine, focus: focus)
+            RackView(engine: delegate.engine, focus: focus, searchState: searchState,
+                     showShortcutsReference: $showShortcutsReference, searchJumpRequest: searchJumpRequest,
+                     jumpToChain: jumpToChain)
                 .frame(minWidth: 960, minHeight: 620)
                 .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1240, height: 740)
-        .commands { RackCommands(focus: focus, engine: delegate.engine) }
+        .commands {
+            RackCommands(focus: focus, engine: delegate.engine, rackUndo: delegate.engine.rackUndo,
+                         searchState: searchState, showShortcutsReference: $showShortcutsReference,
+                         onJumpToChain: jumpToChain)
+        }
         .windowResizability(.contentMinSize)
 
         Settings {
             SettingsView(engine: delegate.engine)
                 .preferredColorScheme(.dark)
         }
+    }
+
+    private func jumpToChain(_ id: Int32) {
+        searchJumpRequest = (id, (searchJumpRequest?.nonce ?? 0) &+ 1)
     }
 }
 
@@ -83,11 +96,15 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
 private struct RackView: View {
     @ObservedObject var engine: EngineController
     let focus: RackFocus
+    @ObservedObject var searchState: ChannelSearchState
+    @Binding var showShortcutsReference: Bool
+    let searchJumpRequest: (id: Int32, nonce: Int)?
+    let jumpToChain: (Int32) -> Void
     private var prefs = RackPreferences()
     @State private var anchor: Int32?
 
     private var isModalSheetPresented: Bool {
-        engine.picking != nil || engine.showingPluginManager || engine.showingIOMatrix
+        engine.picking != nil || engine.showingPluginManager || engine.showingIOMatrix || showShortcutsReference
     }
 
     var body: some View {
@@ -135,6 +152,12 @@ private struct RackView: View {
         .onAppear { syncWindowTitle() }
         .onChange(of: engine.sessionURL) { _, _ in syncWindowTitle() }
         .onChange(of: engine.isDirty) { _, _ in syncWindowTitle() }
+        .onChange(of: engine.graphRevision) { _, _ in recomputeSearch() }
+        .onChange(of: engine.chains.count) { _, _ in recomputeSearch() }
+        .onChange(of: searchableNames) { _, _ in recomputeSearch() }
+        .onChange(of: showShortcutsReference) { _, presented in
+            if presented { focus.rack?.makeFirstResponder(nil) }
+        }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
         .onChange(of: isModalSheetPresented, initial: true) { _, presented in
@@ -159,7 +182,9 @@ private struct RackView: View {
 
     @ViewBuilder
     private var activeModal: some View {
-        if let address = engine.picking {
+        if showShortcutsReference {
+            ShortcutsReferenceView(onClose: { showShortcutsReference = false })
+        } else if let address = engine.picking {
             PluginPickerSheet(engine: engine, address: address, onDismiss: { engine.picking = nil })
                 .id(address)
         } else if engine.showingPluginManager {
@@ -170,7 +195,9 @@ private struct RackView: View {
     }
 
     private func dismissActiveModal() {
-        if engine.picking != nil {
+        if showShortcutsReference {
+            showShortcutsReference = false
+        } else if engine.picking != nil {
             engine.picking = nil
         } else if engine.showingPluginManager {
             engine.showingPluginManager = false
@@ -179,9 +206,24 @@ private struct RackView: View {
         }
     }
 
+    private func recomputeSearch() {
+        if searchState.isPresented { searchState.recompute(chains: engine.chains) }
+    }
+
+    private var searchableNames: [[String]] {
+        guard searchState.isFilteringVisuals else { return [] }
+        // Renames and missing plug-in edits can leave the graph revision unchanged.
+        return engine.chains.map { chain in
+            [chain.name] + chain.missingSlots.values.map(\.pluginName).sorted()
+        }
+    }
+
     private var rackContent: some View {
         VStack(spacing: 0) {
             TopBarView(engine: engine)
+            if searchState.isPresented {
+                ChannelSearchBar(search: searchState, chains: engine.chains, onJump: jumpToChain)
+            }
             HStack(spacing: 0) {
                 GeometryReader { proxy in
                     ScrollViewReader { reader in
@@ -198,6 +240,14 @@ private struct RackView: View {
                         .onChange(of: engine.chains.map(\.id)) { old, ids in
                             if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
                                 DispatchQueue.main.async { reader.scrollTo(id) }
+                            }
+                        }
+                        .onChange(of: searchJumpRequest?.nonce) { _, _ in
+                            guard let request = searchJumpRequest,
+                                  engine.chains.contains(where: { $0.id == request.id }) else { return }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                reader.scrollTo(request.id, anchor: .center)
+                                engine.selectChains([request.id])
                             }
                         }
                     }
@@ -271,6 +321,8 @@ private struct RackView: View {
         ForEach(Array(chains.enumerated()), id: \.element.id) { index, chain in
             ChainStripView(chain: chain, position: index + 1, engine: engine,
                            isSelected: engine.selectedChainIDs.contains(chain.id),
+                           isSearchDimmed: searchState.isFilteringVisuals && !searchState.matchedIDs.contains(chain.id),
+                           isActiveSearchMatch: searchState.activeMatchID == chain.id,
                            linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
                            loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
                            inputs: engine.audio.input_channels, outputs: engine.audio.output_channels,
@@ -283,6 +335,8 @@ private struct RackView: View {
         ForEach(Array(chains.enumerated()), id: \.element.id) { index, chain in
             ChainRowView(chain: chain, position: index + 1, engine: engine,
                          isSelected: engine.selectedChainIDs.contains(chain.id),
+                         isSearchDimmed: searchState.isFilteringVisuals && !searchState.matchedIDs.contains(chain.id),
+                         isActiveSearchMatch: searchState.activeMatchID == chain.id,
                          linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
                          loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
                          inputs: engine.audio.input_channels, outputs: engine.audio.output_channels,

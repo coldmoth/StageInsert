@@ -54,6 +54,8 @@ extension EngineController {
             updated[index].memberIDs.subtract(valid)
         }
         guard updated != previous else { return true }
+        let undoBefore = markSessionDirty && rackUndo.isRecording(on: self) ? rackLinkSnapshot() : nil
+        defer { recordLinkUndo("Change Channel Links", before: undoBefore) }
 
         func push(_ group: ChannelLinkGroup) -> Bool {
             let ordered = group.isActive ? chainIDs.filter { group.memberIDs.contains($0) } : []
@@ -104,6 +106,8 @@ extension EngineController {
     func clearAllLinkGroups(markSessionDirty: Bool = true) {
         guard !showMode || isLoadingSession else { return }
         guard linkGroups.contains(where: \.hasMembers) else { return }
+        let before = markSessionDirty && rackUndo.isRecording(on: self) ? rackLinkSnapshot() : nil
+        defer { recordLinkUndo("Clear Channel Links", before: before) }
         for group in linkGroups where group.hasMembers {
             setLinkGroup(group.index, members: [], markSessionDirty: false)
         }

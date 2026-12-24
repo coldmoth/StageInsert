@@ -47,9 +47,12 @@ private final class AsyncLoadBox {
     let propagatePlugin: Plugin?
     let openEditor: Bool
     let token = UUID()
+    let undoBatch: RackLoadUndo?
+    let undoBefore: RackSlotSnapshot?
 
     init(engine: EngineController, address: SlotAddress, pluginName: String,
-         oldInstanceID: UInt64?, oldPluginIdentifier: String?, propagatePlugin: Plugin?, openEditor: Bool) {
+         oldInstanceID: UInt64?, oldPluginIdentifier: String?, propagatePlugin: Plugin?, openEditor: Bool,
+         undoBatch: RackLoadUndo?, undoBefore: RackSlotSnapshot?) {
         self.engine = engine
         self.address = address
         self.pluginName = pluginName
@@ -57,6 +60,8 @@ private final class AsyncLoadBox {
         self.oldPluginIdentifier = oldPluginIdentifier
         self.propagatePlugin = propagatePlugin
         self.openEditor = openEditor
+        self.undoBatch = undoBatch
+        self.undoBefore = undoBefore
     }
 }
 
@@ -202,6 +207,8 @@ final class EngineController: ObservableObject {
     func setLastAutosaveDate(_ date: Date?) { lastAutosaveDate = date }
     func setAutosaveIntervalSeconds(_ seconds: Int) { autosaveIntervalSeconds = seconds }
     let dirtyTracker = PluginDirtyTracker()
+    let rackUndo = RackUndoManager()
+    @Published var statusMessage: String?
     @Published var recentSessionURLs: [URL] = []
     var isLoadingSession = false {
         didSet {
@@ -451,8 +458,7 @@ final class EngineController: ObservableObject {
     @discardableResult
     func addChain(named name: String? = nil, stereo: Bool? = nil,
                   routing: (input: Int32, output: Int32)? = nil, persistentID: UUID = UUID()) -> Chain? {
-        guard !showMode else { return nil }
-        guard let handle else { return nil }
+        guard !showMode, let handle, chain(forPersistentID: persistentID) == nil else { return nil }
         let title: String
         if let name {
             title = name
@@ -471,12 +477,13 @@ final class EngineController: ObservableObject {
         chain.input = input
         chain.output = output
         append(chain)
+        recordAddedChain(chain, title: "Add Chain")
         return chain
     }
 
     @discardableResult
-    func addBus(name: String? = nil, stereo: Bool = true, output: Int32? = nil, persistentID: UUID) -> Chain? {
-        guard !showMode, let handle else { return nil }
+    func addBus(name: String? = nil, stereo: Bool = true, output: Int32? = nil, persistentID: UUID = UUID()) -> Chain? {
+        guard !showMode, let handle, chain(forPersistentID: persistentID) == nil else { return nil }
         let title = name ?? "Bus \(busChains.count + 1)"
         let channel = output ?? 0
         let id = si_engine_add_bus(handle, title, stereo, channel)
@@ -485,9 +492,11 @@ final class EngineController: ObservableObject {
             return nil
         }
         let bus = Chain(id: id, name: title, isBus: true, persistentID: persistentID)
+        bus.input = -1
         bus.stereo = stereo
         bus.output = channel
         append(bus)
+        recordAddedChain(bus, title: "Add Bus")
         return bus
     }
 
@@ -565,7 +574,7 @@ final class EngineController: ObservableObject {
         let id = si_engine_duplicate_chain(handle, source.id, name, input, output, &message, 512)
         guard id > 0 else { error = String(cString: message); return nil }
         let chain = Chain(id: id, name: name, isBus: source.isBus, outputBusID: source.outputBusID)
-        chain.input = input
+        chain.input = source.isBus ? -1 : input
         chain.output = output
         chain.stereo = source.stereo
         chain.trim = source.trim
@@ -577,12 +586,15 @@ final class EngineController: ObservableObject {
         chain.missingSlots = source.missingSlots.filter { chain.slots[$0.key] == nil }
         copyPreviews(source, chain)
         append(chain)
+        recordAddedChain(chain, title: "Duplicate Chain")
         return chain
     }
 
     func remove(_ chain: Chain) {
         guard !showMode else { return }
         guard let handle else { return }
+        let snapshot = rackUndo.isRecording(on: self) ? captureRemovedChain(chain) : nil
+        if let snapshot, !allowRackDestruction(snapshot.slots, actionDescription: "Delete Channel") { return }
         windows.close(chain: chain.id)
         guard si_engine_remove_chain(handle, chain.id) else { error = "Could not delete the chain."; return }
         activeLoadTokens = activeLoadTokens.filter { $0.key.chain != chain.id }
@@ -603,6 +615,10 @@ final class EngineController: ObservableObject {
             setLinkGroup(group.index, members: group.memberIDs.subtracting([chain.id]), markSessionDirty: false)
         }
         markDirty()
+        if let snapshot {
+            if snapshot.slots.contains(where: \.stateReadFailed) { rackUndo.discardRedo() }
+            else { recordChainLifecycle("Delete Channel", id: chain.persistentID, removed: snapshot) }
+        }
     }
 
     func selectChain(_ chain: Chain, modifiers: NSEvent.ModifierFlags) {
@@ -645,39 +661,101 @@ final class EngineController: ObservableObject {
         let destination = insertionIndex - (sourceIndex < insertionIndex ? 1 : 0)
         guard sourceIndex != destination else { return true }
 
+        let before = rackUndo.isRecording(on: self) ? chains.map(\.persistentID) : nil
         var reordered = chains
         let source = reordered.remove(at: sourceIndex)
         reordered.insert(source, at: destination)
         graphRevision &+= 1
         chains = reordered
         markDirty()
+        if let before {
+            rackUndo.recordChanges("Reorder Channels", structural: true, before: [0: before],
+                                   after: [0: chains.map(\.persistentID)]) { $0.applyChainOrder($2) }
+        }
+        return true
+    }
+
+    func placeRestoredChain(_ chain: Chain, at index: Int) {
+        guard let current = chains.firstIndex(where: { $0 === chain }) else { return }
+        var ordered = chains
+        ordered.remove(at: current)
+        ordered.insert(chain, at: min(index, ordered.count))
+        chains = ordered
+        graphRevision &+= 1
+    }
+
+    private func applyChainOrder(_ order: [UUID]) -> Bool {
+        let desired = order.compactMap { chain(forPersistentID: $0) }
+        guard desired.count == chains.count, desired.count == order.count else { return false }
+        for isBus in [false, true] {
+            let partition = desired.filter { $0.isBus == isBus }
+            for (index, chain) in partition.enumerated() {
+                let current = (isBus ? busChains : insertChains)[index]
+                guard current !== chain else { continue }
+                guard moveChain(sourceID: chain.id, targetID: current.id, insertAfter: false) else { return false }
+            }
+        }
+        // The persisted rack order may interleave inserts and buses.
+        if chains.map(\.persistentID) != order {
+            chains = desired
+            graphRevision &+= 1
+        }
         return true
     }
 
     func setChainColor(_ chain: Chain, index: Int) {
         guard Desk.channelColors.indices.contains(index), index != chain.colorIndex else { return }
+        let old = chain.colorIndex
         chain.colorIndex = index
         markDirty()
+        if rackUndo.isRecording(on: self) {
+            rackUndo.recordChanges("Channel Color", structural: false, before: [chain.persistentID: old],
+                                   after: [chain.persistentID: index]) { engine, id, value in
+                guard let target = engine.chain(forPersistentID: id) else { return false }
+                engine.setChainColor(target, index: value)
+                return target.colorIndex == value
+            }
+        }
     }
 
     func rename(_ chain: Chain, to name: String) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let handle, !title.isEmpty, title != chain.name else { return }
+        let old = chain.name
         if si_engine_set_chain_name(handle, chain.id, title) {
             chain.name = title
             markDirty()
+            if rackUndo.isRecording(on: self) {
+                rackUndo.recordChanges("Rename Channel", structural: false, before: [chain.persistentID: old],
+                                       after: [chain.persistentID: title]) { engine, id, value in
+                    guard let target = engine.chain(forPersistentID: id) else { return false }
+                    engine.rename(target, to: value)
+                    return target.name == value
+                }
+            }
         }
         else { error = "Could not rename the chain." }
     }
 
     func route(_ chain: Chain, stereo: Bool, input: Int32, output: Int32) {
         guard !showMode else { return }
+        let before = routingUndoSnapshot()
+        defer { recordRoutingUndo("Route Channel", before: before) }
         if applyRouting(chain, stereo: stereo, input: input, output: output) { markDirty() }
     }
 
     func setParams(_ chain: Chain, trim: Float? = nil, mix: Float? = nil, inverted: Bool? = nil,
                    bypassed: Bool? = nil, muted: Bool? = nil, propagateLink: Bool = true) {
         guard let handle else { return }
+        let title: String
+        if trim != nil { title = "Trim" }
+        else if mix != nil { title = "Mix" }
+        else if inverted != nil { title = "Polarity" }
+        else if bypassed != nil { title = "Channel Bypass" }
+        else { title = "Channel Mute" }
+        let targets = propagateLink ? [chain] + linkedPeers(of: chain, when: { _ in true }) : [chain]
+        let ownsEdit = rackUndo.captureMixerEdit(title: title, targets: targets, engine: self)
+        defer { if ownsEdit { rackUndo.endCoalescedMixerEdit(engine: self) } }
         let oldTrim = chain.trim
         let oldMix = chain.mix
         let changedPolarity = inverted.flatMap { $0 == chain.inverted ? nil : $0 }
@@ -725,7 +803,9 @@ final class EngineController: ObservableObject {
     func reorderSlot(from: SlotAddress, to: SlotAddress) -> Bool {
         guard !showMode else { return false }
         let affectedIndices = min(from.index, to.index)...max(from.index, to.index)
-        guard let handle, from.chain == to.chain, let chain = chains.first(where: { $0.id == from.chain }),
+        guard from != to, let handle, from.chain == to.chain,
+              let chain = chains.first(where: { $0.id == from.chain }),
+              chain.slots.indices.contains(Int(from.index)), chain.slots.indices.contains(Int(to.index)),
               !loadingSlots.keys.contains(where: { $0.chain == from.chain && affectedIndices.contains($0.index) })
         else { return false }
         let blocked = linkedOrderBlockedPeers(from: from, to: to, chain: chain, reorder: true)
@@ -740,6 +820,7 @@ final class EngineController: ObservableObject {
         windows.reconcile()
         guard synced else { return false }
         markDirty()
+        recordSlotOrderUndo(source: chain, destination: chain, from: from.index, to: to.index, reorder: true)
         return true
     }
 
@@ -757,6 +838,11 @@ final class EngineController: ObservableObject {
             return false
         }
         guard allowOverwrite || linkedCopyOverwriteTargets(from: from, to: to).isEmpty else { return false }
+        let targets = from.chain == to.chain ? [chain] + linkedPeers(of: chain, when: \.inserts) : [chain]
+        let before = slotUndoSnapshot(targets, index: to.index)
+        if let before, !allowRackDestruction(before.values, actionDescription: "Copy Plugin") { return false }
+        let mixer = before == nil ? [:] : mixerSnapshots(for: targets.map(\.persistentID))
+        defer { recordSlotUndo("Copy Plugin", before: before, mixer: mixer) }
         var message = [CChar](repeating: 0, count: 512)
         let old = chain.slots[Int(to.index)]
         let preview = source.slots[Int(from.index)].flatMap { previews.image($0.instanceID) }
@@ -789,6 +875,10 @@ final class EngineController: ObservableObject {
             error = "Target channel contains missing plugin placeholders."
             return false
         }
+        let before = slotUndoSnapshot([to])
+        if let before, !allowRackDestruction(before.values, actionDescription: "Copy Channel Plugins") { return false }
+        let mixer = before == nil ? [:] : [to.persistentID: ChainMixerSnapshot(to)]
+        defer { recordSlotUndo("Copy Channel Plugins", before: before, mixer: mixer) }
         var message = [CChar](repeating: 0, count: 512)
         if replaceExisting { windows.close(chain: to.id) }
         guard si_engine_copy_chain_slots(handle, from.id, to.id, replaceExisting, &message, 512) == 0
@@ -819,22 +909,28 @@ final class EngineController: ObservableObject {
     }
 
     func clearMissingSlot(_ chain: Chain, index: Int) {
-        guard !showMode, chain.missingSlots[index] != nil else { return }
+        guard !showMode, chain.slots.indices.contains(index), chain.missingSlots[index] != nil,
+              loadingSlots[SlotAddress(chain: chain.id, index: Int32(index))] == nil else { return }
+        let before = slotUndoSnapshot([chain], index: Int32(index))
+        defer { recordSlotUndo("Remove Missing Plugin", before: before) }
         chain.missingSlots.removeValue(forKey: index)
         markDirty()
     }
 
-    func load(_ plugin: Plugin, into address: SlotAddress) -> Bool {
+    func load(_ plugin: Plugin, into address: SlotAddress, reportError: Bool = true) -> Bool {
         guard !showMode else { return false }
         guard let handle, let chain = chains.first(where: { $0.id == address.chain }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
-        guard chain.slots.indices.contains(Int(address.index)) else { return false }
+        guard loadingSlots[address] == nil, chain.slots.indices.contains(Int(address.index)) else { return false }
+        let before = slotUndoSnapshot([chain], index: address.index)
+        if let before, !allowRackDestruction(before.values, actionDescription: "Load Plugin") { return false }
+        defer { recordSlotUndo("Load Plugin", before: before) }
         let old = chain.slots[Int(address.index)]
         if old != nil { windows.close(address) }
         let result = si_engine_load_plugin(handle, address.chain, address.index, plugin.id, &message, Int32(message.count))
         defer { refreshLoadDiagnostics() }
         guard result == 0 else {
-            error = message[0] == 0 ? "Could not load \(plugin.name)." : String(cString: message)
+            if reportError { error = message[0] == 0 ? "Could not load \(plugin.name)." : String(cString: message) }
             return false
         }
         if let old { previews.invalidate(old.instanceID) }
@@ -845,6 +941,12 @@ final class EngineController: ObservableObject {
 
     func loadAsync(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool = true,
                    propagateLink: Bool = true) {
+        let undoBatch = rackUndo.isRecording(on: self) ? RackLoadUndo() : nil
+        startAsyncLoad(plugin, into: address, openEditor: openEditor, propagateLink: propagateLink, undoBatch: undoBatch)
+    }
+
+    private func startAsyncLoad(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool,
+                                propagateLink: Bool, undoBatch: RackLoadUndo?) {
         guard !showMode else { return }
         guard let handle, loadingSlots[address] == nil,
               let chain = chains.first(where: { $0.id == address.chain }),
@@ -852,10 +954,17 @@ final class EngineController: ObservableObject {
 
         let oldSlot = chain.slots[Int(address.index)]
         let oldInstanceID = oldSlot?.instanceID
+        let before = undoBatch.map { _ in captureRackSlot(chain, index: address.index) }
+        if let before, before.stateReadFailed {
+            reportRackWarnings(["Load cancelled: failed to read current state for \(oldSlot?.name ?? chain.name)."])
+            return
+        }
         if oldInstanceID != nil { windows.close(address) }
         let box = AsyncLoadBox(engine: self, address: address, pluginName: plugin.name,
                                oldInstanceID: oldInstanceID, oldPluginIdentifier: oldSlot?.pluginIdentifier,
-                               propagatePlugin: propagateLink ? plugin : nil, openEditor: openEditor)
+                               propagatePlugin: propagateLink ? plugin : nil, openEditor: openEditor,
+                               undoBatch: undoBatch,
+                               undoBefore: before)
         let context = Unmanaged.passRetained(box).toOpaque()
         activeLoadTokens[address] = box.token
         pendingLoadContexts[box.token] = context
@@ -896,6 +1005,10 @@ final class EngineController: ObservableObject {
         guard let chain = chains.first(where: { $0.id == box.address.chain }) else { return }
         refreshSlots(chain)
         markDirty()
+        if let batch = box.undoBatch, let before = box.undoBefore {
+            let address = PersistentSlotAddress(chain, box.address.index)
+            batch.append((address, before, nil), title: "Load Plugin", engine: self)
+        }
         if let plugin = box.propagatePlugin {
             let slotIndex = Int(box.address.index)
             for peer in linkedPeers(of: chain, when: \.inserts) {
@@ -905,8 +1018,8 @@ final class EngineController: ObservableObject {
                 let canPropagate = peer.missingSlots[slotIndex] == nil
                     && (peerSlot == nil || (box.oldPluginIdentifier != nil && peerSlot?.pluginIdentifier == box.oldPluginIdentifier))
                 if canPropagate {
-                    loadAsync(plugin, into: SlotAddress(chain: peer.id, index: box.address.index),
-                              openEditor: false, propagateLink: false)
+                    startAsyncLoad(plugin, into: SlotAddress(chain: peer.id, index: box.address.index),
+                                   openEditor: false, propagateLink: false, undoBatch: box.undoBatch)
                 }
             }
         }
@@ -955,6 +1068,7 @@ final class EngineController: ObservableObject {
         windows.reconcile()
         guard synced else { return false }
         markDirty()
+        recordSlotOrderUndo(source: source, destination: destination, from: from.index, to: to.index, reorder: false)
         return true
     }
 
@@ -967,13 +1081,19 @@ final class EngineController: ObservableObject {
             clearMissingSlot(chain, index: index)
             return
         }
+        let peers = propagateLink && removed != nil ? linkedPeers(of: chain, when: \.inserts).filter {
+            $0.slots[index]?.pluginIdentifier == removed?.pluginIdentifier
+        } : []
+        let before = slotUndoSnapshot([chain] + peers, index: address.index)
+        if let before, !allowRackDestruction(before.values, actionDescription: "Unload Plugin") { return }
+        defer { recordSlotUndo("Unload Plugin", before: before) }
         windows.close(address)
         if si_engine_unload_plugin(handle, address.chain, address.index) {
             if let removed { previews.invalidate(removed.instanceID) }
             refreshSlots(chain)
             markDirty()
-            if propagateLink, let removedID = removed?.pluginIdentifier {
-                for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots[index]?.pluginIdentifier == removedID {
+            rackUndo.withoutRecording {
+                for peer in peers {
                     unload(SlotAddress(chain: peer.id, index: address.index), chain: peer, propagateLink: false)
                 }
             }
@@ -984,6 +1104,9 @@ final class EngineController: ObservableObject {
     func clearSlots(in chain: Chain) {
         guard !showMode else { return }
         guard let handle, !loadingSlots.keys.contains(where: { $0.chain == chain.id }) else { return }
+        let before = slotUndoSnapshot([chain])
+        if let before, !allowRackDestruction(before.values, actionDescription: "Clear Plugins") { return }
+        defer { recordSlotUndo("Clear Plugins", before: before) }
         windows.close(chain: chain.id)
         for index in chain.slots.indices where chain.slots[index] != nil {
             if let old = chain.slots[index] { previews.invalidate(old.instanceID) }
@@ -1009,13 +1132,17 @@ final class EngineController: ObservableObject {
         let index = Int(address.index)
         guard let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index) else { return }
         let pluginID = chain.slots[index]?.pluginIdentifier
+        let before = slotControlSnapshot(chain, index: address.index, linked: propagateLink, power: false)
+        defer { recordSlotControlUndo(before: before, power: false) }
         if si_engine_set_slot_bypass(handle, address.chain, address.index, bypassed) {
             refreshSlots(chain)
             markDirty()
-            if propagateLink, let pluginID {
-                for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots[index]?.pluginIdentifier == pluginID {
-                    setSlotBypass(SlotAddress(chain: peer.id, index: address.index), chain: peer,
-                                  bypassed: bypassed, propagateLink: false)
+            rackUndo.withoutRecording {
+                if propagateLink, let pluginID {
+                    for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots[index]?.pluginIdentifier == pluginID {
+                        setSlotBypass(SlotAddress(chain: peer.id, index: address.index), chain: peer,
+                                      bypassed: bypassed, propagateLink: false)
+                    }
                 }
             }
         }
@@ -1026,14 +1153,18 @@ final class EngineController: ObservableObject {
         let index = Int(address.index)
         guard !showMode, let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index),
               let pluginID = chain.slots[index]?.pluginIdentifier else { return }
+        let before = slotControlSnapshot(chain, index: address.index, linked: propagateLink, power: true)
+        defer { recordSlotControlUndo(before: before, power: true) }
         if si_engine_set_slot_deactivated(handle, address.chain, address.index, deactivated) {
             refreshSlots(chain)
             poll()
             markDirty()
-            if propagateLink {
-                for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots.indices.contains(index) && peer.slots[index]?.pluginIdentifier == pluginID {
-                    setSlotDeactivated(SlotAddress(chain: peer.id, index: address.index), chain: peer,
-                                       deactivated: deactivated, propagateLink: false)
+            rackUndo.withoutRecording {
+                if propagateLink {
+                    for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots[index]?.pluginIdentifier == pluginID {
+                        setSlotDeactivated(SlotAddress(chain: peer.id, index: address.index), chain: peer,
+                                           deactivated: deactivated, propagateLink: false)
+                    }
                 }
             }
         } else { error = "Could not change plugin power." }

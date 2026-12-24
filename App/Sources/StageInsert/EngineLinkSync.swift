@@ -1,5 +1,6 @@
 import CStageInsertEngine
 import CoreGraphics
+import Foundation
 
 extension EngineController {
     func linkedCopyOverwriteTargets(from: SlotAddress, to: SlotAddress) -> [(chainName: String, pluginName: String)] {
@@ -149,6 +150,82 @@ extension EngineController {
             }
         }
         return true
+    }
+
+    func recordSlotOrderUndo(source: Chain, destination: Chain, from: Int32, to: Int32, reorder: Bool) {
+        guard rackUndo.isRecording(on: self) else { return }
+        let sourceID = source.persistentID
+        let destinationID = destination.persistentID
+        let peers = source === destination ? linkedPeers(of: source, when: \.inserts).map(\.persistentID) : []
+
+        func apply(_ engine: EngineController, reversing: Bool) -> Bool {
+            let start = reversing ? to : from
+            let end = reversing ? from : to
+            if sourceID != destinationID {
+                guard let startChain = engine.chain(forPersistentID: reversing ? destinationID : sourceID),
+                      let endChain = engine.chain(forPersistentID: reversing ? sourceID : destinationID) else { return false }
+                return engine.moveSlot(from: SlotAddress(chain: startChain.id, index: start),
+                                       to: SlotAddress(chain: endChain.id, index: end))
+            }
+            let ids = [sourceID] + peers
+            let targets = ids.compactMap { engine.chain(forPersistentID: $0) }
+            guard targets.count == ids.count else { return false }
+            var applied: [Chain] = []
+            defer { engine.windows.reconcile() }
+            for target in targets {
+                let result = engine.applySlotOrder(target, from: start, to: end, reorder: reorder)
+                switch result {
+                case .unchanged: continue
+                case .applied:
+                    applied.append(target)
+                    engine.refreshSlots(target)
+                case .failed, .rollbackFailed:
+                    engine.refreshSlots(target)
+                    var rollbackFailed = result == .rollbackFailed
+                    for changed in applied.reversed() {
+                        let rolledBack = engine.applySlotOrder(changed, from: end, to: start, reorder: reorder)
+                        if rolledBack == .failed || rolledBack == .rollbackFailed { rollbackFailed = true }
+                        engine.refreshSlots(changed)
+                    }
+                    if rollbackFailed {
+                        engine.markDirty()
+                        engine.statusMessage = "Some plugin moves could not be rolled back."
+                    }
+                    return false
+                }
+            }
+            return true
+        }
+
+        rackUndo.push(UndoEntry(title: reorder ? "Reorder Plugins" : "Move Plugin", isStructural: true,
+                                undo: { apply($0, reversing: true) }, redo: { apply($0, reversing: false) }))
+    }
+
+    func slotControlSnapshot(_ chain: Chain, index: Int32, linked: Bool, power: Bool) -> [PersistentSlotAddress: Bool] {
+        guard rackUndo.isRecording(on: self), let plugin = chain.slots[Int(index)] else { return [:] }
+        let peers = linked ? linkedPeers(of: chain, when: \.inserts) : []
+        return Dictionary(uniqueKeysWithValues: ([chain] + peers).compactMap { target in
+            guard let slot = target.slots[Int(index)], slot.pluginIdentifier == plugin.pluginIdentifier else { return nil }
+            return (PersistentSlotAddress(target, index), power ? slot.deactivated : slot.bypassed)
+        })
+    }
+
+    func recordSlotControlUndo(before: [PersistentSlotAddress: Bool], power: Bool) {
+        let after = before.keys.reduce(into: [PersistentSlotAddress: Bool]()) { result, address in
+            guard let slot = chain(forPersistentID: address.chain)?.slots[Int(address.index)] else { return }
+            result[address] = power ? slot.deactivated : slot.bypassed
+        }
+        rackUndo.recordChanges(power ? "Plugin Power" : "Plugin Bypass", structural: power, before: before, after: after) {
+            engine, target, value in
+            guard let chain = engine.chain(forPersistentID: target.chain) else { return false }
+            let address = SlotAddress(chain: chain.id, index: target.index)
+            if power {
+                engine.setSlotDeactivated(address, chain: chain, deactivated: value, propagateLink: false)
+                return chain.slots[Int(target.index)]?.deactivated == value
+            }
+            engine.setSlotBypass(address, chain: chain, bypassed: value, propagateLink: false)
+            return chain.slots[Int(target.index)]?.bypassed == value
+        }
     }
 
     func syncLinkedSlotCopies(from: SlotAddress, to: SlotAddress, chain: Chain, preview: CGImage?) {
