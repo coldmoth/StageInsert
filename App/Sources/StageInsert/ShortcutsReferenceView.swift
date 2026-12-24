@@ -29,6 +29,7 @@ struct ShortcutsReferenceView: View {
     private static let viewAndWindows: [Entry] = [
         .init("⌘M", action: "I/O Matrix"),
         .init("⌥⌘K", action: "Cue Sidebar"),
+        .init("⌥⌘M", action: "Master Meters Sidebar"),
         .init("⌥⌘W", action: "Close All Plugin Windows"),
         .init("⌘=", "⌘-", "⌘0", action: "Strip Size / Reset"),
         .init("⇧⌘P", action: "Toggle Plugin Previews"),

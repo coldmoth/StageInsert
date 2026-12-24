@@ -219,6 +219,25 @@ bool si_engine_get_chain_peak_hold(SIEngine*, int32_t chain_id, SIPeakHold* out_
 bool si_engine_reset_chain_peaks(SIEngine*, int32_t chain_id, uint32_t mask);
 void si_engine_reset_all_peaks(SIEngine*);
 
+enum { SI_MAX_OUTPUT_METERS = 64 };
+
+typedef struct {
+    int32_t output_count;
+    float output_peaks[SI_MAX_OUTPUT_METERS];
+    float output_peak_holds[SI_MAX_OUTPUT_METERS];
+    bool output_clips[SI_MAX_OUTPUT_METERS];
+    bool output_clamped[SI_MAX_OUTPUT_METERS];
+    float pfl_peak_l;
+    float pfl_peak_r;
+    float pfl_peak_hold_l;
+    float pfl_peak_hold_r;
+    bool pfl_clip;
+} SIMasterMeters;
+
+/* Poll consumes instantaneous peaks. Holds, clips, and clamp flags latch until reset. */
+bool si_engine_poll_master_meters(SIEngine* engine, SIMasterMeters* out_meters);
+void si_engine_reset_master_peaks(SIEngine* engine);
+
 uint64_t si_engine_get_slot_instance_id(SIEngine*, int32_t chain_id, int32_t slot_index);
 bool si_engine_reorder_slot(SIEngine*, int32_t chain_id, int32_t from_slot, int32_t to_slot);
 

@@ -508,7 +508,22 @@ void si_engine_reset_all_peaks(SIEngine* engine)
             chain.state->inHold.reset();
             chain.state->outHold.reset();
         }
+        core.resetMasterPeaks();
     });
+}
+
+bool si_engine_poll_master_meters(SIEngine* engine, SIMasterMeters* out_meters)
+{
+    return out_meters && withEngine(engine, [&](auto& core)
+    {
+        core.pollMasterMeters(*out_meters);
+        return true;
+    });
+}
+
+void si_engine_reset_master_peaks(SIEngine* engine)
+{
+    withEngine<0, false>(engine, [](auto& core) { core.resetMasterPeaks(); });
 }
 
 uint64_t si_engine_get_slot_instance_id(SIEngine* engine, int id, int index)

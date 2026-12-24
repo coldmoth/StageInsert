@@ -16,6 +16,8 @@ enum AppPreferenceKeys {
     static let confirmShowModeQuit = "StageInsert.confirmShowModeQuit"
     static let confirmShowModeUnlock = "StageInsert.confirmShowModeUnlock"
     static let showCueSidebar = "StageInsert.showCueSidebar"
+    static let showMasterMetersSidebar = "StageInsert.showMasterMetersSidebar"
+    static let hasCompletedSetupAssistant = "StageInsert.hasCompletedSetupAssistant"
 }
 
 enum StartupDeviceBehavior: String, CaseIterable {

@@ -8,7 +8,24 @@ struct RackPreferences: DynamicProperty {
     @AppStorage("rack.layout") var layout = RackLayout.strips
     @AppStorage("rack.showPreviews") var previews = true
     @AppStorage("rack.allowScreenCapturePreviews") var enhanced = false
-    @AppStorage(AppPreferenceKeys.showCueSidebar) var showCueSidebar = false
+    @AppStorage(AppPreferenceKeys.showCueSidebar) private var cueSidebar = false
+    @AppStorage(AppPreferenceKeys.showMasterMetersSidebar) private var masterMetersSidebar = false
+
+    var showCueSidebar: Bool {
+        get { cueSidebar && !masterMetersSidebar }
+        nonmutating set {
+            if newValue { masterMetersSidebar = false }
+            cueSidebar = newValue
+        }
+    }
+
+    var showMasterMetersSidebar: Bool {
+        get { masterMetersSidebar }
+        nonmutating set {
+            if newValue { cueSidebar = false }
+            masterMetersSidebar = newValue
+        }
+    }
     var listRowHeight: Double { min(184, max(84, listHeight)) }
     var stripWidth: Double { min(384, max(168, width)) }
 }
@@ -100,7 +117,8 @@ struct RackCommands: Commands {
     }
 
     private var routingCommandsEnabled: Bool {
-        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix && !showShortcutsReference
+        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix
+            && !showShortcutsReference && !engine.showingSetupAssistant
     }
 
     private var selectionCommandsEnabled: Bool { focus.acceptsCommands && hasSelectionOutsideSheet }
@@ -217,6 +235,12 @@ struct RackCommands: Commands {
             .disabled(!searchState.isPresented)
         }
         CommandGroup(replacing: .help) {
+            Button("Setup Assistant…") {
+                openWindow(id: "rack")
+                engine.showingSetupAssistant = true
+            }
+            .disabled(engine.showMode)
+            Button("Export Diagnostics…") { DiagnosticsExporter.export(engine: engine) }
             Button("Keyboard Shortcuts & Gestures") { showShortcutsReference.toggle() }
                 .keyboardShortcut("/", modifiers: .command)
         }
@@ -226,13 +250,19 @@ struct RackCommands: Commands {
                 .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
             Button(engine.showMode ? "Unlock Show Mode" : "Lock Show Mode") { engine.toggleShowMode() }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
-                .disabled(!engine.showMode && !engine.loadingSlots.isEmpty)
+                .disabled(!engine.showMode && (!engine.loadingSlots.isEmpty || engine.showingSetupAssistant))
             WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
             PreviewCommands(engine: engine)
-            Toggle("Show Cue Sidebar", isOn: prefs.$showCueSidebar)
-                .keyboardShortcut("k", modifiers: [.command, .option])
+            Toggle("Show Cue Sidebar", isOn: Binding(
+                get: { prefs.showCueSidebar }, set: { prefs.showCueSidebar = $0 }
+            ))
+            .keyboardShortcut("k", modifiers: [.command, .option])
+            Toggle("Show Master Meters", isOn: Binding(
+                get: { prefs.showMasterMetersSidebar }, set: { prefs.showMasterMetersSidebar = $0 }
+            ))
+            .keyboardShortcut("m", modifiers: [.command, .option])
             Button("Close All Plugin Windows") { engine.windows.closeAllInteractive() }
                 .keyboardShortcut("w", modifiers: [.command, .option])
                 .disabled(!routingCommandsEnabled)

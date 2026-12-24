@@ -112,6 +112,23 @@ struct StatusBarView: View {
                 .buttonStyle(DeskButton(signal: prefs.showCueSidebar ? Desk.blue : nil))
                 .accessibilityAddTraits(prefs.showCueSidebar ? .isSelected : [])
                 .help("Toggle Cue Sidebar (⌥⌘K)")
+            Button {
+                prefs.showMasterMetersSidebar.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Meters")
+                    if !prefs.showMasterMetersSidebar,
+                       engine.masterMeters.anyOutputClipped || engine.masterMeters.anyOutputClamped {
+                        Circle()
+                            .fill(engine.masterMeters.anyOutputClipped ? Desk.red : Desk.amber)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .buttonStyle(DeskButton(signal: prefs.showMasterMetersSidebar ? Desk.blue : nil))
+            .accessibilityAddTraits(prefs.showMasterMetersSidebar ? .isSelected : [])
+            .help("Toggle Master Meters Sidebar (⌥⌘M)")
         }
         .font(Desk.number.monospacedDigit())
         .foregroundStyle(Desk.secondary)

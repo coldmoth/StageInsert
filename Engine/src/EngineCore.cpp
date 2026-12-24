@@ -342,6 +342,25 @@ void EngineCore::audioStatus(SIAudioStatus& status) const
     }
 }
 
+void EngineCore::pollMasterMeters(SIMasterMeters& out)
+{
+    graph.pollMasterMeters(out);
+    if (device && (!playing.load(std::memory_order_relaxed) || out.output_count == 0))
+    {
+        const auto activeOutputs = device->getActiveOutputChannels().countNumberOfSetBits();
+        if (activeOutputs > 0)
+            out.output_count = std::min<int32_t>(activeOutputs, SI_MAX_OUTPUT_METERS);
+    }
+    if (out.output_count == 0)
+        out.output_count = graph.lastNonzeroOutputCount();
+}
+
+void EngineCore::resetSafetyClamps() noexcept
+{
+    graph.safetyClampCount.store(0, std::memory_order_relaxed);
+    graph.resetMasterSafetyClamps();
+}
+
 bool EngineCore::handleDeviceChange(bool reconnect)
 {
     std::lock_guard lock(controlMutex);

@@ -1011,6 +1011,91 @@ void summingBusControls()
     }
 }
 
+void masterMetering()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    SIMasterMeters meters{};
+    const auto poll = [&] { require(si_engine_poll_master_meters(e, &meters), "Poll master meters"); };
+    require(!si_engine_poll_master_meters(nullptr, &meters) && !si_engine_poll_master_meters(e, nullptr),
+            "Reject invalid master meter poll");
+    poll();
+    require(meters.output_count == 0, "No outputs before processing");
+
+    const auto first = si_engine_add_chain(e, "First stereo", true, 0, 0);
+    const auto second = si_engine_add_chain(e, "Second stereo", true, 2, 0);
+    require(first > 0 && second > 0, "Route two stereo chains to the same hardware pair");
+    require(si_engine_set_pfl_bus(e, -1, -6.0f) && si_engine_set_chain_pfl(e, first, true),
+            "Listen to the first chain with trim and no PFL hardware output");
+
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    signal.inputs[1].fill(-0.5f);
+    signal.inputs[2].fill(0.5f);
+    signal.inputs[3].fill(0.125f);
+    for (int i = 0; i < 4; ++i)
+        signal.process(engine.core);
+    poll();
+    signal.process(engine.core);
+    poll();
+    const auto trim = juce::Decibels::decibelsToGain(-6.0f);
+    require(meters.output_count == 4, "Report the offline hardware outputs");
+    near(meters.output_peaks[0], 0.75f, "Summed hardware left peak");
+    near(meters.output_peaks[1], 0.375f, "Summed hardware right peak");
+    near(meters.output_peak_holds[0], 0.75f, "Summed hardware left hold");
+    near(meters.pfl_peak_l, 0.25f * trim, "Trimmed unassigned PFL left peak");
+    near(meters.pfl_peak_r, 0.5f * trim, "Trimmed unassigned PFL right peak");
+    near(meters.pfl_peak_hold_r, 0.5f * trim, "Trimmed unassigned PFL right hold");
+    near(meters.output_peaks[2], 0.0f, "Unassigned PFL does not feed hardware");
+    require(!meters.pfl_clip && !meters.output_clips[0] && !meters.output_clamped[0], "Clean signals are not clipped");
+    poll();
+    near(meters.output_peaks[0], 0.0f, "Polling consumes the hardware peak");
+    near(meters.pfl_peak_l, 0.0f, "Polling consumes the PFL peak");
+    near(meters.output_peak_holds[0], 0.75f, "Polling preserves the hardware hold");
+
+    signal.inputs[0].fill(0.75f);
+    signal.inputs[1].fill(-0.75f);
+    signal.inputs[3].fill(-0.25f);
+    require(si_engine_set_pfl_bus(e, -1, 6.0f), "Raise PFL trim into clipping");
+    for (int i = 0; i < 4; ++i)
+        signal.process(engine.core);
+    poll();
+    near(meters.output_peaks[0], 1.25f, "Overdrive measured before the hardware clamp");
+    near(signal.outputs[0].back(), 1.0f, "Hardware output remains clamped");
+    require(meters.output_clips[0] && meters.output_clamped[0] && meters.pfl_clip, "Latch output and PFL overdrive");
+    require(meters.output_clips[1] && !meters.output_clamped[1], "Unity magnitude clips without clamping");
+    require(!meters.output_clips[2] && !meters.output_clamped[2], "Silent output stays clear");
+    SIAudioStatus status{};
+    engine.core.audioStatus(status);
+    require(status.safety_clamp_count > 0, "Count output safety clamps");
+
+    si_engine_reset_master_peaks(e);
+    poll();
+    near(meters.output_peak_holds[0], 0.0f, "Reset clears hardware holds");
+    near(meters.pfl_peak_hold_l, 0.0f, "Reset clears PFL holds");
+    near(meters.pfl_peak_hold_r, 0.0f, "Reset clears both PFL holds");
+    require(!meters.output_clips[0] && !meters.output_clips[1] && !meters.pfl_clip && meters.output_clamped[0],
+            "Peak reset clears clip latches and preserves clamp latches");
+    signal.process(engine.core);
+    si_engine_reset_all_peaks(e);
+    poll();
+    near(meters.output_peak_holds[0], 0.0f, "All-peak reset includes hardware holds");
+    near(meters.pfl_peak_hold_r, 0.0f, "All-peak reset includes PFL holds");
+    require(!meters.output_clips[0] && !meters.pfl_clip, "All-peak reset includes master clips");
+    si_engine_reset_safety_clamps(e);
+    poll();
+    engine.core.audioStatus(status);
+    require(!meters.output_clamped[0] && status.safety_clamp_count == 0, "Safety reset clears the latch and counter");
+
+    engine.core.processOfflineBlock(nullptr, 0, nullptr, 0, block);
+    poll();
+    require(meters.output_count == 4, "Zero outputs fall back to the last hardware count");
+    std::array<float*, SI_MAX_OUTPUT_METERS + 1> manyOutputs{};
+    engine.core.processOfflineBlock(nullptr, 0, manyOutputs.data(), static_cast<int>(manyOutputs.size()), block);
+    poll();
+    require(meters.output_count == SI_MAX_OUTPUT_METERS, "Limit the exposed hardware count");
+}
+
 void pflRouting()
 {
     SIEngine engine;
@@ -1758,6 +1843,7 @@ int main()
     test("Unassigned routing validation", unassignedRoutingValidation);
     test("Summing bus routing", summingBusRouting);
     test("Summing bus controls", summingBusControls);
+    test("Master metering", masterMetering);
     test("PFL routing", pflRouting);
     test("PFL fades and trim", pflFadesAndTrim);
     test("Summing bus Apple Audio Unit", summingBusAppleAU);

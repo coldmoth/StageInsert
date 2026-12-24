@@ -2,6 +2,7 @@
 
 #include "ChainProcessor.h"
 #include "AudioWorkgroupPool.h"
+#include "StageInsertEngine.h"
 #include <vector>
 
 namespace si
@@ -21,6 +22,10 @@ public:
     void publish(std::unique_ptr<AudioSnapshot>);
     void setPflBus(int32_t outputChannel, float trimDb) noexcept;
     void process(const float* const*, int, float* const*, int, int samples, int blockSize);
+    void pollMasterMeters(SIMasterMeters& out) noexcept;
+    int32_t lastNonzeroOutputCount() const noexcept { return lastNonzeroOutputChannelCount.load(std::memory_order_relaxed); }
+    void resetMasterPeaks() noexcept;
+    void resetMasterSafetyClamps() noexcept;
 
     AudioWorkgroupPool* workgroupPool = nullptr;
     std::atomic<bool>* multicoreEnabled = nullptr;
@@ -45,6 +50,12 @@ private:
     uint64_t renderBatchCounter = 0;
     std::atomic<const AudioSnapshot*> active{owned.get()};
     std::atomic<uint64_t> callbackEpoch{0};
+    std::array<std::atomic<float>, SI_MAX_OUTPUT_METERS> outputPeak{}, outputPeakHold{};
+    std::array<std::atomic<bool>, SI_MAX_OUTPUT_METERS> outputClip{}, outputClamped{};
+    std::atomic<int32_t> lastOutputChannelCount{0};
+    std::atomic<int32_t> lastNonzeroOutputChannelCount{0};
+    std::atomic<float> pflPeakL{0.0f}, pflPeakR{0.0f}, pflPeakHoldL{0.0f}, pflPeakHoldR{0.0f};
+    std::atomic<bool> pflClip{false};
     juce::AudioBuffer<float> pflBuffer;
     std::atomic<int32_t> pflOutputChannel{-1};
     std::atomic<float> pflTrimDb{0.0f};

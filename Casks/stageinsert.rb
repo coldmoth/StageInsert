@@ -1,5 +1,5 @@
 cask "stageinsert" do
-  version "0.9.0"
+  version "1.0.0"
   sha256 :no_check
 
   url "https://github.com/coldmoth/StageInsert/releases/download/v#{version}/StageInsert-#{version}-arm64.dmg"

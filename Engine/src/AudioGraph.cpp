@@ -4,6 +4,60 @@
 
 namespace si
 {
+namespace
+{
+void atomicMax(std::atomic<float>& peak, float value) noexcept
+{
+    auto current = peak.load(std::memory_order_relaxed);
+    if (value > current && !peak.compare_exchange_weak(current, value, std::memory_order_relaxed))
+    {
+        // The graph is the only writer of nonzero values. A poll or reset can only clear
+        // the peak, so a store after a failed CAS also handles spurious failure without retrying.
+        peak.store(value, std::memory_order_relaxed);
+    }
+}
+
+float meterMagnitude(float value) noexcept
+{
+    return std::isfinite(value) ? std::abs(value) : 16.0f;
+}
+}
+
+void AudioGraph::pollMasterMeters(SIMasterMeters& out) noexcept
+{
+    out.output_count = lastOutputChannelCount.load(std::memory_order_relaxed);
+    for (int c = 0; c < SI_MAX_OUTPUT_METERS; ++c)
+    {
+        out.output_peaks[c] = outputPeak[c].exchange(0.0f, std::memory_order_relaxed);
+        out.output_peak_holds[c] = outputPeakHold[c].load(std::memory_order_relaxed);
+        out.output_clips[c] = outputClip[c].load(std::memory_order_relaxed);
+        out.output_clamped[c] = outputClamped[c].load(std::memory_order_relaxed);
+    }
+    out.pfl_peak_l = pflPeakL.exchange(0.0f, std::memory_order_relaxed);
+    out.pfl_peak_r = pflPeakR.exchange(0.0f, std::memory_order_relaxed);
+    out.pfl_peak_hold_l = pflPeakHoldL.load(std::memory_order_relaxed);
+    out.pfl_peak_hold_r = pflPeakHoldR.load(std::memory_order_relaxed);
+    out.pfl_clip = pflClip.load(std::memory_order_relaxed);
+}
+
+void AudioGraph::resetMasterPeaks() noexcept
+{
+    for (int c = 0; c < SI_MAX_OUTPUT_METERS; ++c)
+    {
+        outputPeakHold[c].store(0.0f, std::memory_order_relaxed);
+        outputClip[c].store(false, std::memory_order_relaxed);
+    }
+    pflPeakHoldL.store(0.0f, std::memory_order_relaxed);
+    pflPeakHoldR.store(0.0f, std::memory_order_relaxed);
+    pflClip.store(false, std::memory_order_relaxed);
+}
+
+void AudioGraph::resetMasterSafetyClamps() noexcept
+{
+    for (auto& clamped : outputClamped)
+        clamped.store(false, std::memory_order_relaxed);
+}
+
 AudioGraph::~AudioGraph()
 {
     if (workgroupPool && workgroupPool->inFlightWorkerCount() > 0) {
@@ -54,6 +108,10 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
                          int outputCount, int samples, int blockSize)
 {
     juce::ScopedNoDenormals noDenormals;
+    const auto meteredOutputs = std::min<int32_t>(outputCount, SI_MAX_OUTPUT_METERS);
+    if (meteredOutputs > 0)
+        lastNonzeroOutputChannelCount.store(meteredOutputs, std::memory_order_relaxed);
+    lastOutputChannelCount.store(meteredOutputs, std::memory_order_relaxed);
     for (int c = 0; c < outputCount; ++c)
         if (outputs[c])
             std::fill_n(outputs[c], samples, 0.0f);
@@ -136,6 +194,7 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
         hasProcessedBlock = true;
 
         pflTrimRamp.setTargetValue(juce::Decibels::decibelsToGain(pflTrimDb.load(std::memory_order_relaxed)));
+        float blockPflL = 0.0f, blockPflR = 0.0f;
         for (int i = 0; i < count; ++i)
         {
             if (activePflOut != desiredPflOut)
@@ -160,7 +219,10 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
                 pflRouteRamp.setTargetValue(activePflOut >= 0 ? 1.0f : 0.0f);
             }
 
-            const auto gain = pflTrimRamp.getNextValue() * pflRouteRamp.getNextValue();
+            const auto trimGain = pflTrimRamp.getNextValue();
+            blockPflL = std::max(blockPflL, meterMagnitude(pflL[i] * trimGain));
+            blockPflR = std::max(blockPflR, meterMagnitude(pflR[i] * trimGain));
+            const auto gain = trimGain * pflRouteRamp.getNextValue();
             if (activePflOut >= 0 && activePflOut < outputCount && gain > 0.0f)
             {
                 if (auto* left = outputs[activePflOut])
@@ -170,16 +232,40 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
                         right[offset + i] += pflR[i] * gain;
             }
         }
+        atomicMax(pflPeakL, blockPflL);
+        atomicMax(pflPeakR, blockPflR);
+        atomicMax(pflPeakHoldL, blockPflL);
+        atomicMax(pflPeakHoldR, blockPflR);
+        if (blockPflL >= 1.0f || blockPflR >= 1.0f)
+            pflClip.store(true, std::memory_order_relaxed);
 
         for (int c = 0; c < outputCount; ++c)
-            if (auto* channel = outputs[c])
-                for (int i = offset; i < offset + count; ++i)
-                {
-                    const auto value = channel[i];
-                    if (!std::isfinite(value) || value < -1.0f || value > 1.0f)
-                        safetyTriggered.store(true, std::memory_order_relaxed);
-                    channel[i] = sanitize(value);
-                }
+        {
+            auto* channel = outputs[c];
+            if (!channel) continue;
+
+            float chPeak = 0.0f;
+            bool chClamped = false;
+            for (int i = offset; i < offset + count; ++i)
+            {
+                const auto value = channel[i];
+                const auto magnitude = meterMagnitude(value);
+                chPeak = std::max(chPeak, magnitude);
+                chClamped |= magnitude > 1.0f;
+                channel[i] = sanitize(value);
+            }
+            if (chClamped)
+                safetyTriggered.store(true, std::memory_order_relaxed);
+            if (c < meteredOutputs)
+            {
+                atomicMax(outputPeak[c], chPeak);
+                atomicMax(outputPeakHold[c], chPeak);
+                if (chPeak >= 1.0f)
+                    outputClip[c].store(true, std::memory_order_relaxed);
+                if (chClamped)
+                    outputClamped[c].store(true, std::memory_order_relaxed);
+            }
+        }
         offset += count;
     }
     if (safetyTriggered.load(std::memory_order_relaxed)) safetyClampCount.fetch_add(1, std::memory_order_relaxed);

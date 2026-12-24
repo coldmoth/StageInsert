@@ -23,3 +23,7 @@ _deps/
 # Logs & temporary captures
 *.log
 /tmp/
+
+# Local agent working state (not published)
+.agents/STATE.md
+.agents/RELEASE_PLAN.md

@@ -7,6 +7,7 @@ enum RackLayout: String, CaseIterable {
 
 struct TopBarView: View {
     @ObservedObject var engine: EngineController
+    private var prefs = RackPreferences()
     @State private var showDevice = false
     @State private var showLinkSettings = false
     @State private var linkTab = 0
@@ -56,12 +57,16 @@ struct TopBarView: View {
                 .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
             if clamps > 0 {
                 Button("SAFE " + (compact && clamps > 999 ? "999+" : String(clamps))) {
-                    engine.resetSafetyClamps()
+                    if NSEvent.modifierFlags.contains(.option) {
+                        engine.resetSafetyClamps()
+                    } else {
+                        prefs.showMasterMetersSidebar = true
+                    }
                 }
                 .buttonStyle(DeskButton(signal: Desk.amber))
                 .monospacedDigit()
                 .fixedSize()
-                .help("Output safety clamp / NaN guard triggered \(clamps) block(s) — click to clear")
+                .help("Output safety clamp / NaN guard triggered \(clamps) block(s) — click to view outputs, Option-click to reset")
             }
             Spacer(minLength: 4)
             Button("I/O") { engine.showingIOMatrix = true }

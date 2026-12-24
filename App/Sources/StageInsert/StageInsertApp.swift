@@ -72,8 +72,20 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
                     self.pendingOpenURL = nil
                     self.engine.openSession(from: queued, confirmDirty: true)
                 }
+                self.offerSetupAssistant()
             }
         }
+    }
+
+    private func offerSetupAssistant() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: AppPreferenceKeys.hasCompletedSetupAssistant) else { return }
+        guard !requestedFileOpen, engine.sessionURL == nil, !engine.hadCachedPluginsAtStartup,
+              !engine.showMode, SessionStore.recentURLs().isEmpty else {
+            defaults.set(true, forKey: AppPreferenceKeys.hasCompletedSetupAssistant)
+            return
+        }
+        engine.showingSetupAssistant = true
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -89,6 +101,11 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     private func openFile(at url: URL) -> Bool {
         guard !engine.showMode else { return false }
         requestedFileOpen = true
+        engine.showingSetupAssistant = false
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: AppPreferenceKeys.hasCompletedSetupAssistant) {
+            defaults.set(true, forKey: AppPreferenceKeys.hasCompletedSetupAssistant)
+        }
         if engine.handle == nil || offeringRecovery {
             pendingOpenURL = url
         } else {
@@ -124,7 +141,8 @@ private struct RackView: View {
     @State private var anchor: Int32?
 
     private var isModalSheetPresented: Bool {
-        engine.picking != nil || engine.showingPluginManager || engine.showingIOMatrix || showShortcutsReference
+        engine.showingSetupAssistant || engine.picking != nil || engine.showingPluginManager
+            || engine.showingIOMatrix || showShortcutsReference
     }
 
     var body: some View {
@@ -138,7 +156,9 @@ private struct RackView: View {
                 Color.black.opacity(0.58)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
-                    .onTapGesture(perform: dismissActiveModal)
+                    .onTapGesture {
+                        if !engine.showingSetupAssistant { dismissActiveModal() }
+                    }
                     .accessibilityHidden(true)
 
                 let shape = RoundedRectangle(cornerRadius: 6)
@@ -202,7 +222,9 @@ private struct RackView: View {
 
     @ViewBuilder
     private var activeModal: some View {
-        if showShortcutsReference {
+        if engine.showingSetupAssistant {
+            SetupAssistantView(engine: engine, onComplete: completeSetupAssistant)
+        } else if showShortcutsReference {
             ShortcutsReferenceView(onClose: { showShortcutsReference = false })
         } else if let address = engine.picking {
             PluginPickerSheet(engine: engine, address: address, onDismiss: { engine.picking = nil })
@@ -214,8 +236,15 @@ private struct RackView: View {
         }
     }
 
+    private func completeSetupAssistant() {
+        UserDefaults.standard.set(true, forKey: AppPreferenceKeys.hasCompletedSetupAssistant)
+        engine.showingSetupAssistant = false
+    }
+
     private func dismissActiveModal() {
-        if showShortcutsReference {
+        if engine.showingSetupAssistant {
+            completeSetupAssistant()
+        } else if showShortcutsReference {
             showShortcutsReference = false
         } else if engine.picking != nil {
             engine.picking = nil
@@ -272,7 +301,11 @@ private struct RackView: View {
                         }
                     }
                 }
-                if prefs.showCueSidebar {
+                if prefs.showMasterMetersSidebar {
+                    Rectangle().fill(Desk.border).frame(width: Desk.hairline)
+                    MasterMetersSidebarView(engine: engine, onClose: { prefs.showMasterMetersSidebar = false })
+                        .frame(width: 264)
+                } else if prefs.showCueSidebar {
                     Rectangle().fill(Desk.border).frame(width: Desk.hairline)
                     SnapshotSidebarView(engine: engine, onClose: { prefs.showCueSidebar = false })
                         .frame(width: 264)

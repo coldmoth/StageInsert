@@ -27,7 +27,9 @@ public:
     void audioStatus(SIAudioStatus&) const;
     void resetDropouts() { dropouts.store(0, std::memory_order_relaxed); }
     void resetPeakCpu() { peakCpuResetRequested.store(true, std::memory_order_relaxed); peakCpuLoad.store(0.0f, std::memory_order_relaxed); }
-    void resetSafetyClamps() { graph.safetyClampCount.store(0, std::memory_order_relaxed); }
+    void pollMasterMeters(SIMasterMeters& out);
+    void resetMasterPeaks() noexcept { graph.resetMasterPeaks(); }
+    void resetSafetyClamps() noexcept;
     void setMulticoreEnabled(bool enabled) { multicoreEnabled.store(enabled, std::memory_order_relaxed); }
     bool getMulticoreEnabled() const { return multicoreEnabled.load(std::memory_order_relaxed); }
 

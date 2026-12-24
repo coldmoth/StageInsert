@@ -25,6 +25,42 @@ struct AudioDeviceCapabilities {
     let bufferSizes: [Int32]
 }
 
+struct MasterMeterState {
+    var outputCount = 0
+    var outputPeaks: [Float] = []
+    var outputPeakHolds: [Float] = []
+    var outputClips: [Bool] = []
+    var outputClamped: [Bool] = []
+    var pflPeakL: Float = 0
+    var pflPeakR: Float = 0
+    var pflPeakHoldL: Float = 0
+    var pflPeakHoldR: Float = 0
+    var pflClip = false
+
+    var anyOutputClipped: Bool { outputClips.contains(true) }
+    var anyOutputClamped: Bool { outputClamped.contains(true) }
+
+    init() {}
+
+    init(_ raw: SIMasterMeters) {
+        outputCount = min(Int(SI_MAX_OUTPUT_METERS), max(0, Int(raw.output_count)))
+        func channels<Tuple, Value>(_ tuple: Tuple, as type: Value.Type) -> [Value] {
+            withUnsafeBytes(of: tuple) { bytes in
+                Array(bytes.bindMemory(to: type).prefix(outputCount))
+            }
+        }
+        outputPeaks = channels(raw.output_peaks, as: Float.self)
+        outputPeakHolds = channels(raw.output_peak_holds, as: Float.self)
+        outputClips = channels(raw.output_clips, as: Bool.self)
+        outputClamped = channels(raw.output_clamped, as: Bool.self)
+        pflPeakL = raw.pfl_peak_l
+        pflPeakR = raw.pfl_peak_r
+        pflPeakHoldL = raw.pfl_peak_hold_l
+        pflPeakHoldR = raw.pfl_peak_hold_r
+        pflClip = raw.pfl_clip
+    }
+}
+
 struct Plugin: Identifiable {
     let id: String
     let name: String
@@ -235,6 +271,11 @@ final class EngineController: ObservableObject {
     @Published var picking: SlotAddress?
     @Published var showingPluginManager = false
     @Published var showingIOMatrix = false
+    @Published var showingSetupAssistant = false
+    @Published private(set) var masterMeters = MasterMeterState()
+    private(set) var hadCachedPluginsAtStartup = false
+
+    var safetyClampCount: UInt64 { audio.safety_clamp_count }
 
     var inputDevice: String { cString(audio.input_device) }
     var outputDevice: String { cString(audio.output_device) }
@@ -275,6 +316,8 @@ final class EngineController: ObservableObject {
         }
         windows.registerCallback(engine)
         si_engine_load_cached_plugins(engine)
+        // The fast Apple AU scan also finds plugins on a clean install.
+        hadCachedPluginsAtStartup = si_engine_get_plugin_count(engine) > 0
         si_engine_scan_apple_aus_fast(engine)
         refreshPlugins()
         blacklistedCount = max(0, si_engine_get_blacklist_count(engine))
@@ -335,6 +378,7 @@ final class EngineController: ObservableObject {
             audio = status
             if reconnected { refreshDevices() }
         }
+        pollMasterMeters()
         let now = ProcessInfo.processInfo.systemUptime
         latencyTick = (latencyTick + 1) % 8
         for chain in chains {
@@ -437,6 +481,20 @@ final class EngineController: ObservableObject {
         guard let handle else { return }
         si_engine_reset_peak_cpu(handle)
         poll()
+    }
+
+    private func pollMasterMeters() {
+        guard let handle else { return }
+        var raw = SIMasterMeters()
+        if si_engine_poll_master_meters(handle, &raw) {
+            masterMeters = MasterMeterState(raw)
+        }
+    }
+
+    func resetMasterPeaks() {
+        guard let handle else { return }
+        si_engine_reset_master_peaks(handle)
+        pollMasterMeters()
     }
 
     func resetSafetyClamps() {
@@ -796,6 +854,7 @@ final class EngineController: ObservableObject {
     func resetAllPeaks() {
         guard let handle else { return }
         si_engine_reset_all_peaks(handle)
+        si_engine_reset_master_peaks(handle)
         poll()
     }
 

@@ -163,6 +163,11 @@ enum SessionStore {
         return try decode(data)
     }
 
+    static var defaultProjectsDirectory: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("StageInsert", isDirectory: true)
+    }
+
     static func recentURLs() -> [URL] {
         let paths = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
         var seen = Set<String>()
@@ -199,6 +204,9 @@ enum SessionStore {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [fileType, .json]
+        if let directory = defaultProjectsDirectory, FileManager.default.fileExists(atPath: directory.path) {
+            panel.directoryURL = directory
+        }
         return panel.runModal() == .OK ? panel.url : nil
     }
 
@@ -343,10 +351,16 @@ extension EngineController {
 
     @discardableResult
     func saveSessionAs() -> Bool {
-        guard let url = SessionStore.runSavePanel(
-            suggestedName: sessionTitle,
-            directory: sessionURL?.deletingLastPathComponent()
-        ) else {
+        let directory: URL?
+        if let sessionURL {
+            directory = sessionURL.deletingLastPathComponent()
+        } else {
+            directory = SessionStore.defaultProjectsDirectory
+            if let directory {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+        }
+        guard let url = SessionStore.runSavePanel(suggestedName: sessionTitle, directory: directory) else {
             return false
         }
         return saveSession(to: url)
