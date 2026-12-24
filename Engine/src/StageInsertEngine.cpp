@@ -25,10 +25,13 @@ auto withEngine(SIEngine* engine, Operation operation) noexcept
     {
         // C callers cannot handle C++ exceptions.
     }
+    using Result = std::invoke_result_t<Operation, si::EngineCore&>;
     if constexpr (Error != 0)
         return Error;
+    else if constexpr (std::is_void_v<Result>)
+        return;
     else
-        return std::invoke_result_t<Operation, si::EngineCore&>{};
+        return Result{};
 }
 
 void copyError(char* buffer, int32_t size, const juce::String& error)
