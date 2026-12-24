@@ -4,11 +4,8 @@
 #include "CoreAudioMonitor.h"
 #include <array>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
 #include <map>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include "PluginHost.h"
 #include "PluginLoadDiagnostics.h"
@@ -103,13 +100,13 @@ private:
         double rate;
         int size;
         int width;
+        bool completed = false;
     };
 
-    void runPluginLoader();
     LoadOutcome createLoadSlot(const PluginLoadDiagnostics::Handle&, const std::optional<juce::PluginDescription>&,
                                const juce::String& identifier, int width, double rate, int size);
-    void completeAsyncLoad(const AsyncLoad&, LoadOutcome, bool createOnMessageThread);
-    void postAsyncLoad(std::shared_ptr<AsyncLoad>, LoadOutcome);
+    void startAsyncLoad(std::shared_ptr<AsyncLoad>);
+    void completeAsyncLoad(std::shared_ptr<AsyncLoad>, LoadOutcome);
     bool validateAsyncSlot(const AsyncLoad&, juce::String& error) const;
     void publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot);
     int cloneSlot(const Slot&, std::shared_ptr<Slot>&);
@@ -156,12 +153,7 @@ private:
     std::array<LinkGroup, SI_MAX_LINK_GROUPS> linkGroups;
     std::map<std::pair<uint64_t, int32_t>, EchoRecord> recentMirrors;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
-    std::mutex loaderMutex;
-    std::condition_variable loaderReady;
-    std::deque<std::shared_ptr<AsyncLoad>> loaderJobs;
-    bool stopping = false;
-    juce::WaitableEvent loaderExited;
-    std::thread loader;
+    std::vector<std::shared_ptr<AsyncLoad>> pendingLoads;
 };
 
 template <size_t Size>

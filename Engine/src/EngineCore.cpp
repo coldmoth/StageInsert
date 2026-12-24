@@ -4,7 +4,8 @@
 #include <cmath>
 #include <limits>
 #include <CoreAudio/CoreAudio.h>
-#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <cstdlib>
 #include <vector>
 
 namespace si
@@ -94,46 +95,14 @@ EngineCore::~EngineCore()
 {
     alive->store(false);
     paramQueue->active.store(false, std::memory_order_relaxed);
+    loadDiagnostics.cancelAll();
     {
-        std::lock_guard lock(loaderMutex);
-        stopping = true;
-        loadDiagnostics.cancelAll();
-        loaderJobs.clear();
-    }
-    loaderReady.notify_one();
-    if (loader.joinable())
-    {
-        // JUCE can post AU cleanup to the main thread and wait for it from the
-        // loader. Keep dispatching during the join so cleanup can complete.
-        if (const auto* manager = juce::MessageManager::getInstanceWithoutCreating();
-            manager && manager->isThisTheMessageThread())
-            while (!loaderExited.wait(0))
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
-        loader.join();
+        std::lock_guard lock(controlMutex);
+        pendingLoads.clear();
     }
     if (deviceMonitor) deviceMonitor->stopMonitoring();
     closeDevice();
     deviceMonitor.reset();
-}
-
-void EngineCore::runPluginLoader()
-{
-    for (;;)
-    {
-        std::shared_ptr<AsyncLoad> job;
-        {
-            std::unique_lock lock(loaderMutex);
-            loaderReady.wait(lock, [this] { return stopping || !loaderJobs.empty(); });
-            if (stopping)
-                break;
-            job = std::move(loaderJobs.front());
-            loaderJobs.pop_front();
-        }
-        auto outcome = createLoadSlot(job->request, job->description, job->identifier,
-                                      job->width, job->rate, job->size);
-        postAsyncLoad(std::move(job), std::move(outcome));
-    }
-    loaderExited.signal();
 }
 
 juce::StringArray EngineCore::deviceNames()
@@ -883,13 +852,7 @@ EngineCore::LoadOutcome EngineCore::createLoadSlot(const PluginLoadDiagnostics::
             return outcome;
         }
 
-        bool timedOut = false;
-        auto plugin = description->pluginFormatName == "AudioUnit"
-            ? plugins.createDirectAU(*description, rate, size, outcome.error, 30000,
-                                     &request->cancelRequested, &timedOut)
-            : plugins.create(*description, rate, size, outcome.error);
-        if (timedOut)
-            outcome.phase = SI_LOAD_PHASE_TIMED_OUT;
+        auto plugin = plugins.create(*description, rate, size, outcome.error);
         if (plugin && loadDiagnostics.enter(request, SI_LOAD_PHASE_PREPARING))
             outcome.slot = prepareSlot(std::move(plugin), description->pluginFormatName, identifier,
                                        width, rate, size, outcome.error, paramQueue);
@@ -906,84 +869,70 @@ EngineCore::LoadOutcome EngineCore::createLoadSlot(const PluginLoadDiagnostics::
 
 bool EngineCore::loadPlugin(int32_t id, int index, const char* identifier, juce::String& error)
 {
-    const auto pluginIdentifier = identifier ? juce::String::fromUTF8(identifier) : juce::String{};
-    const auto request = loadDiagnostics.begin(id, index, pluginIdentifier);
+    const auto name = identifier ? juce::String::fromUTF8(identifier) : juce::String{};
+    const auto request = loadDiagnostics.begin(id, index, name);
     LoadOutcome outcome;
     uint64_t instance = 0;
     try
     {
-        std::lock_guard lock(controlMutex);
-        const auto* chain = findChain(id);
-        if (!chain || !validSlot(index) || !identifier)
-            outcome.error = "Invalid chain, slot, or plugin identifier.";
-        else
+        AsyncLoad load{};
+        load.chain = id;
+        load.index = index;
         {
-            const auto description = plugins.findDescription(pluginIdentifier);
-            if (description)
-                loadDiagnostics.describe(request, *description);
-            outcome = createLoadSlot(request, description, pluginIdentifier, chain->width, sampleRate, blockSize);
-            if (outcome.slot && loadDiagnostics.enter(request, SI_LOAD_PHASE_PUBLISHING))
+            std::lock_guard lock(controlMutex);
+            const auto* chain = findChain(id);
+            if (!chain || !validSlot(index) || !identifier)
+                outcome.error = "Invalid chain, slot, or plugin identifier.";
+            else
             {
-                instance = outcome.slot->instanceID;
-                publishSlot(id, index, std::move(outcome.slot));
-                outcome.error.clear();
-                outcome.phase = SI_LOAD_PHASE_COMPLETED;
+                load.expectedInstanceId = chain->slots[index] ? chain->slots[index]->instanceID : 0;
+                load.width = chain->width;
+                load.rate = sampleRate;
+                load.size = blockSize;
+                load.description = plugins.findDescription(name);
+            }
+        }
+        if (outcome.error.isEmpty())
+        {
+            if (load.description) loadDiagnostics.describe(request, *load.description);
+            outcome = createLoadSlot(request, load.description, name, load.width, load.rate, load.size);
+            std::lock_guard lock(controlMutex);
+            if (outcome.slot && validateAsyncSlot(load, outcome.error))
+            {
+                if (load.rate != sampleRate || load.size != blockSize)
+                    outcome.slot->prepare(sampleRate, blockSize);
+                if (loadDiagnostics.enter(request, SI_LOAD_PHASE_PUBLISHING))
+                {
+                    instance = outcome.slot->instanceID;
+                    publishSlot(id, index, std::move(outcome.slot));
+                    outcome.error.clear();
+                    outcome.phase = SI_LOAD_PHASE_COMPLETED;
+                }
             }
         }
     }
-    catch (...)
-    {
-        outcome.error = "Plugin loading failed.";
-    }
+    catch (...) { outcome.error = "Plugin loading failed."; }
     error = outcome.error;
     return loadDiagnostics.finish(request, outcome.phase, error, instance) == 0;
 }
 
 bool EngineCore::loadPluginAsync(int32_t id, int index, const char* identifier, LoadPluginCallback callback)
 {
-    std::lock_guard controlLock(controlMutex);
+    std::lock_guard lock(controlMutex);
     const auto* chain = findChain(id);
     if (!alive->load() || !chain || !validSlot(index) || !identifier || !*identifier || !callback)
         return false;
-
-    const auto pluginIdentifier = juce::String::fromUTF8(identifier);
-    auto description = plugins.findDescription(pluginIdentifier);
-    const bool isAU = description && description->pluginFormatName == "AudioUnit";
-    auto load = std::make_shared<AsyncLoad>(AsyncLoad{
-        {}, std::move(description), pluginIdentifier, std::move(callback), id, index,
-        chain->slots[index] ? chain->slots[index]->instanceID : 0, sampleRate, blockSize, chain->width
-    });
-
-    std::lock_guard loaderLock(loaderMutex);
-    if (stopping)
-        return false;
-    load->request = loadDiagnostics.begin(id, index, pluginIdentifier);
-    if (load->description)
-        loadDiagnostics.describe(load->request, *load->description);
-
-    try
-    {
-        if (isAU)
-        {
-            if (!loader.joinable())
-                loader = std::thread([this] { runPluginLoader(); });
-            loaderJobs.push_back(load);
-            loaderReady.notify_one();
-            return true;
-        }
-
-        if (juce::MessageManager::callAsync([this, lifetime = alive, load]
-        {
-            if (lifetime->load())
-                completeAsyncLoad(*load, {}, true);
-        }))
-            return true;
-    }
-    catch (...)
-    {
-        // Scheduling failed before the load was accepted.
-    }
-
+    const auto name = juce::String::fromUTF8(identifier);
+    auto load = std::make_shared<AsyncLoad>(AsyncLoad{ {}, plugins.findDescription(name), name,
+        std::move(callback), id, index, chain->slots[index] ? chain->slots[index]->instanceID : 0,
+        sampleRate, blockSize, chain->width });
+    load->request = loadDiagnostics.begin(id, index, name);
+    if (load->description) loadDiagnostics.describe(load->request, *load->description);
+    pendingLoads.push_back(load);
+    if (juce::MessageManager::callAsync([this, lifetime = alive, load]
+        { if (lifetime->load()) startAsyncLoad(load); }))
+        return true;
+    std::erase(pendingLoads, load);
     juce::String error = "Could not schedule plugin load.";
     loadDiagnostics.finish(load->request, SI_LOAD_PHASE_FAILED, error);
     return false;
@@ -992,105 +941,116 @@ bool EngineCore::loadPluginAsync(int32_t id, int index, const char* identifier, 
 bool EngineCore::validateAsyncSlot(const AsyncLoad& load, juce::String& error) const
 {
     const auto* chain = findChain(load.chain);
-    if (!chain)
-    {
-        error = "Channel was removed while loading plugin.";
-        return false;
-    }
+    if (!chain) { error = "Channel was removed while loading plugin."; return false; }
     const auto& slot = chain->slots[load.index];
     if ((slot ? slot->instanceID : 0) != load.expectedInstanceId)
-    {
-        error = "Slot changed while loading plugin.";
-        return false;
-    }
+    { error = "Slot changed while loading plugin."; return false; }
     return true;
 }
 
-void EngineCore::completeAsyncLoad(const AsyncLoad& load, LoadOutcome outcome, bool createOnMessageThread)
+void EngineCore::startAsyncLoad(std::shared_ptr<AsyncLoad> load)
 {
-    uint64_t instance = 0;
-    if (!load.request->cancelRequested.load() && outcome.phase != SI_LOAD_PHASE_TIMED_OUT)
+    if (load->completed) return;
+    LoadOutcome outcome;
+    if (load->request->cancelRequested.load()) { completeAsyncLoad(load, std::move(outcome)); return; }
     {
-        try
+        std::lock_guard lock(controlMutex);
+        if (!validateAsyncSlot(*load, outcome.error)) { /* finish after unlocking */ }
+        else
         {
-            std::lock_guard lock(controlMutex);
-            if (validateAsyncSlot(load, outcome.error))
-            {
-                if (createOnMessageThread)
-                    outcome = createLoadSlot(load.request, load.description, load.identifier,
-                                             findChain(load.chain)->width, sampleRate, blockSize);
-                else if (outcome.slot && (sampleRate != load.rate || blockSize != load.size)
-                         && loadDiagnostics.enter(load.request, SI_LOAD_PHASE_PREPARING))
-                    outcome.slot->prepare(sampleRate, blockSize);
-
-                if (outcome.slot && validateAsyncSlot(load, outcome.error)
-                    && loadDiagnostics.enter(load.request, SI_LOAD_PHASE_PUBLISHING))
-                {
-                    instance = outcome.slot->instanceID;
-                    publishSlot(load.chain, load.index, std::move(outcome.slot));
-                    outcome.error.clear();
-                    outcome.phase = SI_LOAD_PHASE_COMPLETED;
-                }
-            }
-        }
-        catch (...)
-        {
-            outcome.error = "Plugin loading failed.";
+            load->width = findChain(load->chain)->width;
+            load->rate = sampleRate;
+            load->size = blockSize;
         }
     }
-    const auto result = loadDiagnostics.finish(load.request, outcome.phase, outcome.error, instance);
-    load.callback(load.chain, load.index, result, outcome.error);
-}
-
-void EngineCore::postAsyncLoad(std::shared_ptr<AsyncLoad> load, LoadOutcome outcome)
-{
-    if (!alive->load())
+    if (outcome.error.isNotEmpty()) { completeAsyncLoad(load, std::move(outcome)); return; }
+    if (!load->description || !plugins.requiresAsyncInstantiation(*load->description))
     {
-        if (outcome.slot)
-            disposeOnMessageThread([slot = std::move(outcome.slot)]() mutable { slot.reset(); });
+        outcome = createLoadSlot(load->request, load->description, load->identifier, load->width, load->rate, load->size);
+        completeAsyncLoad(load, std::move(outcome));
         return;
     }
-
-    auto pending = std::make_shared<LoadOutcome>(std::move(outcome));
+    if (!loadDiagnostics.enter(load->request, SI_LOAD_PHASE_CREATING))
+    { completeAsyncLoad(load, std::move(outcome)); return; }
+    auto timeout = 30000L;
+    const auto setting = juce::SystemStats::getEnvironmentVariable("STAGEINSERT_PLUGIN_LOAD_TIMEOUT_MS", {});
+    const auto* value = setting.toRawUTF8();
+    char* end = nullptr;
+    const auto parsed = std::strtol(value, &end, 10);
+    if (end != value && *end == '\0') timeout = std::clamp(parsed, 100L, 120000L);
+    auto timer = new std::function<void()>([this, lifetime = alive, load]
+    {
+        if (!lifetime->load() || load->completed) return;
+        LoadOutcome expired;
+        expired.phase = SI_LOAD_PHASE_TIMED_OUT;
+        expired.error = "Plugin load timed out.";
+        completeAsyncLoad(load, std::move(expired));
+    });
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, timeout * NSEC_PER_MSEC), dispatch_get_main_queue(), timer,
+        [](void* p) { std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(p)); (*task)(); });
     try
     {
-        if (juce::MessageManager::callAsync([this, lifetime = alive, load, pending]
-        {
-            if (lifetime->load())
-                completeAsyncLoad(*load, std::move(*pending), false);
-            else
-                pending->slot.reset();
-        }))
-            return;
+        plugins.createAsync(*load->description, load->rate, load->size,
+            [this, lifetime = alive, load](std::unique_ptr<juce::AudioPluginInstance> plugin, const juce::String& error)
+            {
+                auto holder = std::make_shared<std::unique_ptr<juce::AudioPluginInstance>>(std::move(plugin));
+                disposeOnMessageThread([this, lifetime, load, holder, error]() mutable
+                {
+                    if (!lifetime->load() || load->completed) { holder->reset(); return; }
+                    LoadOutcome result;
+                    result.error = error;
+                    try
+                    {
+                        if (*holder && loadDiagnostics.enter(load->request, SI_LOAD_PHASE_PREPARING))
+                            result.slot = prepareSlot(std::move(*holder), load->description->pluginFormatName,
+                                                      load->identifier, load->width, load->rate, load->size,
+                                                      result.error, paramQueue);
+                    }
+                    catch (...) { result.error = "Plugin loading failed."; }
+                    holder->reset();
+                    completeAsyncLoad(load, std::move(result));
+                });
+            });
     }
-    catch (...)
+    catch (...) { outcome.error = "Plugin loading failed."; completeAsyncLoad(load, std::move(outcome)); }
+}
+
+void EngineCore::completeAsyncLoad(std::shared_ptr<AsyncLoad> load, LoadOutcome outcome)
+{
+    if (load->completed) return;
+    load->completed = true;
+    uint64_t instance = 0;
+    try
     {
-        // The message queue is unavailable. Never deliver callbacks from the loader.
+        std::lock_guard lock(controlMutex);
+        std::erase(pendingLoads, load);
+        if (!load->request->cancelRequested.load() && outcome.slot && validateAsyncSlot(*load, outcome.error))
+        {
+            if (sampleRate != load->rate || blockSize != load->size)
+                outcome.slot->prepare(sampleRate, blockSize);
+            if (loadDiagnostics.enter(load->request, SI_LOAD_PHASE_PUBLISHING))
+            {
+                instance = outcome.slot->instanceID;
+                publishSlot(load->chain, load->index, std::move(outcome.slot));
+                outcome.error.clear();
+                outcome.phase = SI_LOAD_PHASE_COMPLETED;
+            }
+        }
     }
-
-    if (pending->slot)
-        disposeOnMessageThread([slot = std::move(pending->slot)]() mutable { slot.reset(); });
-
-    juce::String error = "Could not schedule plugin load completion.";
-    loadDiagnostics.finish(load->request, SI_LOAD_PHASE_FAILED, error);
+    catch (...) { outcome.error = "Plugin loading failed."; }
+    const auto result = loadDiagnostics.finish(load->request, outcome.phase, outcome.error, instance);
+    load->callback(load->chain, load->index, result, outcome.error);
 }
 
 bool EngineCore::cancelPluginLoad(int32_t id, int index)
 {
-    std::lock_guard lock(loaderMutex);
-    if (!loadDiagnostics.cancel(id, index))
-        return false;
-    for (auto it = loaderJobs.begin(); it != loaderJobs.end();)
-    {
-        if ((*it)->chain == id && (*it)->index == index)
-        {
-            auto load = std::move(*it);
-            it = loaderJobs.erase(it);
-            postAsyncLoad(std::move(load), {});
-        }
-        else
-            ++it;
-    }
+    if (!loadDiagnostics.cancel(id, index)) return false;
+    std::lock_guard lock(controlMutex);
+    for (const auto& load : pendingLoads)
+        if (load->chain == id && load->index == index)
+            juce::MessageManager::callAsync([this, lifetime = alive, load]
+            { if (lifetime->load() && !load->completed && load->request->cancelRequested.load())
+                  completeAsyncLoad(load, {}); });
     return true;
 }
 

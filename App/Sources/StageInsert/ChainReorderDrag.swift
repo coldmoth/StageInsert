@@ -146,10 +146,25 @@ struct ChainReorderDragSource: NSViewRepresentable {
                   cardView.window === window, let contentView = window.contentView else { return nil }
             let visibleInCard = cardView.visibleRect
             guard !visibleInCard.isEmpty else { return nil }
-            let captureRect = contentView.convert(visibleInCard, from: cardView).intersection(contentView.bounds)
+            let contentBounds = contentView.bounds
+            let captureRect = contentView.convert(visibleInCard, from: cardView).intersection(contentBounds)
+            // Layer-backed hosting views can scale the entire content into a subrect capture.
             guard captureRect.width >= 20, captureRect.height >= 20,
-                  let snapshot = contentView.bitmapImageRepForCachingDisplay(in: captureRect) else { return nil }
-            contentView.cacheDisplay(in: captureRect, to: snapshot)
+                  let fullRep = contentView.bitmapImageRepForCachingDisplay(in: contentBounds) else { return nil }
+            contentView.cacheDisplay(in: contentBounds, to: fullRep)
+            guard let fullCG = fullRep.cgImage else { return nil }
+
+            let scaleX = CGFloat(fullCG.width) / contentBounds.width
+            let scaleY = CGFloat(fullCG.height) / contentBounds.height
+            let cropX = (captureRect.minX - contentBounds.minX) * scaleX
+            let cropY = contentView.isFlipped
+                ? (captureRect.minY - contentBounds.minY) * scaleY
+                : (contentBounds.maxY - captureRect.maxY) * scaleY
+            let cropRect = CGRect(x: cropX, y: cropY, width: captureRect.width * scaleX,
+                                  height: captureRect.height * scaleY).integral
+                .intersection(CGRect(x: 0, y: 0, width: fullCG.width, height: fullCG.height))
+            guard cropRect.width >= 10, cropRect.height >= 10,
+                  let croppedCG = fullCG.cropping(to: cropRect) else { return nil }
 
             let size = captureRect.size
             let bounds = NSRect(origin: .zero, size: size)
@@ -170,9 +185,8 @@ struct ChainReorderDragSource: NSViewRepresentable {
             let radius = Desk.Radius.card
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).addClip()
-            let drewSnapshot = snapshot.draw(in: bounds)
+            context.draw(croppedCG, in: bounds)
             NSGraphicsContext.restoreGraphicsState()
-            guard drewSnapshot else { return nil }
 
             NSColor(Desk.blue).withAlphaComponent(0.75).setStroke()
             let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),

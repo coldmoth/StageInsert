@@ -1145,9 +1145,21 @@ final class EngineController: ObservableObject {
         }
     }
 
+    private func scanWatchdogTimeout(for index: Int) -> TimeInterval {
+        guard scanCandidates.indices.contains(index) else { return 25 }
+        let candidate = scanCandidates[index]
+        guard candidate.format == "VST3" else { return 25 }
+        if candidate.identifier.localizedCaseInsensitiveContains("waveshell")
+            || candidate.identifier.localizedCaseInsensitiveContains("shell") {
+            return 180
+        }
+        return 45
+    }
+
     private func armScanWatchdog(for process: Process) {
         scanWatchdog?.invalidate()
-        let watchdog = Timer(timeInterval: 20, repeats: false) { [weak self, weak process] _ in
+        let timeout = scanWatchdogTimeout(for: scanRun?.completed ?? 0)
+        let watchdog = Timer(timeInterval: timeout, repeats: false) { [weak self, weak process] _ in
             MainActor.assumeIsolated {
                 guard let self, let process, self.scanRun?.process === process, process.isRunning else { return }
                 self.scanRun?.timedOut = true

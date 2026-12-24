@@ -1246,6 +1246,21 @@ void asyncAppleAU()
 
     const auto id = si_engine_add_chain(engine.get(), "Async Apple AU", true, 0, 0);
     const auto removedId = si_engine_add_chain(engine.get(), "Removed during load", true, 0, 0);
+    Completion mainThreadCheck;
+    char syncError[512]{};
+    require(si_engine_load_plugin(engine.get(), id, 2, identifier.toRawUTF8(), syncError, sizeof syncError) == 0,
+            "Synchronous AudioUnit load on message thread completes");
+    require(si_engine_load_plugin_async(engine.get(), id, 3, identifier.toRawUTF8(), callback, &mainThreadCheck)
+            && mainThreadCheck.calls == 0, "Asynchronous AudioUnit load returns before creation");
+    const auto mainThreadDeadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+    while (!mainThreadCheck.calls && juce::Time::getMillisecondCounterHiRes() < mainThreadDeadline)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+    SIPluginLoadDiagnostic mainThreadRecord{};
+    require(mainThreadCheck.calls == 1 && mainThreadCheck.onMainThread && mainThreadCheck.result == 0
+            && si_engine_get_load_diagnostic(engine.get(), 0, &mainThreadRecord)
+            && mainThreadRecord.on_main_thread && mainThreadRecord.phase == SI_LOAD_PHASE_COMPLETED,
+            "Asynchronous AudioUnit creation and completion run on message thread");
+    si_engine_clear_load_diagnostics(engine.get());
     require(!si_engine_load_plugin_async(engine.get(), id, 0, nullptr, callback, &success)
             && !si_engine_load_plugin_async(engine.get(), id, -1, identifier.toRawUTF8(), callback, &success)
             && !si_engine_load_plugin_async(engine.get(), id, 0, identifier.toRawUTF8(), nullptr, nullptr),
