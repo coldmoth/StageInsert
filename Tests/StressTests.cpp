@@ -343,10 +343,11 @@ void concurrentStateRestoreAndDsp()
         thread.store(nullptr, std::memory_order_relaxed);
     g_rtAllocCount.store(0, std::memory_order_relaxed);
     std::atomic<bool> unsafeOutput{false};
-    std::jthread audio([&](std::stop_token stop) {
+    std::atomic<bool> stopAudio{false};
+    std::thread audio([&] {
         Signal signal;
         trackDspThread();
-        while (!stop.stop_requested())
+        while (!stopAudio.load(std::memory_order_acquire))
         {
             signal.fill(maxSamples);
             {
@@ -358,6 +359,7 @@ void concurrentStateRestoreAndDsp()
                 unsafeOutput.store(true);
         }
     });
+    struct AudioGuard { std::atomic<bool>& stop; std::thread& t; ~AudioGuard() { stop.store(true, std::memory_order_release); if (t.joinable()) t.join(); } } audioGuard{stopAudio, audio};
 
     constexpr int writes = 180;
     juce::String error;
@@ -375,7 +377,7 @@ void concurrentStateRestoreAndDsp()
             throw std::runtime_error("Concurrent state restore failed: " + error.toStdString());
         require(engine.core.findSlot(id, 0)->pluginLatency() == latency, "Concurrent restore left stale latency");
     }
-    audio.request_stop();
+    stopAudio.store(true, std::memory_order_release);
     audio.join();
     require(processor->stateCalls.load() == writes && processor->activeCount.load() == 0,
             "All state calls and DSP calls must complete");
@@ -754,12 +756,14 @@ void workgroupStalledWorkerRecovery()
 
     // Release even if a regression makes process() or publish() wait on the worker.
     // The test checks the release flag before accepting any result from the stalled phase.
-    std::jthread watchdog([control](std::stop_token stop) {
+    std::atomic<bool> stopWatchdog{false};
+    std::thread watchdog([control, &stopWatchdog] {
         const auto deadline = std::chrono::steady_clock::now() + 150ms;
-        while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+        while (!stopWatchdog.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(1ms);
         control->unblock();
     });
+    struct WatchdogGuard { std::atomic<bool>& stop; std::thread& t; ~WatchdogGuard() { stop.store(true, std::memory_order_release); if (t.joinable()) t.join(); } } watchdogGuard{stopWatchdog, watchdog};
 
     Signal signal;
     constexpr int samples = 64;
@@ -810,7 +814,7 @@ void workgroupStalledWorkerRecovery()
     }
 
     control->unblock();
-    watchdog.request_stop();
+    stopWatchdog.store(true, std::memory_order_release);
     watchdog.join();
     const auto deadline = std::chrono::steady_clock::now() + 500ms;
     while (pool.inFlightWorkerCount() != 0 && std::chrono::steady_clock::now() < deadline)
