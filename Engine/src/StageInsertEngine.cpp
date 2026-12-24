@@ -92,6 +92,21 @@ bool si_engine_get_global_bypass(SIEngine* engine)
     return withEngine(engine, [](auto& core) { return core.graph.globalBypass.load(std::memory_order_relaxed); });
 }
 
+bool si_engine_set_pfl_bus(SIEngine* engine, int32_t outputChannel, float trimDb)
+{
+    return withEngine<0, false>(engine, [&](auto& core) { return core.setPflBus(outputChannel, trimDb); });
+}
+
+bool si_engine_set_chain_pfl(SIEngine* engine, int32_t chainId, bool enabled)
+{
+    return withEngine<0, false>(engine, [&](auto& core) { return core.setChainPfl(chainId, enabled); });
+}
+
+void si_engine_clear_all_pfl(SIEngine* engine)
+{
+    withEngine<0, false>(engine, [](auto& core) { core.clearAllPfl(); });
+}
+
 int32_t si_engine_load_cached_plugins(SIEngine* engine)
 {
     return withEngine(engine, [](auto& core) { return core.plugins.loadCache(); });

@@ -12,6 +12,10 @@ struct StageInsertSession: Codable {
     let chains: [SessionChain]
     let linkedChainIndices: [Int]?
     let linkGroups: [SessionLinkGroup]?
+    let pflOutputChannel: Int32?
+    let pflTrimDB: Float?
+    let snapshots: [GlobalSnapshot]?
+    let activeSnapshotID: UUID?
 }
 
 struct SessionLinkGroup: Codable {
@@ -68,6 +72,7 @@ struct SessionChain: Codable {
     let slots: [SessionSlot]
     let isBus: Bool?
     let outputBusIndex: Int?
+    let pfl: Bool?
 }
 
 struct SessionSlot: Codable {
@@ -243,7 +248,8 @@ extension EngineController {
                 colorIndex: chain.colorIndex,
                 slots: slots,
                 isBus: chain.isBus ? true : nil,
-                outputBusIndex: chains.firstIndex { $0.isBus && $0.id == chain.outputBusID }
+                outputBusIndex: chains.firstIndex { $0.isBus && $0.id == chain.outputBusID },
+                pfl: chain.pfl ? true : nil
             )
         }
         return StageInsertSession(
@@ -260,7 +266,11 @@ extension EngineController {
                                      ? chains.indices.filter { group.memberIDs.contains(chains[$0].id) }
                                      : [],
                                  scope: group.scope)
-            }
+            },
+            pflOutputChannel: pflOutputChannel,
+            pflTrimDB: pflTrimDB,
+            snapshots: snapshots,
+            activeSnapshotID: activeSnapshotID
         )
     }
 
@@ -273,6 +283,10 @@ extension EngineController {
         }
         isLoadingSession = true
         defer { isLoadingSession = false }
+        clearAllPFL()
+        configurePFLBus(outputChannel: -1, trimDB: 0)
+        snapshots = []
+        activeSnapshotID = nil
         clearAllChainsForSession()
         setGlobalBypass(false)
         addDefaultSessionChains()
@@ -346,6 +360,9 @@ extension EngineController {
         defer { isLoadingSession = false }
 
         var warnings: [String] = []
+        clearAllPFL()
+        snapshots = []
+        activeSnapshotID = nil
         clearAllChainsForSession()
 
         if let savedAudio = session.audio {
@@ -383,6 +400,10 @@ extension EngineController {
         }
 
         setGlobalBypass(session.globalBypass)
+        if !configurePFLBus(outputChannel: session.pflOutputChannel ?? -1, trimDB: session.pflTrimDB ?? 0) {
+            configurePFLBus(outputChannel: -1, trimDB: 0)
+            warnings.append("Could not restore the Listen output settings.")
+        }
 
         var restoredChainIDs: [Int: Int32] = [:]
         for (index, savedChain) in session.chains.enumerated() {
@@ -429,14 +450,7 @@ extension EngineController {
                 }
                 if let b64 = savedSlot.stateBase64, !b64.isEmpty {
                     if let stateData = Data(base64Encoded: b64) {
-                        var stateErr = [CChar](repeating: 0, count: 512)
-                        let restored = stateData.withUnsafeBytes { raw -> Bool in
-                            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                            return si_engine_set_slot_state(handle, chainId, savedSlot.index,
-                                                            ptr, Int32(stateData.count), &stateErr, Int32(stateErr.count))
-                        }
-                        if !restored {
-                            let detail = stateErr[0] == 0 ? "state restore failed" : String(cString: stateErr)
+                        if let detail = restoreSlotState(stateData, chainId: chainId, slotIndex: savedSlot.index) {
                             warnings.append("\(title) [Slot \(savedSlot.index + 1)] \(savedSlot.pluginName): \(detail).")
                         }
                     } else {
@@ -468,6 +482,17 @@ extension EngineController {
             }
         }
 
+        for (index, savedChain) in session.chains.enumerated() where savedChain.pfl == true {
+            guard let chainID = restoredChainIDs[index], let chain = restoredChains[chainID] else { continue }
+            if si_engine_set_chain_pfl(handle, chainID, true) {
+                chain.pfl = true
+            } else {
+                warnings.append("Could not restore PFL for \(chain.name).")
+            }
+        }
+        snapshots = session.snapshots ?? []
+        activeSnapshotID = snapshots.first { $0.id == session.activeSnapshotID }?.id
+
         let savedGroups = session.linkGroups ?? [
             SessionLinkGroup(index: 0, chainIndices: session.linkedChainIndices ?? [], scope: LinkScope())
         ]
@@ -492,12 +517,23 @@ extension EngineController {
         recentSessionURLs = []
     }
 
-    private func readSlotState(chainId: Int32, slotIndex: Int32) -> Data? {
+    func restoreSlotState(_ state: Data, chainId: Int32, slotIndex: Int32) -> String? {
+        guard let handle, state.count <= 64 * 1024 * 1024 else { return "invalid plugin state" }
+        var stateError = [CChar](repeating: 0, count: 512)
+        let restored = state.withUnsafeBytes { raw in
+            si_engine_set_slot_state(handle, chainId, slotIndex,
+                                     raw.baseAddress?.assumingMemoryBound(to: UInt8.self), Int32(raw.count),
+                                     &stateError, Int32(stateError.count))
+        }
+        if restored { return nil }
+        return stateError[0] == 0 ? "state restore failed" : String(cString: stateError)
+    }
+
+    func readSlotState(chainId: Int32, slotIndex: Int32) -> Data? {
         guard let handle else { return nil }
         var requiredSize: Int32 = 0
-        if si_engine_get_slot_state(handle, chainId, slotIndex, nil, 0, &requiredSize) {
-            return Data()
-        }
+        _ = si_engine_get_slot_state(handle, chainId, slotIndex, nil, 0, &requiredSize)
+        if requiredSize == 0 { return Data() }
         guard requiredSize > 0 else { return nil }
         for _ in 0..<2 {
             var buffer = Data(count: Int(requiredSize))

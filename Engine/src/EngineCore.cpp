@@ -80,6 +80,7 @@ struct ScopedParamSyncSuppression
 EngineCore::EngineCore()
     : deviceType(juce::AudioIODeviceType::createAudioIODeviceType_CoreAudio())
 {
+    graph.prepare(sampleRate, maxBlockSize);
 }
 
 EngineCore::~EngineCore()
@@ -337,6 +338,7 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
                 if (slot)
                     slot->prepare(actualRate, actualSize);
         }
+        graph.prepare(actualRate, maxBlockSize);
         sampleRate = actualRate;
         blockSize = actualSize;
         playing.store(true, std::memory_order_relaxed);
@@ -393,6 +395,33 @@ const Chain* EngineCore::findChain(int32_t id) const
     const auto& chains = graph.current().chains;
     const auto it = findChainById(chains, id);
     return it != chains.end() ? &*it : nullptr;
+}
+
+bool EngineCore::setPflBus(int32_t outputChannel, float trimDb)
+{
+    if (outputChannel < -1 || !std::isfinite(trimDb))
+        return false;
+    std::lock_guard lock(controlMutex);
+    graph.setPflBus(outputChannel, std::clamp(trimDb, -48.0f, 12.0f));
+    return true;
+}
+
+bool EngineCore::setChainPfl(int32_t chainId, bool enabled)
+{
+    std::lock_guard lock(controlMutex);
+    if (const auto* chain = findChain(chainId))
+    {
+        chain->state->pfl.store(enabled, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+void EngineCore::clearAllPfl()
+{
+    std::lock_guard lock(controlMutex);
+    for (const auto& chain : graph.current().chains)
+        chain.state->pfl.store(false, std::memory_order_relaxed);
 }
 
 int32_t EngineCore::addChain(const char* name, bool stereo, int input, int output)

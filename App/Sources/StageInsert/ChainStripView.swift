@@ -57,7 +57,7 @@ struct ChainStripView: View {
                     VStack(spacing: 5) {
                         ChainLevelsView(chain: chain, engine: engine, separated: true)
                         DeskDivider()
-                        ChainSwitchesView(chain: chain, engine: engine)
+                        ChainSwitchesView(chain: chain, engine: engine, twoRows: width < 304)
                     }
                     .frame(maxWidth: .infinity)
                     meter(false)
@@ -649,24 +649,56 @@ private struct EditableNumericValue: View {
 struct ChainSwitchesView: View {
     @ObservedObject var chain: Chain
     let engine: EngineController
+    var spacing: CGFloat = 3
+    var twoRows = false
 
     var body: some View {
-        HStack(spacing: 3) {
-            Button { engine.setParams(chain, inverted: !chain.inverted) } label: {
-                Text("Ø").frame(maxWidth: .infinity)
+        if twoRows {
+            VStack(spacing: spacing) {
+                HStack(spacing: spacing) {
+                    polarity
+                    bypass
+                }
+                HStack(spacing: spacing) {
+                    mute
+                    pfl
+                }
             }
-                .buttonStyle(DeskButton(signal: chain.inverted ? Desk.blue : nil)).help("Invert polarity")
-            Button { engine.setParams(chain, bypassed: !chain.bypassed) } label: {
-                Text("BYP").frame(maxWidth: .infinity)
+        } else {
+            HStack(spacing: spacing) {
+                polarity
+                bypass
+                mute
+                pfl
             }
-                .buttonStyle(DeskButton(signal: chain.bypassed ? Desk.amber : nil)).help("Bypass chain")
-            Button { engine.setParams(chain, muted: !chain.muted) } label: {
-                Text("MUTE").frame(maxWidth: .infinity)
-            }
-                .buttonStyle(MuteDeskButton(active: chain.muted))
-                .help("Mute chain")
         }
     }
+
+    private var polarity: some View {
+        Button { engine.setParams(chain, inverted: !chain.inverted) } label: {
+            Text("Ø").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(DeskButton(signal: chain.inverted ? Desk.blue : nil))
+        .help("Invert polarity")
+    }
+
+    private var bypass: some View {
+        Button { engine.setParams(chain, bypassed: !chain.bypassed) } label: {
+            Text("BYP").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(DeskButton(signal: chain.bypassed ? Desk.amber : nil))
+        .help("Bypass chain")
+    }
+
+    private var mute: some View {
+        Button { engine.setParams(chain, muted: !chain.muted) } label: {
+            Text("MUTE").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(MuteDeskButton(active: chain.muted))
+        .help("Mute chain")
+    }
+
+    private var pfl: some View { ChainPFLButton(chain: chain, engine: engine) }
 }
 
 private struct MuteDeskButton: ButtonStyle {

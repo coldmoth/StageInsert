@@ -46,7 +46,7 @@ struct ChainRowView: View {
             }.frame(height: slotHeight)
             io(false)
             VStack(spacing: 8) {
-                ChainSwitchesView(chain: chain, engine: engine)
+                ChainSwitchesView(chain: chain, engine: engine, spacing: 2)
                 HStack {
                     ChainLatencyView(chain: chain)
                     Spacer(minLength: 4)

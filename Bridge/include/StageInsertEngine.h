@@ -115,6 +115,13 @@ bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chain_ids, int
 void si_engine_pump_link_events(SIEngine* engine);
 bool si_engine_set_chain_routing(SIEngine* engine, int32_t chain_id, bool is_stereo, int32_t input_channel, int32_t output_channel);
 bool si_engine_set_chain_params(SIEngine* engine, int32_t chain_id, float trim_db, bool invert_phase, bool muted, bool bypassed, float wet_dry);
+/* Selects a stereo output pair starting at output_channel, or -1 to disable hardware output.
+   Finite trim values are clamped to [-48, 12] dB. */
+bool si_engine_set_pfl_bus(SIEngine* engine, int32_t output_channel, float trim_db);
+/* Enables the pre-mute listen tap for an insert chain or a bus. */
+bool si_engine_set_chain_pfl(SIEngine* engine, int32_t chain_id, bool enabled);
+/* Fades out all listen taps. */
+void si_engine_clear_all_pfl(SIEngine* engine);
 bool si_engine_set_chain_name(SIEngine* engine, int32_t chain_id, const char* name);
 /* Returns zero on success. A supplied error buffer is always NUL terminated. */
 int32_t si_engine_load_plugin(SIEngine* engine, int32_t chain_id, int32_t slot_index, const char* plugin_identifier,

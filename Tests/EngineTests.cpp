@@ -677,6 +677,147 @@ void summingBusControls()
     }
 }
 
+void pflRouting()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    const auto stereo = si_engine_add_chain(e, "Stereo", true, 0, 0);
+    require(stereo > 0 && si_engine_set_pfl_bus(e, 2, 0.0f), "Configure PFL pair");
+    juce::String error;
+    require(engine.core.injectPlugin(stereo, 0, std::make_unique<ArithmeticProcessor>(true), error),
+            "Insert gain on stereo chain");
+    require(si_engine_set_chain_params(e, stereo, 0.0f, false, true, false, 0.5f),
+            "Mute stereo chain and blend wet and dry");
+    require(si_engine_set_chain_pfl(e, stereo, true), "Listen to muted stereo chain");
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    signal.inputs[1].fill(-0.5f);
+    const auto settle = [&]
+    {
+        signal.process(engine.core);
+        signal.process(engine.core);
+    };
+    settle();
+    near(signal.outputs[0].back(), 0.0f, "Muted stereo main left");
+    near(signal.outputs[1].back(), 0.0f, "Muted stereo main right");
+    near(signal.outputs[2].back(), 0.375f, "Stereo PFL left follows wet/dry");
+    near(signal.outputs[3].back(), -0.75f, "Stereo PFL right follows wet/dry");
+    si_engine_set_global_bypass(e, true);
+    settle();
+    near(signal.outputs[2].back(), 0.25f, "Stereo PFL left follows bypass");
+    near(signal.outputs[3].back(), -0.5f, "Stereo PFL right follows bypass");
+    si_engine_set_global_bypass(e, false);
+    require(si_engine_set_chain_pfl(e, stereo, false), "Stop stereo PFL");
+
+    const auto mono = si_engine_add_chain(e, "Mono", false, 0, 0);
+    const auto other = si_engine_add_chain(e, "Other", false, 2, 0);
+    const auto bus = si_engine_add_bus(e, "Sum", false, 1);
+    require(si_engine_set_chain_output_bus(e, mono, bus)
+            && si_engine_set_chain_output_bus(e, other, bus), "Route both mono feeds to bus");
+    require(si_engine_set_chain_params(e, bus, 0.0f, false, true, false, 1.0f), "Mute bus");
+    require(engine.core.injectPlugin(bus, 0, std::make_unique<ArithmeticProcessor>(true), error),
+            "Insert gain on bus");
+    signal.inputs[2].fill(0.125f);
+    require(si_engine_set_chain_pfl(e, mono, true), "Listen to mono chain");
+    settle();
+    near(signal.outputs[2].back(), 0.25f, "Mono PFL left");
+    near(signal.outputs[3].back(), 0.25f, "Mono PFL right");
+    require(si_engine_set_chain_pfl(e, bus, true), "Listen to muted bus");
+    settle();
+    near(signal.outputs[1].back(), 0.0f, "Muted bus main output");
+    near(signal.outputs[2].back(), 1.0f, "Bus post-insert sum plus mono PFL left");
+    near(signal.outputs[3].back(), 1.0f, "Bus post-insert sum plus mono PFL right");
+
+    si_engine_clear_all_pfl(e);
+    signal.process(engine.core);
+    near(signal.outputs[2].front(), 479.0f / 480.0f, "Clear fades both taps");
+    near(signal.outputs[3].front(), signal.outputs[2].front(), "Clear fades both sides together");
+    signal.process(engine.core);
+    near(signal.outputs[2].back(), 0.0f, "Clear silences all PFL taps left");
+    near(signal.outputs[3].back(), 0.0f, "Clear silences all PFL taps right");
+}
+
+void pflFadesAndTrim()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    const auto mono = si_engine_add_chain(e, "Mono", false, 0, 0);
+    require(mono > 0 && si_engine_set_pfl_bus(e, 2, 0.0f), "Configure mono PFL");
+    require(si_engine_set_chain_params(e, mono, 0.0f, false, true, false, 1.0f), "Mute mono main");
+    Signal signal;
+    signal.inputs[0].fill(1.0f);
+    constexpr int fadeSamples = static_cast<int>(rate * 0.010);
+    const auto checkFade = [&](float from, float to)
+    {
+        for (int b = 0; b < 2; ++b)
+        {
+            signal.process(engine.core);
+            for (int i = 0; i < block; ++i)
+            {
+                const auto t = std::min(b * block + i + 1, fadeSamples) / static_cast<float>(fadeSamples);
+                near(signal.outputs[2][i], std::lerp(from, to, t), "10 ms PFL fade left");
+                near(signal.outputs[3][i], signal.outputs[2][i], "PFL gain advances once per stereo sample");
+            }
+        }
+    };
+    require(si_engine_set_chain_pfl(e, mono, true), "Enable PFL");
+    checkFade(0.0f, 1.0f);
+    require(si_engine_set_chain_pfl(e, mono, false), "Disable PFL tap");
+    checkFade(1.0f, 0.0f);
+    require(si_engine_set_chain_pfl(e, mono, true), "Re-enable PFL");
+    checkFade(0.0f, 1.0f);
+    require(si_engine_set_pfl_bus(e, 2, -6.0f), "Set PFL trim");
+    const auto minusSix = std::pow(10.0f, -6.0f / 20.0f);
+    checkFade(1.0f, minusSix);
+    require(!si_engine_set_pfl_bus(e, -2, 0.0f)
+            && !si_engine_set_pfl_bus(e, 0, std::numeric_limits<float>::quiet_NaN())
+            && !si_engine_set_pfl_bus(e, 0, std::numeric_limits<float>::infinity())
+            && !si_engine_set_chain_pfl(e, 0, true), "Reject invalid PFL settings");
+    checkFade(minusSix, minusSix);
+    require(si_engine_set_pfl_bus(e, -1, -100.0f), "Disable PFL hardware output");
+    signal.process(engine.core);
+    require(signal.outputs[2].front() > 0.0f && signal.outputs[2].back() < signal.outputs[2].front(),
+            "Disabling PFL hardware output fades smoothly without clicking");
+    signal.process(engine.core);
+    signal.process(engine.core);
+    for (const auto& channel : signal.outputs)
+        for (const auto sample : channel)
+            near(sample, 0.0f, "Disabled PFL hardware output is silent after fade");
+
+    const auto minimum = std::pow(10.0f, -48.0f / 20.0f);
+    require(si_engine_set_pfl_bus(e, 3, -48.0f), "Select pair with only the left output available");
+    for (int b = 0; b < 3; ++b)
+        signal.process(engine.core);
+    near(signal.outputs[3].back(), minimum, "Re-enabled PFL settles at lower clamp after fade");
+    require(si_engine_set_pfl_bus(e, 2, 100.0f), "Set trim above upper clamp");
+    const auto maximum = std::pow(10.0f, 12.0f / 20.0f);
+    for (int b = 0; b < 5; ++b)
+        signal.process(engine.core);
+    near(signal.outputs[2].back(), maximum, "Route switch fades out old pair and settles at upper clamp");
+    signal.inputs[0].fill(2.0f);
+    checkFade(4.0f, 4.0f);
+    require(si_engine_set_pfl_bus(e, std::numeric_limits<int32_t>::max(), 0.0f),
+            "Accept an output index independent of the current device");
+    for (int b = 0; b < 3; ++b)
+        signal.process(engine.core);
+    checkFade(0.0f, 0.0f);
+
+    require(si_engine_set_pfl_bus(e, 2, 0.0f), "Restore PFL hardware pair");
+    for (int b = 0; b < 5; ++b)
+        signal.process(engine.core);
+    constexpr int longBlock = si::maxBlockSize + 8;
+    std::array<float, longBlock> input{}, output{};
+    input[si::maxBlockSize - 1] = 0.25f;
+    input[si::maxBlockSize] = -0.5f;
+    const float* inputs[]{input.data()};
+    float* outputs[]{nullptr, nullptr, nullptr, output.data()};
+    engine.core.processOfflineBlock(inputs, 1, outputs, 4, longBlock);
+    near(output[0], 0.0f, "First PFL chunk starts silent");
+    near(output[si::maxBlockSize - 1], 0.25f, "PFL writes the end of the first chunk");
+    near(output[si::maxBlockSize], -0.5f, "PFL writes the second chunk at its hardware offset");
+    near(output.back(), 0.0f, "PFL scratch is cleared between chunks");
+}
+
 void summingBusAppleAU()
 {
     SIEngine engine;
@@ -1230,6 +1371,8 @@ int main()
     test("Routing and summing", routing);
     test("Summing bus routing", summingBusRouting);
     test("Summing bus controls", summingBusControls);
+    test("PFL routing", pflRouting);
+    test("PFL fades and trim", pflFadesAndTrim);
     test("Summing bus Apple Audio Unit", summingBusAppleAU);
     test("Apple Audio Unit", appleAU);
     test("Async Apple Audio Unit", asyncAppleAU);

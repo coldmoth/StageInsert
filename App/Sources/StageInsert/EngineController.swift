@@ -86,6 +86,7 @@ final class Chain: ObservableObject, Identifiable {
     @Published var inverted = false
     @Published var bypassed = false
     @Published var muted = false
+    @Published var pfl = false
     @Published var slots = Array<Slot?>(repeating: nil, count: Int(SI_MAX_SLOTS_PER_CHAIN))
     @Published var latencySamples: Int32 = 0
     @Published var latencyMS: Float = 0
@@ -143,6 +144,11 @@ final class EngineController: ObservableObject {
     @Published private(set) var plugins: [Plugin] = []
     @Published private(set) var audio = SIAudioStatus()
     @Published private(set) var bypassed = false
+    @Published var pflOutputChannel: Int32 = -1
+    @Published var pflTrimDB: Float = 0
+    @Published var snapshots: [GlobalSnapshot] = []
+    @Published var activeSnapshotID: UUID?
+    @Published var snapshotRecallScope = SnapshotRecallScope()
     @Published private(set) var scanning = false
     @Published private(set) var scanCompleted = 0
     @Published private(set) var scanTotal = 0

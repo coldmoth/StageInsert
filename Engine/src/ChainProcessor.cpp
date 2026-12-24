@@ -228,6 +228,9 @@ void ChainState::prepare(double rate, int blockSize)
     dryDelay.reset();
     for (auto* ramp : {&trimRamp, &polarityRamp, &muteRamp, &wetDryRamp, &bypassRamp})
         ramp->reset(rate, fadeSeconds);
+    pflRamp.reset(rate, fadeSeconds);
+    pflRamp.setCurrentAndTargetValue(0.0f);
+    pflRamp.setTargetValue(pfl.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
 }
 
 int Slot::currentLatency() const noexcept
@@ -245,7 +248,7 @@ int Chain::latency() const
 }
 
 void Chain::process(const float* const* inputs, int inputCount, float* const* outputs, int outputCount,
-                    int offset, int samples, bool globalBypass) const
+                    int offset, int samples, bool globalBypass, float* pflL, float* pflR) const
 {
     auto& s = *state;
     s.inHold.beginBlock();
@@ -257,6 +260,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     s.muteRamp.setTargetValue(s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
     s.wetDryRamp.setTargetValue(s.wetDry.load(std::memory_order_relaxed));
     s.bypassRamp.setTargetValue(globalBypass || s.bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
+    s.pflRamp.setTargetValue(s.pfl.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
 
     std::array<float, 2> inPeak{}, outPeak{};
     const float* source[2]{};
@@ -306,12 +310,22 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     {
         auto mix = s.wetDryRamp.getNextValue() * s.bypassRamp.getNextValue();
         auto mute = s.muteRamp.getNextValue();
+        const auto pflGain = s.pflRamp.getNextValue();
         std::array<float, 2> processed{};
         for (int c = 0; c < width; ++c)
         {
             const auto wet = s.wet[c][i];
             const auto dry = s.dry[c][i];
-            const auto raw = (mix == 1.0f ? wet : std::lerp(dry, finiteOrZero(wet), mix)) * mute;
+            const auto preMute = mix == 1.0f ? wet : std::lerp(dry, finiteOrZero(wet), mix);
+            if (pflL && pflR && pflGain > 0.0f)
+            {
+                const auto listen = finiteOrZero(preMute) * pflGain;
+                if (c == 0)
+                    pflL[i] += listen;
+                if (c == width - 1)
+                    pflR[i] += listen;
+            }
+            const auto raw = preMute * mute;
             if (std::isfinite(raw))
                 outPeak[c] = std::max(outPeak[c], std::abs(raw));
             processed[c] = raw;

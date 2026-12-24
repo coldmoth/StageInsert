@@ -167,6 +167,7 @@ struct ChainState
 
     std::atomic<float> trim{1.0f}, polarity{1.0f}, wetDry{1.0f};
     std::atomic<bool> muted{false}, bypassed{false}, snapMuteZero{false};
+    std::atomic<bool> pfl{false};
     std::array<std::atomic<float>, 2> inPeak{}, outPeak{};
     PeakAccumulator inHold, outHold;
 
@@ -175,6 +176,7 @@ struct ChainState
     DryDelayLine dryDelay;
     juce::SmoothedValue<float> trimRamp{1.0f}, polarityRamp{1.0f}, muteRamp{1.0f};
     juce::SmoothedValue<float> wetDryRamp{1.0f}, bypassRamp{1.0f};
+    juce::LinearSmoothedValue<float> pflRamp{0.0f};
 };
 
 struct Chain
@@ -190,7 +192,8 @@ struct Chain
     int32_t targetBusChannels = 0;
 
     int latency() const;
-    void process(const float* const*, int, float* const*, int, int offset, int samples, bool globalBypass) const;
+    void process(const float* const*, int, float* const*, int, int offset, int samples, bool globalBypass,
+                 float* pflL = nullptr, float* pflR = nullptr) const;
 };
 
 float sanitize(float sample) noexcept;

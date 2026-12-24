@@ -117,6 +117,8 @@ struct TopBarView: View {
             pluginTools(compact: compact)
                 .frame(width: compact ? 136 : 176, alignment: .leading)
             linkControl
+            PFLTopBarControl(engine: engine)
+            SnapshotsTopBarControl(engine: engine, compact: compact)
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
                 .fixedSize()
@@ -223,7 +225,7 @@ private struct PluginToolLabel<Content: View>: View {
     }
 }
 
-private struct ProFlatSlider: View {
+struct ProFlatSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double

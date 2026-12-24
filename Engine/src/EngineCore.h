@@ -32,6 +32,9 @@ public:
     int32_t addChain(const char* name, bool stereo, int input, int output);
     int32_t addBus(const char* name, bool stereo, int output);
     bool setChainOutputBus(int32_t chainId, int32_t busId);
+    bool setPflBus(int32_t outputChannel, float trimDb);
+    bool setChainPfl(int32_t chainId, bool enabled);
+    void clearAllPfl();
     bool removeChain(int32_t id);
     bool setLinkGroup(int32_t groupIndex, const int32_t* chainIds, int32_t count, bool syncPluginParams);
     bool setLinkedChains(const int32_t* chainIds, int32_t count);

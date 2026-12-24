@@ -142,7 +142,22 @@ struct RackCommands: Commands {
                 .keyboardShortcut("l", modifiers: .command)
                 .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
         }
+        CommandMenu("Snapshots") {
+            Button("Capture Snapshot") { engine.captureSnapshot() }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(engine.handle == nil || !focus.acceptsCommands)
+            Button("Previous Snapshot") { engine.recallAdjacentSnapshot(delta: -1) }
+                .keyboardShortcut("[", modifiers: [.command, .option])
+                .disabled(!engine.canRecallAdjacentSnapshot(delta: -1) || !focus.acceptsCommands)
+            Button("Next Snapshot") { engine.recallAdjacentSnapshot(delta: 1) }
+                .keyboardShortcut("]", modifiers: [.command, .option])
+                .disabled(!engine.canRecallAdjacentSnapshot(delta: 1) || !focus.acceptsCommands)
+        }
         CommandMenu("Channel") {
+            Button("Clear All PFL") { engine.clearAllPFL() }
+                .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(engine.pflActiveChains.isEmpty)
+            Divider()
             Button("New Bus") { engine.addBus() }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
