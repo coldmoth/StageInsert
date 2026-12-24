@@ -13,10 +13,13 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
+    outputs:
+      sparkle-version: ${{ steps.package.outputs.sparkle-version }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 0
 
       - name: Install build tools
         run: |
@@ -29,21 +32,26 @@ jobs:
           cmake --build build/engine --parallel 2
           ctest --test-dir build/engine --output-on-failure
 
-      - name: Build StageInsert.app
-        run: ./scripts/build.sh --release
-
-      - name: Package DMG
+      - name: Package StageInsert
+        id: package
+        env:
+          STAGEINSERT_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
+          STAGEINSERT_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_EDDSA_PUBLIC_KEY }}
         run: |
+          args=(--zip)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            ./scripts/package-dmg.sh --skip-build --version "${GITHUB_REF_NAME#v}"
-          else
-            ./scripts/package-dmg.sh --skip-build
+            args+=(--version "${GITHUB_REF_NAME#v}")
           fi
+          ./scripts/package-dmg.sh "${args[@]}"
+          sparkle_version="$(python3 -c 'import json; print(next(p["state"]["version"] for p in json.load(open("App/Package.resolved"))["pins"] if p["identity"] == "sparkle"))')"
+          echo "sparkle-version=$sparkle_version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: StageInsert-arm64
-          path: build/StageInsert-*-arm64.dmg
+          path: |
+            build/StageInsert-*-arm64.dmg
+            build/StageInsert-*-arm64.zip
           if-no-files-found: error
 
   release:
@@ -58,13 +66,120 @@ jobs:
           name: StageInsert-arm64
           path: dist
 
-      - name: Attach DMG to release
+      - name: Sign Sparkle update and generate appcast
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARKLE_VERSION: ${{ needs.macos.outputs.sparkle-version }}
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$SPARKLE_EDDSA_PRIVATE_KEY" ]]; then
+            echo "::error::SPARKLE_EDDSA_PRIVATE_KEY secret is required to sign releases and publish appcast.xml."
+            exit 1
+          fi
+
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          version="${GITHUB_REF_NAME#v}"
+          archive="dist/StageInsert-${version}-arm64.zip"
+          ditto -x -k "$archive" "$work"
+          plist="$work/StageInsert.app/Contents/Info.plist"
+          if ! public_key="$(plutil -extract SUPublicEDKey raw "$plist")" || [[ -z "$public_key" ]]; then
+            echo "::error::Set SPARKLE_EDDSA_PUBLIC_KEY to the matching public key before signing this release."
+            exit 1
+          fi
+          build_number="$(plutil -extract CFBundleVersion raw "$plist")"
+
+          gh release download "$SPARKLE_VERSION" --repo sparkle-project/Sparkle \
+            --pattern "Sparkle-${SPARKLE_VERSION}.tar.xz" --dir "$work"
+          tar -xf "$work/Sparkle-${SPARKLE_VERSION}.tar.xz" -C "$work"
+          signer="$(find "$work" -type f -name sign_update -print -quit)"
+          if ! signature="$(printf '%s\n' "$SPARKLE_EDDSA_PRIVATE_KEY" | "$signer" --ed-key-file - -p "$archive")"; then
+            echo "::error::Sparkle could not sign the update ZIP."
+            exit 1
+          fi
+          unset SPARKLE_EDDSA_PRIVATE_KEY
+
+          swift - "$archive" "$public_key" "$signature" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+
+          let args = CommandLine.arguments
+          let archive = try Data(contentsOf: URL(fileURLWithPath: args[1]), options: .mappedIfSafe)
+          guard let key = Data(base64Encoded: args[2]),
+                let signature = Data(base64Encoded: args[3]),
+                let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: key),
+                publicKey.isValidSignature(signature, for: archive) else {
+              fatalError("The Sparkle signature does not match the public key in StageInsert.app.")
+          }
+          SWIFT
+
+          python3 - "$archive" "$version" "$build_number" "$signature" <<'PYTHON'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from email.utils import formatdate
+          from pathlib import Path
+
+          archive, version, build, signature = sys.argv[1:]
+          namespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+          ET.register_namespace("sparkle", namespace)
+          sparkle = "{" + namespace + "}"
+          rss = ET.Element("rss", version="2.0")
+          channel = ET.SubElement(rss, "channel")
+          ET.SubElement(channel, "title").text = "StageInsert Updates"
+          item = ET.SubElement(channel, "item")
+          ET.SubElement(item, "title").text = f"StageInsert {version}"
+          ET.SubElement(item, "pubDate").text = formatdate(usegmt=True)
+          ET.SubElement(item, sparkle + "version").text = build
+          ET.SubElement(item, sparkle + "shortVersionString").text = version
+          ET.SubElement(item, sparkle + "minimumSystemVersion").text = "14.0"
+          repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"]
+          ET.SubElement(item, "enclosure", {
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{Path(archive).name}",
+              "length": str(Path(archive).stat().st_size),
+              "type": "application/octet-stream",
+              sparkle + "edSignature": signature,
+          })
+          ET.indent(rss)
+          ET.ElementTree(rss).write("dist/appcast.xml", encoding="utf-8", xml_declaration=True)
+          PYTHON
+
+      - name: Attach packages to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/StageInsert-*-arm64.dmg --clobber
+          assets=(dist/StageInsert-*-arm64.dmg dist/StageInsert-*-arm64.zip dist/appcast.xml)
+
+          notes="$(mktemp)"
+          trap 'rm -f -- "$notes"' EXIT
+          if gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$notes"; then
+            if ! grep -Fq 'xattr -cr /Applications/StageInsert.app' "$notes"; then
+              printf '\n\n' >> "$notes"
+              update_notes=true
+            else
+              update_notes=false
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+            if [[ "$update_notes" == false ]]; then exit 0; fi
+            existing=true
           else
-            gh release create "$GITHUB_REF_NAME" dist/StageInsert-*-arm64.dmg --verify-tag --generate-notes
+            > "$notes"
+            existing=false
+          fi
+
+          cat >> "$notes" <<'NOTES'
+          ### First launch on macOS
+
+          StageInsert is ad-hoc signed without an Apple Developer ID. After copying it to Applications, run the following command if Gatekeeper blocks the first launch:
+
+          ```sh
+          xattr -cr /Applications/StageInsert.app
+          ```
+          NOTES
+
+          if [[ "$existing" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes --notes-file "$notes"
           fi

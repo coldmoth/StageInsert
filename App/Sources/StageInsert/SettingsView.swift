@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 struct SettingsView: View {
     @ObservedObject var engine: EngineController
+    @ObservedObject var updater: UpdateController
     @ObservedObject private var previews: PluginPreviewStore
     private var rack = RackPreferences()
 
@@ -23,8 +24,9 @@ struct SettingsView: View {
     @State private var blacklistMessage: String?
     @State private var blacklistFileExists = false
 
-    init(engine: EngineController) {
+    init(engine: EngineController, updater: UpdateController) {
         self.engine = engine
+        self.updater = updater
         previews = engine.previews
     }
 
@@ -34,6 +36,7 @@ struct SettingsView: View {
             pluginTab.tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }
             interfaceTab.tabItem { Label("Interface", systemImage: "rectangle.3.group") }
             backupTab.tabItem { Label("Safety & Backup", systemImage: "externaldrive") }
+            updatesTab.tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
         }
         .padding(12)
         .frame(width: 560, height: 410)
@@ -198,6 +201,41 @@ struct SettingsView: View {
             section("Show Mode") {
                 Toggle("Confirm before quitting while Show Mode is locked", isOn: $confirmQuit)
                 Toggle("Confirm before unlocking Show Mode", isOn: $confirmUnlock)
+            }
+        }
+    }
+
+    private var updatesTab: some View {
+        tabContent {
+            section("Software Updates") {
+                readout("Installed", Bundle.main.stageInsertVersionLabel)
+                Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+                    .disabled(!updater.isConfigured || engine.showMode)
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .buttonStyle(DeskButton())
+                    .disabled(!updater.canCheckForUpdates || engine.showMode)
+                Text("Automatic checks and update relaunches are deferred during Show Mode or live audio.")
+                    .foregroundStyle(Desk.secondary)
+                if !updater.isConfigured {
+                    Text("Updates are unavailable. This build is missing an update key or feed URL.")
+                        .foregroundStyle(Desk.amber)
+                }
+                if engine.showMode {
+                    Text("Updates are locked in Show Mode.")
+                        .foregroundStyle(Desk.amber)
+                }
+                if updater.hasAvailableUpdate {
+                    Text("An update is available. Choose Check for Updates to review it.")
+                        .foregroundStyle(Desk.secondary)
+                }
+                if let status = updater.status {
+                    Text(status).foregroundStyle(Desk.amber)
+                }
+                if updater.hasPostponedRelaunch {
+                    Button("Restart to Update") { updater.resumeRelaunch() }
+                        .buttonStyle(DeskButton())
+                        .disabled(engine.showMode || engine.audio.is_running)
+                }
             }
         }
     }

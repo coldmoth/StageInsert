@@ -88,22 +88,22 @@
 ## Stage R5 — Release Packaging, App Identity & Sparkle 2 Auto-Updates (No Developer ID)
 **Goal:** Ship a proper macOS app bundle with icon, real versions, `.stageinsert` Finder integration, GPLv3 compliance, and 1-click EdDSA-verified in-app updates.
 
-- [ ] **Legal & App Identity:**
+- [x] **Legal & App Identity:**
   - Add full GPLv3 `LICENSE` file in repo root.
   - Add `About StageInsert` window showing version/build, license (GPLv3), source repo link, and third-party notices (JUCE 9, Sparkle 2).
   - Create and bundle a clean pro-audio `.icns` app icon (`CFBundleIconFile`).
-- [ ] **Fix `Info.plist`, Build & DMG Pipeline (`scripts/build.sh`, `scripts/package-dmg.sh`, `App/Package.swift`):**
+- [x] **Fix `Info.plist`, Build & DMG Pipeline (`scripts/build.sh`, `scripts/package-dmg.sh`, `App/Package.swift`):**
   - Inject `CFBundleShortVersionString` (from `--version` / git tag) and monotonic `CFBundleVersion` into `Info.plist`.
   - Register `.stageinsert` file type (`CFBundleDocumentTypes` + `UTExportedTypeDeclarations`) so double-clicking in Finder launches & opens the session.
   - Remove hardcoded build-machine `-rpath` from Release SwiftPM linkage; build C++ engine with `-DCMAKE_BUILD_TYPE=Release` when `./scripts/build.sh --release` is used.
   - Fix `package-dmg.sh` to always build fresh unless `--skip-build` is explicitly passed; verify `lipo` architecture on all 3 binaries (`StageInsert`, `libStageInsertEngine.dylib`, `StageInsertScanner`).
   - Implement **inside-out ad-hoc signing** (`codesign --force -s -` on helpers/frameworks first, then main app — **no `--deep`**, **no Hardened Runtime** on ad-hoc builds so embedded frameworks and third-party AU/VST3 load cleanly).
-- [ ] **Sparkle 2 In-App Auto-Updater (EdDSA, no Developer ID):**
+- [x] **Sparkle 2 In-App Auto-Updater (EdDSA, no Developer ID):**
   - Add `Sparkle` (v2.x) to `App/Package.swift`, embed `Sparkle.framework` in `StageInsert.app/Contents/Frameworks/`, sign Sparkle internals inside-out.
   - Generate Ed25519 key pair once (`generate_keys`), embed `SUPublicEDKey` & `SUFeedURL` in `Info.plist`, store private key in GitHub Actions Secrets (`SPARKLE_EDDSA_PRIVATE_KEY`).
   - Wire `Check for Updates…` menu item + `Settings -> Updates` tab, with a **live-safety delegate guard** that defers/blocks automatic update prompts & relaunches whenever `showMode == true` or audio is actively running.
   - Update `.github/workflows/ci-release.yml` to build `.zip` (for Sparkle) + `.dmg` (for first install), sign `.zip` with EdDSA, generate & publish `appcast.xml` (GitHub Pages or Release asset), and attach clear Gatekeeper first-run instructions (`xattr -cr /Applications/StageInsert.app`) to every GitHub Release body.
-- [ ] **Homebrew Cask template:** Add `Casks/stageinsert.rb` (or tap template + README snippet) using `--no-quarantine` / clean install instructions for frictionless terminal installation.
+- [x] **Homebrew Cask template:** Add `Casks/stageinsert.rb` (or tap template + README snippet) using `--no-quarantine` / clean install instructions for frictionless terminal installation.
 
 **Verify:** Clean local `--release` build -> inspect `otool -L` / `lipo -info` / `codesign --verify --deep --strict` -> test Finder `.stageinsert` double-click -> test real Sparkle update from test `v0.9.0` to `v0.9.1`.
 

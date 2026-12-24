@@ -83,8 +83,10 @@ final class RackFocus: ObservableObject {
 }
 
 struct RackCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var focus: RackFocus
     @ObservedObject var engine: EngineController
+    @ObservedObject var updater: UpdateController
     @ObservedObject var rackUndo: RackUndoManager
     @ObservedObject var searchState: ChannelSearchState
     @Binding var showShortcutsReference: Bool
@@ -145,6 +147,11 @@ struct RackCommands: Commands {
     }
 
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About StageInsert") { openWindow(id: "about") }
+            Button("Check for Updates…") { updater.checkForUpdates() }
+                .disabled(!updater.canCheckForUpdates || engine.showMode)
+        }
         CommandGroup(replacing: .newItem) {
             Button("New Session") { if !engine.showMode { engine.newSession() } }
                 .keyboardShortcut("n", modifiers: .command)

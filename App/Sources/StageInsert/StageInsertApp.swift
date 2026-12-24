@@ -20,14 +20,21 @@ struct StageInsertApp: App {
         }
         .defaultSize(width: 1240, height: 740)
         .commands {
-            RackCommands(focus: focus, engine: delegate.engine, rackUndo: delegate.engine.rackUndo,
+            RackCommands(focus: focus, engine: delegate.engine, updater: delegate.updater,
+                         rackUndo: delegate.engine.rackUndo,
                          searchState: searchState, showShortcutsReference: $showShortcutsReference,
                          onJumpToChain: jumpToChain)
         }
         .windowResizability(.contentMinSize)
 
+        Window("About StageInsert", id: "about") {
+            AboutView().preferredColorScheme(.dark)
+        }
+        .windowResizability(.contentSize)
+        .commandsRemoved()
+
         Settings {
-            SettingsView(engine: delegate.engine)
+            SettingsView(engine: delegate.engine, updater: delegate.updater)
                 .preferredColorScheme(.dark)
         }
     }
@@ -40,6 +47,7 @@ struct StageInsertApp: App {
 @MainActor
 final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     let engine = EngineController()
+    let updater = UpdateController()
     private var pendingOpenURL: URL?
     private var requestedFileOpen = false
     private var offeringRecovery = false
@@ -49,6 +57,8 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
         engine.start(openingSession: pendingOpenURL != nil)
+        updater.engine = engine
+        updater.start()
         if let url = pendingOpenURL {
             pendingOpenURL = nil
             engine.openSession(from: url, confirmDirty: false)
@@ -66,10 +76,19 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        if let url = urls.first(where: { $0.isFileURL && $0.pathExtension.lowercased() == "stageinsert" }) {
+            _ = openFile(at: url)
+        }
+    }
+
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        openFile(at: URL(fileURLWithPath: filename))
+    }
+
+    private func openFile(at url: URL) -> Bool {
         guard !engine.showMode else { return false }
         requestedFileOpen = true
-        let url = URL(fileURLWithPath: filename)
         if engine.handle == nil || offeringRecovery {
             pendingOpenURL = url
         } else {
@@ -79,6 +98,7 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if updater.isInstalling && (engine.showMode || engine.audio.is_running) { return .terminateCancel }
         if engine.showMode && !confirmShowModeQuit() { return .terminateCancel }
         engine.refreshPluginDirtyState()
         guard engine.isDirty else { return .terminateNow }

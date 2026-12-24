@@ -1,6 +1,6 @@
 # StageInsert — Project State
 
-**Phase:** Public Release v1.0 — Stage R4 COMPLETE (Next: **Stage R5**)
+**Phase:** Public Release v1.0 — Stage R5 COMPLETE (Next: **Stage R6**)
 **License:** GPLv3 | **Target:** macOS 14+ (Apple Silicon arm64), English UI
 **Stack:** SwiftUI + AppKit (`App/`) -> C ABI (`Bridge/`) -> C++20 + JUCE 9.0.7 (`Engine/`)
 
@@ -15,13 +15,13 @@
   - `R2` Dekker quiesce gate, bounded `AudioWorkgroupPool`, 262k PDC, RT stress (`eb877cd`).
   - `R3` `Settings` (`⌘,`), TopBar/StatusBar declutter, Safe Snapshots UI, window memory (`4f1a887`).
   - `R4` `RackUndoManager` (`⌘Z`/`⇧⌘Z`), `.stagechain` presets, session templates, `⌘F` search, `⌘/` shortcuts.
+  - `R5` GPLv3 `LICENSE`, vector `.icns` icon, `About` window, Finder `.stageinsert` open, inside-out ad-hoc signing, Sparkle 2 EdDSA auto-updates (`Settings -> Updates` + live-safety guard), CI `appcast.xml`, Homebrew Cask.
 - Full completed history: `docs/CHANGELOG.md` (read only when needed).
 - *Explicitly skipped by user:* MIDI Snapshot/Bypass control.
 
 ## Open Risks / Decisions
-- None blocking — R1–R4 all passed `./scripts/build.sh`, `ctest`, and blind diff review.
-- *Updates* tab in `SettingsView` is intentionally deferred to Stage R5 (Sparkle 2 EdDSA).
+- None blocking — R1–R5 all passed `./scripts/build.sh`, `ctest`, and blind diff review.
+- Before first GitHub tag release: add `~/.config/stageinsert/sparkle_eddsa_private.key` as GitHub secret `SPARKLE_EDDSA_PRIVATE_KEY` (public key is already committed in `App/Resources/sparkle_eddsa_pub.txt`).
 
 ## Next Step (New Clean Thread)
-- Execute **Stage R5** from `.agents/RELEASE_PLAN.md`: Packaging, App Icon, Versioning & Sparkle 2 EdDSA Updates.
-- Then **Stage R6**: Master Meters, Onboarding & Diagnostics. (Rule: 1 stage per clean thread.)
+- Execute **Stage R6** from `.agents/RELEASE_PLAN.md`: Master Output/PFL Metering, First-Run Setup Assistant, Export Diagnostics, and v1.0 Release Dry-Run. (Rule: 1 stage per clean thread.)
