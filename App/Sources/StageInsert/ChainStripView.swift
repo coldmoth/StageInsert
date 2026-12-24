@@ -19,6 +19,8 @@ struct ChainStripView: View {
     @State private var reorderDropTarget = false
     let height: CGFloat
     let width: CGFloat
+    private var ghostSize: CGSize { CGSize(width: width, height: height) }
+
     private var inset: CGFloat {
         switch width {
         case ..<208: return 5
@@ -68,6 +70,7 @@ struct ChainStripView: View {
 
     private var bodyDragSurface: some View {
         ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                               axis: .horizontal, ghostSize: ghostSize, isSelected: isSelected,
                                showHandCursor: false)
     }
 
@@ -76,7 +79,7 @@ struct ChainStripView: View {
         let visibleSlots = chain.visibleSlotCount(loadingSlots: loadingSlots)
         VStack(spacing: 4) {
             ChainHeaderView(chain: chain, position: position, engine: engine,
-                            isSelected: selected,
+                            isSelected: selected, axis: .horizontal, ghostSize: ghostSize,
                             renameRequest: renameRequest, isRenaming: $isRenaming,
                             nameSize: width < 208 ? 12 : width < 288 ? 13 : width < 352 ? 14 : 15)
             ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs,
@@ -114,7 +117,8 @@ struct ChainStripView: View {
         .overlay(alignment: .top) {
             chain.accent.frame(height: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           axis: .horizontal, ghostSize: ghostSize, isSelected: isSelected)
                 }
         }
         .background {
@@ -160,6 +164,8 @@ struct ChainHeaderView: View {
     let position: Int
     let engine: EngineController
     let isSelected: Bool
+    let axis: Axis
+    let ghostSize: CGSize
     let renameRequest: Int
     @Binding var isRenaming: Bool
     let nameSize: CGFloat
@@ -171,7 +177,8 @@ struct ChainHeaderView: View {
                 .font(Desk.label.monospacedDigit())
                 .frame(minHeight: 27)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           axis: axis, ghostSize: ghostSize, isSelected: isSelected)
                 }
             if chain.isBus {
                 Text("BUS")
@@ -183,7 +190,8 @@ struct ChainHeaderView: View {
                     .accessibilityLabel("Bus")
             }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
-                          isEditing: $isRenaming, size: nameSize)
+                          isEditing: $isRenaming, size: nameSize, axis: axis, ghostSize: ghostSize,
+                          isSelected: isSelected)
             if !engine.showMode { ChannelDeleteButton(chain: chain, engine: engine) }
         }
         .overlay {
@@ -199,6 +207,9 @@ struct ChainNameView: View {
     let renameRequest: Int
     @Binding var isEditing: Bool
     let size: CGFloat
+    let axis: Axis
+    let ghostSize: CGSize
+    let isSelected: Bool
     @State private var draft = ""
     @FocusState private var isFocused: Bool
 
@@ -228,6 +239,7 @@ struct ChainNameView: View {
         .overlay {
             if !isEditing {
                 ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: true,
+                                       axis: axis, ghostSize: ghostSize, isSelected: isSelected,
                                        onDoubleClick: beginEditing)
             }
         }
@@ -730,11 +742,20 @@ private struct MuteDeskButtonBody: View {
 struct ChainLatencyView: View {
     @ObservedObject var chain: Chain
 
+    private var hasBypassedLatency: Bool {
+        chain.latencySamples > 0 && (chain.bypassed || chain.slots.contains {
+            guard let slot = $0 else { return false }
+            return !slot.deactivated && slot.bypassed && slot.latency > 0
+        })
+    }
+
     var body: some View {
         Text("\(Desk.ms(chain.latencyMS)) · \(Desk.samples(chain.latencySamples))")
             .font(Desk.number.monospacedDigit())
             .foregroundStyle(chain.latencyMS >= 5 ? Desk.amber : Desk.secondary)
             .lineLimit(1).minimumScaleFactor(0.75)
-            .help("Total plugin latency")
+            .help(hasBypassedLatency
+                  ? "Total plugin latency (includes PDC held by bypassed plugins — Option+Click slot dot to Power Off for 0 ms)"
+                  : "Total plugin latency")
     }
 }

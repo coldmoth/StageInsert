@@ -83,6 +83,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
         private func dragCard(for slot: Slot, preview: CGImage?) -> NSImage {
             let name = slot.name
             let bypassed = slot.bypassed
+            let deactivated = slot.deactivated
             let radius = Desk.Radius.slot
             // AppKit draws this representation at the drag display's backing scale.
             return NSImage(size: bounds.size, flipped: false) { rect in
@@ -118,10 +119,10 @@ struct PluginDragCoordinator: NSViewRepresentable {
                 let textHeight = ceil(title.size().height)
                 let baselineAreaY = preview == nil ? rect.midY - textHeight / 2 : rect.minY + 4
                 let titleRect = CGRect(x: rect.minX + 6, y: baselineAreaY,
-                                       width: max(0, rect.width - (bypassed ? 21 : 12)), height: textHeight)
+                                       width: max(0, rect.width - (bypassed || deactivated ? 21 : 12)), height: textHeight)
                 title.draw(with: titleRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-                if bypassed {
-                    NSColor(Desk.amber).setFill()
+                if bypassed || deactivated {
+                    NSColor(deactivated ? Desk.muted : Desk.amber).setFill()
                     NSBezierPath(ovalIn: CGRect(x: rect.maxX - 11, y: titleRect.midY - 2.5, width: 5, height: 5)).fill()
                 }
 
@@ -223,7 +224,10 @@ struct PluginDragCoordinator: NSViewRepresentable {
             if let slot {
                 let isOpen = engine.openEditors.contains(address)
                 add(isOpen ? "Hide Editor" : "Open Editor", #selector(toggleEditor)).isEnabled = slot.hasEditor
-                add("Bypass", #selector(bypass)).state = slot.bypassed ? .on : .off
+                add("Bypass (Keep PDC)", #selector(bypass)).state = slot.bypassed && !slot.deactivated ? .on : .off
+                let power = add("Power Off (Zero Latency)", #selector(powerOff))
+                power.state = slot.deactivated ? .on : .off
+                power.isEnabled = !engine.showMode
                 if !engine.showMode {
                     _ = add("Duplicate", #selector(duplicateSlot))
                     menu.addItem(.separator())
@@ -241,6 +245,9 @@ struct PluginDragCoordinator: NSViewRepresentable {
         @objc private func removeSlot() { engine.unload(address, chain: chain) }
         @objc private func bypass() {
             if let slot { engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed) }
+        }
+        @objc private func powerOff() {
+            if let slot { engine.setSlotDeactivated(address, chain: chain, deactivated: !slot.deactivated) }
         }
         @objc private func duplicateSlot() {
             guard !engine.showMode, let slot else { return }

@@ -303,6 +303,10 @@ void pdcAlignment()
     };
     impulse(64);
     raw->setLatencySamples(96);
+    for (int n = 0; n < 3; ++n) {
+        std::fill_n(inL, block, 0.0f); std::fill_n(inR, block, 0.0f);
+        chain.process(in, 2, out, 2, 0, block, false);
+    }
     impulse(96);
     chain.slots[0]->bypassed.store(true);
     impulse(96); impulse(96); impulse(96);
@@ -315,6 +319,138 @@ void pdcAlignment()
     impulse(96); impulse(96); impulse(96);
     calls = raw->calls; impulse(96);
     require(raw->calls == calls, "Chain bypass stops active slot processing");
+    chain.state->bypassed.store(false);
+    impulse(96); impulse(96); impulse(96);
+    chain.slots[0]->deactivated.store(true);
+    for (int n = 0; n < 3; ++n) {
+        std::fill_n(inL, block, 0.0f); std::fill_n(inR, block, 0.0f);
+        chain.process(in, 2, out, 2, 0, block, false);
+    }
+    calls = raw->calls;
+    impulse(0);
+    require(raw->calls == calls, "Powered off chain stops plugin processing");
+}
+
+class LongDelayProcessor final : public GainProcessor
+{
+public:
+    LongDelayProcessor() { setLatencySamples(1024); }
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
+    {
+        ++calls;
+        for (int i = 0; i < audio.getNumSamples(); ++i)
+        {
+            for (int c = 0; c < audio.getNumChannels(); ++c)
+            {
+                const float value = audio.getSample(c, i);
+                audio.setSample(c, i, history[c][position]);
+                history[c][position] = value;
+            }
+            position = (position + 1) % 1024;
+        }
+    }
+    float history[2][1024]{};
+    int position = 0;
+};
+
+void highLatencyPowerOn(bool bypass)
+{
+    auto plugin = std::make_unique<LongDelayProcessor>();
+    si::Slot slot(std::move(plugin), "test", 2, rate, block);
+    slot.initialiseBypass(bypass);
+    slot.initialiseDeactivated(true);
+    si::Scratch audio{};
+    auto dc = [&] {
+        audio[0].fill(1.0f); audio[1].fill(1.0f);
+        slot.process(audio, 2, block);
+        for (int i = 0; i < block; ++i)
+            require(audio[0][i] >= 0.5f && audio[1][i] >= 0.5f, "Power on must not drop out");
+    };
+    dc();
+    slot.deactivated.store(false);
+    for (int i = 0; i < 12; ++i) dc();
+    for (int n = 0; n < 9; ++n)
+    {
+        audio[0].fill(0.0f); audio[1].fill(0.0f);
+        if (n == 4) audio[0][0] = audio[1][0] = 1.0f;
+        slot.process(audio, 2, block);
+        if (n >= 4)
+            for (int i = 0; i < block; ++i)
+                near(audio[0][i], n == 8 && i == 0 ? 1.0f : 0.0f, "High latency impulse");
+    }
+}
+
+void chainDelayPowerFade(bool bypass)
+{
+    si::Chain chain{};
+    chain.width = 2; chain.input = chain.output = 0;
+    chain.state = std::make_shared<si::ChainState>(rate);
+    chain.state->wetDry.store(0.5f);
+    chain.state->wetDryRamp.setCurrentAndTargetValue(0.5f);
+    chain.state->bypassed.store(bypass);
+    chain.state->bypassRamp.setCurrentAndTargetValue(bypass ? 0.0f : 1.0f);
+    chain.slots[0] = std::make_shared<si::Slot>(std::make_unique<LongDelayProcessor>(), "test", 2, rate, block);
+    float input[block]{}, output[block]{};
+    const float* in[]{input, input}; float* out[]{output, nullptr};
+    int sample = 0;
+    float previous = 0.0f;
+    auto run = [&](bool check) {
+        for (int i = 0; i < block; ++i) input[i] = 0.8f * std::sin(0.002f * static_cast<float>(sample + i));
+        std::fill_n(output, block, 0.0f);
+        chain.process(in, 2, out, 2, 0, block, false);
+        for (int i = 0; i < block; ++i)
+        {
+            if (check)
+                require(std::abs(output[i] - previous) < 0.01f, "Chain delay transition clicks");
+            previous = output[i];
+        }
+        sample += block;
+    };
+    for (int n = 0; n < 12; ++n) run(false);
+    chain.slots[0]->deactivated.store(true);
+    for (int n = 0; n < 6; ++n) run(true);
+    chain.slots[0]->deactivated.store(false);
+    for (int n = 0; n < 12; ++n) run(true);
+}
+
+void slotPowerOff()
+{
+    SIEngine engine;
+    auto& core = engine.core;
+    const auto id = core.addChain("Power", true, 0, 0);
+    juce::String error;
+    auto plugin = std::make_unique<DelayedGainProcessor>();
+    auto* raw = plugin.get();
+    raw->setLatencySamples(96);
+    require(core.injectPlugin(id, 0, std::move(plugin), error), "Inject delayed plugin");
+    auto* slot = core.findSlot(id, 0);
+    SISlotInfo info{};
+    SIChainMeter meter{};
+    require(si_engine_set_slot_bypass(&engine, id, 0, true), "Set bypass");
+    require(si_engine_get_slot_info(&engine, id, 0, &info) && info.bypassed && info.latency_samples == 96, "Bypass retains latency");
+    require(si_engine_set_slot_deactivated(&engine, id, 0, true), "Power off");
+    require(si_engine_get_slot_info(&engine, id, 0, &info) && info.deactivated && info.bypassed && info.latency_samples == 0
+            && core.findChain(id)->latency() == 0 && si_engine_poll_chain_meter(&engine, id, &meter)
+            && meter.total_latency_samples == 0, "Power off removes latency");
+    si::Scratch audio{};
+    for (int n = 0; n < 3; ++n) {
+        audio[0].fill(1.0f); audio[1].fill(1.0f);
+        slot->process(audio, 2, block);
+    }
+    const auto calls = raw->calls;
+    audio[0].fill(0.0f); audio[1].fill(0.0f);
+    audio[0][0] = audio[1][0] = 1.0f;
+    slot->process(audio, 2, block);
+    near(audio[0][0], 1.0f, "Power off passes impulse immediately");
+    require(raw->calls == calls, "Power off suspends plugin");
+    require(si_engine_set_slot_deactivated(&engine, id, 0, false), "Power on");
+    require(si_engine_get_slot_info(&engine, id, 0, &info) && !info.deactivated && info.latency_samples == 96, "Power on restores latency");
+    audio[0].fill(0.0f); audio[1].fill(0.0f);
+    slot->process(audio, 2, block);
+    for (int n = 0; n < block; ++n) near(audio[0][n], 0.0f, "Power on clears dry history logically");
+    require(si_engine_set_slot_bypass(&engine, id, 0, false), "Enable plugin");
+    slot->process(audio, 2, block);
+    require(raw->calls > calls, "Power on resumes plugin");
 }
 
 void copyOperations()
@@ -365,6 +501,8 @@ void copyOperations()
     processor(b, 1)->setLatencySamples(50);
     SISlotInfo info{};
     require(si_engine_get_slot_info(e, b, 1, &info) && info.latency_samples == 50, "Live latency");
+    require(si_engine_set_slot_deactivated(e, a, 3, true), "Deactivate source");
+    require(!si_engine_copy_slot(e, a, 3, b, 7, true, buf, sizeof(buf)) && core.findSlot(b, 7)->deactivated.load(), "Copy preserves power");
     si_engine_set_chain_params(e, a, -6, true, false, true, 0.4f);
     failAt = attempts + 2;
     require(si_engine_duplicate_chain(e, a, "C", 2, 2, nullptr, 0) == SI_COPY_ERR_CREATE_FAILED
@@ -375,7 +513,7 @@ void copyOperations()
             && chain->name == "C" && chain->state->muted && chain->state->bypassed
             && chain->state->polarity == -1 && chain->state->wetDry == 0.4f
             && chain->state->trim == core.findChain(a)->state->trim.load()
-            && processor(c, 3)->value == 13 && id(c, 3) != z && !id(c, 2), "Duplicate settings");
+            && processor(c, 3)->value == 13 && core.findSlot(c, 3)->deactivated.load() && id(c, 3) != z && !id(c, 2), "Duplicate settings");
     Signal signal;
     signal.inputs[2].fill(1);
     signal.process(core);
@@ -1498,7 +1636,12 @@ int main()
         }
     };
 
+    test("High latency active power on", [] { highLatencyPowerOn(false); });
+    test("High latency bypassed power on", [] { highLatencyPowerOn(true); });
+    test("Chain partial mix power fade", [] { chainDelayPowerFade(false); });
+    test("Chain bypass power fade", [] { chainDelayPowerFade(true); });
     test("PDC alignment", pdcAlignment);
+    test("Slot power off", slotPowerOff);
     test("Slot state round trip", slotStateRoundTrip);
     test("Peak hold", peakHold);
     test("Slot identity and transactional copies", copyOperations);

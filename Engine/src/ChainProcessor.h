@@ -81,6 +81,9 @@ struct Slot
     ~Slot();
     void prepare(double rate, int blockSize);
     void process(Scratch&, int channels, int samples);
+    void process(Scratch&, int channels, int samples, bool slotDeactivated);
+    bool contributesAudioDelay(bool slotDeactivated) const noexcept;
+    int pluginLatency() const noexcept;
     int currentLatency() const noexcept;
     void closeEditor();
 
@@ -95,10 +98,16 @@ struct Slot
         bypassed.store(value);
         mix.setCurrentAndTargetValue(value ? 0.0f : 1.0f);
     }
+    void initialiseDeactivated(bool value)
+    {
+        deactivated.store(value, std::memory_order_relaxed);
+        activeMix.setCurrentAndTargetValue(value ? 0.0f : 1.0f);
+    }
     const int width;
     const bool hasEditor;
     int latency = 0;
     std::atomic<bool> bypassed{false};
+    std::atomic<bool> deactivated{false};
     std::atomic<int32_t> suppressedParamIndex{-1};
 
 private:
@@ -117,6 +126,9 @@ private:
     ParamListener paramListener;
     DryDelayLine dryDelay;
     Scratch delayedDry{};
+    Scratch rawDry{};
+    int validDrySamples{0};
+    juce::SmoothedValue<float> activeMix{1.0f};
     juce::AudioBuffer<float> wet;
     juce::AudioBuffer<float> buffer;
     juce::MidiBuffer midi;
@@ -174,6 +186,8 @@ struct ChainState
     Scratch dry{}, wet{};
     juce::AudioBuffer<float> busAccumBuffer;
     DryDelayLine dryDelay;
+    int activeDryDelay{-1}, prevDryDelay{0};
+    juce::SmoothedValue<float> dryDelayRamp{1.0f};
     juce::SmoothedValue<float> trimRamp{1.0f}, polarityRamp{1.0f}, muteRamp{1.0f};
     juce::SmoothedValue<float> wetDryRamp{1.0f}, bypassRamp{1.0f};
     juce::LinearSmoothedValue<float> pflRamp{0.0f};

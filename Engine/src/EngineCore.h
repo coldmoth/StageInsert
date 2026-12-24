@@ -43,6 +43,7 @@ public:
     bool nameChain(int32_t id, const char* name);
     const Chain* findChain(int32_t id) const;
     Slot* findSlot(int32_t id, int index) const;
+    bool setSlotDeactivated(int32_t id, int32_t index, bool value);
     bool getSlotState(int32_t, int32_t, juce::MemoryBlock&, juce::String&);
     bool setSlotState(int32_t, int32_t, const void*, size_t, juce::String&);
     bool unloadPlugin(int32_t id, int index);

@@ -65,6 +65,7 @@ struct Slot {
     let name: String
     let format: String
     let bypassed: Bool
+    var deactivated: Bool = false
     let instanceID: UInt64
     var latencySamples: Int32
     var latencyMs: Float
@@ -274,7 +275,8 @@ final class EngineController: ObservableObject {
                     var info = SISlotInfo()
                     guard var slot = chain.slots[index],
                           si_engine_get_slot_info(handle, chain.id, Int32(index), &info), info.occupied,
-                          slot.latencySamples != info.latency_samples || slot.latencyMs != info.latency_ms else { continue }
+                          slot.latencySamples != info.latency_samples || slot.latencyMs != info.latency_ms || slot.deactivated != info.deactivated else { continue }
+                    slot.deactivated = info.deactivated
                     slot.latencySamples = info.latency_samples
                     slot.latencyMs = info.latency_ms
                     chain.slots[index] = slot
@@ -686,7 +688,7 @@ final class EngineController: ObservableObject {
             var info = SISlotInfo()
             guard si_engine_get_slot_info(handle, chain.id, Int32(index), &info), info.occupied else { return nil }
             return Slot(pluginIdentifier: cString(info.plugin_identifier), name: cString(info.plugin_name), format: formatName(cString(info.format)),
-                        bypassed: info.bypassed, instanceID: si_engine_get_slot_instance_id(handle, chain.id, Int32(index)),
+                        bypassed: info.bypassed, deactivated: info.deactivated, instanceID: si_engine_get_slot_instance_id(handle, chain.id, Int32(index)),
                         latencySamples: info.latency_samples, latencyMs: info.latency_ms, hasEditor: info.has_editor)
         }
         if previous != chain.slots.map({ $0?.instanceID }) { graphRevision &+= 1 }
@@ -878,6 +880,23 @@ final class EngineController: ObservableObject {
             }
         }
         else { error = "Could not change plugin bypass." }
+    }
+
+    func setSlotDeactivated(_ address: SlotAddress, chain: Chain, deactivated: Bool, propagateLink: Bool = true) {
+        let index = Int(address.index)
+        guard !showMode, let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index),
+              let pluginID = chain.slots[index]?.pluginIdentifier else { return }
+        if si_engine_set_slot_deactivated(handle, address.chain, address.index, deactivated) {
+            refreshSlots(chain)
+            poll()
+            markDirty()
+            if propagateLink {
+                for peer in linkedPeers(of: chain, when: \.inserts) where peer.slots.indices.contains(index) && peer.slots[index]?.pluginIdentifier == pluginID {
+                    setSlotDeactivated(SlotAddress(chain: peer.id, index: address.index), chain: peer,
+                                       deactivated: deactivated, propagateLink: false)
+                }
+            }
+        } else { error = "Could not change plugin power." }
     }
 
     func toggleEditor(_ address: SlotAddress, chain: Chain) {

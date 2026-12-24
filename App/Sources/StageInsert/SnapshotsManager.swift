@@ -7,7 +7,27 @@ struct SnapshotSlotState: Codable, Equatable, Identifiable {
     let pluginIdentifier: String
     let pluginName: String
     let bypassed: Bool
+    var deactivated: Bool = false
     let stateBase64: String?
+
+    enum CodingKeys: String, CodingKey { case index, pluginIdentifier, pluginName, bypassed, deactivated, stateBase64 }
+    init(index: Int32, pluginIdentifier: String, pluginName: String, bypassed: Bool, deactivated: Bool, stateBase64: String?) {
+        self.index = index
+        self.pluginIdentifier = pluginIdentifier
+        self.pluginName = pluginName
+        self.bypassed = bypassed
+        self.deactivated = deactivated
+        self.stateBase64 = stateBase64
+    }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = try container.decode(Int32.self, forKey: .index)
+        pluginIdentifier = try container.decode(String.self, forKey: .pluginIdentifier)
+        pluginName = try container.decode(String.self, forKey: .pluginName)
+        bypassed = try container.decode(Bool.self, forKey: .bypassed)
+        deactivated = try container.decodeIfPresent(Bool.self, forKey: .deactivated) ?? false
+        stateBase64 = try container.decodeIfPresent(String.self, forKey: .stateBase64)
+    }
 }
 
 struct SnapshotChainState: Codable, Equatable, Identifiable {
@@ -69,7 +89,7 @@ extension EngineController {
                     : nil
                 if state == nil { unreadableSlots.append("\(chain.name) / \(slot.name)") }
                 return SnapshotSlotState(index: Int32(index), pluginIdentifier: slot.pluginIdentifier,
-                                         pluginName: slot.name, bypassed: slot.bypassed,
+                                         pluginName: slot.name, bypassed: slot.bypassed, deactivated: slot.deactivated,
                                          stateBase64: state?.base64EncodedString())
             }
             return SnapshotChainState(chainIndex: chainIndex, chainName: chain.name, isBus: chain.isBus,
@@ -124,6 +144,13 @@ extension EngineController {
                         refresh = true
                     } else {
                         failedSlots.append("\(chain.name) / \(slot.pluginName) bypass")
+                    }
+                }
+                if scope.slotBypass, !showMode, liveSlot.deactivated != slot.deactivated {
+                    if si_engine_set_slot_deactivated(handle, chain.id, slot.index, slot.deactivated) {
+                        refresh = true
+                    } else {
+                        failedSlots.append("\(chain.name) / \(slot.pluginName) power")
                     }
                 }
                 if scope.pluginStates, let encoded = slot.stateBase64 {

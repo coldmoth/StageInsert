@@ -134,6 +134,7 @@ struct PluginSlotView: View {
         ZStack(alignment: .bottom) {
             Image(decorative: frame, scale: 1)
                 .resizable()
+                .opacity(slot.deactivated ? 0.35 : 1)
                 .aspectRatio(contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Desk.canvas)
@@ -148,14 +149,14 @@ struct PluginSlotView: View {
                 HStack(spacing: 4) {
                     Text(slot.name)
                         .font(.system(size: list ? 9.5 : 10, weight: .semibold))
-                        .foregroundStyle(Desk.text)
+                        .foregroundStyle(slot.deactivated ? Desk.muted : Desk.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
-                    if slot.latency > 0 {
-                        Text(String(format: "%.1fms", slot.latency))
+                    if slot.deactivated || slot.latency > 0 {
+                        Text(slot.deactivated ? "OFF" : String(format: "%.1fms", slot.latency))
                             .font(.system(size: 8.5, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                            .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
                             .fixedSize()
                     }
                 }
@@ -171,14 +172,14 @@ struct PluginSlotView: View {
         if let frame {
             previewBackdrop(frame, slot: slot)
         } else {
-            let title = Text(slot.name).lineLimit(1).truncationMode(.tail)
-            let latency = Text(String(format: "%.1fms", slot.latency))
+            let title = Text(slot.name).foregroundStyle(slot.deactivated ? Desk.muted : Desk.text).lineLimit(1).truncationMode(.tail)
+            let latency = Text(slot.deactivated ? "OFF" : String(format: "%.1fms", slot.latency))
                 .font(.system(size: 9, design: .monospaced).monospacedDigit())
-                .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
             if stripWidth != nil {
                 HStack(spacing: 4) {
                     title.frame(maxWidth: .infinity, alignment: .leading)
-                    if slot.latency > 0 { latency.fixedSize() }
+                    if slot.deactivated || slot.latency > 0 { latency.fixedSize() }
                 }
                 .lineLimit(1)
                 .padding(.leading, 22)
@@ -186,7 +187,7 @@ struct PluginSlotView: View {
             } else {
                 VStack(spacing: 2) {
                     title.font(.system(size: 10, weight: .semibold))
-                    if slot.latency > 0 {
+                    if slot.deactivated || slot.latency > 0 {
                         latency
                     } else if width >= 64 {
                         Text(slot.format).font(.system(size: 9)).foregroundStyle(Desk.muted)
@@ -201,7 +202,13 @@ struct PluginSlotView: View {
     private func controls(_ slot: Slot, hasPreview: Bool) -> some View {
         HStack(spacing: 0) {
             Button {
-                engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed)
+                if NSEvent.modifierFlags.contains(.option) {
+                    engine.setSlotDeactivated(address, chain: chain, deactivated: !slot.deactivated)
+                } else if slot.deactivated {
+                    engine.setSlotDeactivated(address, chain: chain, deactivated: false)
+                } else {
+                    engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed)
+                }
             } label: {
                 ZStack {
                     if hasPreview {
@@ -210,13 +217,14 @@ struct PluginSlotView: View {
                             .frame(width: 16, height: 16)
                     }
                     Circle()
-                        .fill(slot.bypassed ? Desk.amber : Desk.green)
+                        .fill(slot.deactivated ? Color.clear : (slot.bypassed ? Desk.amber : Desk.green))
+                        .overlay(Circle().stroke(slot.deactivated ? Desk.muted : Color.clear, lineWidth: 1))
                         .frame(width: 6, height: 6)
                 }
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
             }
-            .help(slot.bypassed ? "Enable plugin" : "Bypass plugin")
+            .help(slot.deactivated ? "Powered off (0 ms latency) · Click to power on" : (slot.bypassed ? "Bypassed (PDC active) · Click to enable · Option+Click to Power Off (0 ms)" : "Bypass plugin (keeps PDC) · Option+Click to Power Off (0 ms)"))
 
             Spacer(minLength: 0)
 

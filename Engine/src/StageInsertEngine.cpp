@@ -334,6 +334,11 @@ bool si_engine_set_slot_bypass(SIEngine* engine, int32_t id, int32_t index, bool
     });
 }
 
+bool si_engine_set_slot_deactivated(SIEngine* engine, int32_t id, int32_t index, bool deactivated)
+{
+    return withEngine(engine, [&](auto& core) { return core.setSlotDeactivated(id, index, deactivated); });
+}
+
 bool si_engine_get_slot_info(SIEngine* engine, int32_t id, int32_t index, SISlotInfo* info)
 {
     return info && withEngine(engine, [&](auto& core)
@@ -348,6 +353,7 @@ bool si_engine_get_slot_info(SIEngine* engine, int32_t id, int32_t index, SISlot
             si::copyString(info->plugin_identifier, slot->pluginIdentifier);
             si::copyString(info->format, slot->format);
             info->bypassed = slot->bypassed.load(std::memory_order_relaxed);
+            info->deactivated = slot->deactivated.load(std::memory_order_relaxed);
             const auto liveLatency = slot->currentLatency();
             info->latency_samples = liveLatency;
             info->latency_ms = core.toMilliseconds(liveLatency);

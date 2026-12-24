@@ -247,6 +247,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     private func editorBar(for address: SlotAddress, chain: Chain, id: UInt64) -> PluginEditorBar {
         PluginEditorBar(chain: chain, index: Int(address.index),
             setBypass: { [weak engine] bypassed in engine?.setSlotBypass(address, chain: chain, bypassed: bypassed) },
+            engine: engine,
+            setPower: { [weak engine] value in engine?.setSlotDeactivated(address, chain: chain, deactivated: value) },
             setPinned: { [weak self] pinned in
                 guard let self, let editor = self.editors[id], !editor.pendingClose else { return }
                 editor.pinned = pinned
@@ -362,6 +364,8 @@ private struct PluginEditorBar: View {
     @ObservedObject var chain: Chain
     let index: Int
     let setBypass: (Bool) -> Void
+    @ObservedObject var engine: EngineController
+    let setPower: (Bool) -> Void
     let setPinned: (Bool) -> Void
     let closeWindow: () -> Void
     @State var pinned: Bool
@@ -377,12 +381,15 @@ private struct PluginEditorBar: View {
                 Text(chain.name).foregroundStyle(Desk.secondary).lineLimit(1)
                 Spacer(minLength: 0)
                 if let slot {
-                    Text(Desk.ms(slot.latency)).font(Desk.number.monospacedDigit())
-                        .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                    Text(slot.deactivated ? "OFF · 0.00 ms" : Desk.ms(slot.latency) + (slot.bypassed ? " · PDC" : "")).font(Desk.number.monospacedDigit())
+                        .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
                 }
             }
             .allowsHitTesting(false)
             if let slot {
+                Button("PWR") { setPower(!slot.deactivated) }.buttonStyle(DeskButton())
+                    .disabled(engine.showMode)
+                    .background(buttonFrame)
                 Button("BYP") { setBypass(!slot.bypassed) }.buttonStyle(DeskButton(signal: slot.bypassed ? Desk.amber : nil))
                     .background(buttonFrame)
             }

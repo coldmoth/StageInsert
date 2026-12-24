@@ -157,22 +157,65 @@ void Slot::prepare(double rate, int blockSize)
     latency = std::max(0, processor->getLatencySamples());
     dryDelay.prepare(std::max(16384, std::min(latency, 65535) + 1));
     mix.reset(rate, fadeSeconds);
+    activeMix.reset(rate, fadeSeconds);
+    validDrySamples = 0;
 }
 
 void Slot::process(Scratch& signal, int channels, int samples)
 {
+    process(signal, channels, samples, deactivated.load(std::memory_order_relaxed));
+}
+
+bool Slot::contributesAudioDelay(bool slotDeactivated) const noexcept
+{
+    const int delay = std::clamp(pluginLatency(), 0, dryDelay.maxDelay());
+    return !slotDeactivated && (activeMix.getCurrentValue() > 0.0f || activeMix.isSmoothing()
+                                || validDrySamples >= delay);
+}
+
+void Slot::process(Scratch& signal, int channels, int samples, bool slotDeactivated)
+{
     samples = std::min(samples, maxBlockSize);
-    const int delay = std::clamp(currentLatency(), 0, dryDelay.maxDelay());
+    const int delay = std::clamp(pluginLatency(), 0, dryDelay.maxDelay());
+    if (slotDeactivated)
+    {
+        activeMix.setTargetValue(0.0f);
+        if (!activeMix.isSmoothing() && activeMix.getCurrentValue() == 0.0f)
+        {
+            validDrySamples = 0;
+            return;
+        }
+    }
+    const bool prewarming = !slotDeactivated && !activeMix.isSmoothing()
+                            && activeMix.getCurrentValue() == 0.0f && validDrySamples < delay;
+    if (!slotDeactivated && !prewarming) activeMix.setTargetValue(1.0f);
+    const bool transitioning = activeMix.isSmoothing();
+    if (transitioning || prewarming)
+        for (int c = 0; c < channels; ++c)
+            for (int i = 0; i < samples; ++i) rawDry[c][i] = finiteOrZero(signal[c][i]);
     mix.setTargetValue(bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
     const int totalSamples = samples;
     const int wetSamples = wetPrefix(mix, samples);
     for (int i = 0; i < samples; ++i)
     {
         dryDelay.push(signal[0][i], signal[channels - 1][i]);
-        for (int c = 0; c < channels; ++c) delayedDry[c][i] = dryDelay.read(c, delay);
+        for (int c = 0; c < channels; ++c) delayedDry[c][i] = delay > validDrySamples ? 0.0f : dryDelay.read(c, delay);
+        validDrySamples = std::min(validDrySamples + 1, dryDelay.maxDelay());
     }
     auto copyDry = [&] { for (int c = 0; c < channels; ++c) for (int i = 0; i < totalSamples; ++i) signal[c][i] = delayedDry[c][i]; };
-    if (wetSamples == 0) { copyDry(); return; }
+    auto blendActive = [&] {
+        if (prewarming)
+            for (int c = 0; c < channels; ++c)
+                for (int i = 0; i < totalSamples; ++i) signal[c][i] = rawDry[c][i];
+        if (transitioning)
+            for (int i = 0; i < totalSamples; ++i) {
+                const auto active = activeMix.getNextValue();
+                for (int c = 0; c < channels; ++c)
+                    signal[c][i] = std::lerp(rawDry[c][i], finiteOrZero(signal[c][i]), active);
+            }
+        if (slotDeactivated && !activeMix.isSmoothing() && activeMix.getCurrentValue() == 0.0f) validDrySamples = 0;
+    };
+    if (wetSamples == 0) { copyDry(); blendActive(); return; }
     samples = wetSamples;
     for (int c = width; c < wet.getNumChannels(); ++c)
         wet.clear(c, 0, samples);
@@ -197,6 +240,7 @@ void Slot::process(Scratch& signal, int channels, int samples)
         bypassed.store(true, std::memory_order_relaxed);
         mix.setCurrentAndTargetValue(0.0f);
         copyDry();
+        blendActive();
         return;
     }
 
@@ -213,6 +257,7 @@ void Slot::process(Scratch& signal, int channels, int samples)
     }
     for (int c = 0; c < channels; ++c)
         for (int i = samples; i < totalSamples; ++i) signal[c][i] = delayedDry[c][i];
+    blendActive();
 }
 
 ChainState::ChainState(double rate)
@@ -226,6 +271,10 @@ void ChainState::prepare(double rate, int blockSize)
     busAccumBuffer.setSize(2, blockSize);
     busAccumBuffer.clear();
     dryDelay.reset();
+    activeDryDelay = -1;
+    prevDryDelay = 0;
+    dryDelayRamp.reset(rate, fadeSeconds);
+    dryDelayRamp.setCurrentAndTargetValue(1.0f);
     for (auto* ramp : {&trimRamp, &polarityRamp, &muteRamp, &wetDryRamp, &bypassRamp})
         ramp->reset(rate, fadeSeconds);
     pflRamp.reset(rate, fadeSeconds);
@@ -233,9 +282,14 @@ void ChainState::prepare(double rate, int blockSize)
     pflRamp.setTargetValue(pfl.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
 }
 
-int Slot::currentLatency() const noexcept
+int Slot::pluginLatency() const noexcept
 {
     return processor ? std::max(0, processor->getLatencySamples()) : latency;
+}
+
+int Slot::currentLatency() const noexcept
+{
+    return deactivated.load(std::memory_order_relaxed) ? 0 : pluginLatency();
 }
 
 int Chain::latency() const
@@ -289,7 +343,30 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
                 target[c] = outputs[output + c] + offset;
     }
 
-    const int chainDelay = std::clamp(latency(), 0, s.dryDelay.maxDelay());
+    std::array<bool, SI_MAX_SLOTS_PER_CHAIN> slotDeactivated{};
+    int64_t totalDelay = 0;
+    for (size_t index = 0; index < slots.size(); ++index)
+        if (const auto& slot = slots[index])
+        {
+            slotDeactivated[index] = slot->deactivated.load(std::memory_order_relaxed);
+            if (slot->contributesAudioDelay(slotDeactivated[index])) totalDelay += slot->pluginLatency();
+        }
+    const int targetChainDelay = static_cast<int>(std::min<int64_t>(totalDelay, s.dryDelay.maxDelay()));
+    if (s.activeDryDelay < 0)
+    {
+        s.activeDryDelay = s.prevDryDelay = targetChainDelay;
+        s.dryDelayRamp.setCurrentAndTargetValue(1.0f);
+    }
+    else if (targetChainDelay != s.activeDryDelay)
+    {
+        if (!s.dryDelayRamp.isSmoothing())
+        {
+            s.prevDryDelay = s.activeDryDelay;
+            s.dryDelayRamp.setCurrentAndTargetValue(0.0f);
+            s.dryDelayRamp.setTargetValue(1.0f);
+        }
+        s.activeDryDelay = targetChainDelay;
+    }
     for (int i = 0; i < samples; ++i)
     {
         auto gain = s.trimRamp.getNextValue() * s.polarityRamp.getNextValue();
@@ -301,14 +378,18 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             s.wet[c][i] = finiteOrZero(raw * gain);
         }
         s.dryDelay.push(s.wet[0][i], s.wet[width - 1][i]);
-        for (int c = 0; c < width; ++c) s.dry[c][i] = s.dryDelay.read(c, chainDelay);
+        const bool fadingDelay = s.dryDelayRamp.isSmoothing();
+        const float delayMix = fadingDelay ? s.dryDelayRamp.getNextValue() : 1.0f;
+        for (int c = 0; c < width; ++c)
+            s.dry[c][i] = fadingDelay ? std::lerp(s.dryDelay.read(c, s.prevDryDelay), s.dryDelay.read(c, s.activeDryDelay), delayMix)
+                                      : s.dryDelay.read(c, s.activeDryDelay);
     }
 
     const auto wetSamples = wetPrefix(s.bypassRamp, samples);
     if (wetSamples > 0)
-        for (const auto& slot : slots)
-            if (slot)
-                slot->process(s.wet, width, wetSamples);
+        for (size_t index = 0; index < slots.size(); ++index)
+            if (const auto& slot = slots[index])
+                slot->process(s.wet, width, wetSamples, slotDeactivated[index]);
 
     for (int i = 0; i < samples; ++i)
     {

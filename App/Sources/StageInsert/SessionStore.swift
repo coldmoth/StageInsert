@@ -81,7 +81,29 @@ struct SessionSlot: Codable {
     let pluginName: String
     let format: String
     let bypassed: Bool
+    var deactivated: Bool = false
     let stateBase64: String?
+
+    enum CodingKeys: String, CodingKey { case index, pluginIdentifier, pluginName, format, bypassed, deactivated, stateBase64 }
+    init(index: Int32, pluginIdentifier: String, pluginName: String, format: String, bypassed: Bool, deactivated: Bool, stateBase64: String?) {
+        self.index = index
+        self.pluginIdentifier = pluginIdentifier
+        self.pluginName = pluginName
+        self.format = format
+        self.bypassed = bypassed
+        self.deactivated = deactivated
+        self.stateBase64 = stateBase64
+    }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = try container.decode(Int32.self, forKey: .index)
+        pluginIdentifier = try container.decode(String.self, forKey: .pluginIdentifier)
+        pluginName = try container.decode(String.self, forKey: .pluginName)
+        format = try container.decode(String.self, forKey: .format)
+        bypassed = try container.decode(Bool.self, forKey: .bypassed)
+        deactivated = try container.decodeIfPresent(Bool.self, forKey: .deactivated) ?? false
+        stateBase64 = try container.decodeIfPresent(String.self, forKey: .stateBase64)
+    }
 }
 
 enum SessionError: LocalizedError {
@@ -232,6 +254,7 @@ extension EngineController {
                     pluginName: slot.name,
                     format: slot.format,
                     bypassed: slot.bypassed,
+                    deactivated: slot.deactivated,
                     stateBase64: stateData?.isEmpty == false ? stateData?.base64EncodedString() : nil
                 )
             }
@@ -454,6 +477,9 @@ extension EngineController {
                     } else {
                         warnings.append("\(title) [Slot \(savedSlot.index + 1)] \(savedSlot.pluginName): invalid saved state encoding.")
                     }
+                }
+                if savedSlot.deactivated {
+                    _ = si_engine_set_slot_deactivated(handle, chainId, savedSlot.index, true)
                 }
                 if savedSlot.bypassed {
                     _ = si_engine_set_slot_bypass(handle, chainId, savedSlot.index, true)

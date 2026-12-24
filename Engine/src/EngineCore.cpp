@@ -734,6 +734,15 @@ bool EngineCore::nameChain(int32_t id, const char* name)
     return true;
 }
 
+bool EngineCore::setSlotDeactivated(int32_t id, int32_t index, bool value)
+{
+    std::lock_guard lock(controlMutex);
+    auto* slot = findSlot(id, index);
+    if (!slot) return false;
+    slot->deactivated.store(value, std::memory_order_relaxed);
+    return true;
+}
+
 Slot* EngineCore::findSlot(int32_t id, int index) const
 {
     if (const auto* chain = findChain(id); chain && validSlot(index))
@@ -1128,6 +1137,7 @@ int EngineCore::cloneSlot(const Slot& source, std::shared_ptr<Slot>& target)
         return SI_COPY_ERR_INCOMPATIBLE_LAYOUT;
     clone->pluginIdentifier = source.pluginIdentifier;
     clone->initialiseBypass(source.bypassed.load());
+    clone->initialiseDeactivated(source.deactivated.load(std::memory_order_relaxed));
     target = std::move(clone);
     return 0;
 }

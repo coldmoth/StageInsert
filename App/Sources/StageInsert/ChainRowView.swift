@@ -17,15 +17,17 @@ struct ChainRowView: View {
     @State private var isRenaming = false
     @State private var insertsDropTarget = false
     @State private var reorderDropTarget = false
+    @State private var rowWidth: CGFloat = 0
 
     var body: some View {
         let selected = isSelected && !reorderDropTarget
+        let ghostSize = CGSize(width: rowWidth, height: rowHeight)
         let visibleSlots = chain.visibleSlotCount(loadingSlots: loadingSlots)
         let slotHeight = max(60, rowHeight - 24)
         HStack(spacing: 0) {
             VStack(spacing: 3) {
                 ChainHeaderView(chain: chain, position: position, engine: engine,
-                                isSelected: selected,
+                                isSelected: selected, axis: .vertical, ghostSize: ghostSize,
                                 renameRequest: renameRequest, isRenaming: $isRenaming,
                                 nameSize: 14)
                 ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs,
@@ -61,6 +63,7 @@ struct ChainRowView: View {
             }.padding(.horizontal, 6).frame(width: 150)
         }
         .frame(height: rowHeight)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
         .background {
             RoundedRectangle(cornerRadius: Desk.Radius.card)
                 .fill(Desk.surface)
@@ -71,13 +74,15 @@ struct ChainRowView: View {
                 }
                 .overlay {
                     ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           axis: .vertical, ghostSize: ghostSize, isSelected: isSelected,
                                            showHandCursor: false)
                 }
         }
         .overlay(alignment: .leading) {
             chain.accent.frame(width: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                                           axis: .vertical, ghostSize: ghostSize, isSelected: isSelected)
                 }
         }
         .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.card))
