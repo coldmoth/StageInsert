@@ -109,8 +109,13 @@ struct TopBarView: View {
                     }
                     .help(previewHelp)
             }
+            Button("I/O") { engine.showingIOMatrix = true }
+                .buttonStyle(DeskButton())
+                .fixedSize()
+                .accessibilityLabel("I/O Matrix")
+                .help("Open I/O Routing Matrix (⌘M)")
             pluginTools(compact: compact)
-                .frame(width: 176, alignment: .leading)
+                .frame(width: compact ? 136 : 176, alignment: .leading)
             linkControl
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))

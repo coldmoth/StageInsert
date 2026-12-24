@@ -218,11 +218,13 @@ void Slot::process(Scratch& signal, int channels, int samples)
 ChainState::ChainState(double rate)
 {
     dryDelay.prepare(65536);
-    prepare(rate);
+    prepare(rate, maxBlockSize);
 }
 
-void ChainState::prepare(double rate)
+void ChainState::prepare(double rate, int blockSize)
 {
+    busAccumBuffer.setSize(2, blockSize);
+    busAccumBuffer.clear();
     dryDelay.reset();
     for (auto* ramp : {&trimRamp, &polarityRamp, &muteRamp, &wetDryRamp, &bypassRamp})
         ramp->reset(rate, fadeSeconds);
@@ -250,6 +252,8 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     s.outHold.beginBlock();
     s.trimRamp.setTargetValue(s.trim.load(std::memory_order_relaxed));
     s.polarityRamp.setTargetValue(s.polarity.load(std::memory_order_relaxed));
+    if (s.snapMuteZero.exchange(false, std::memory_order_acq_rel))
+        s.muteRamp.setCurrentAndTargetValue(0.0f);
     s.muteRamp.setTargetValue(s.muted.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
     s.wetDryRamp.setTargetValue(s.wetDry.load(std::memory_order_relaxed));
     s.bypassRamp.setTargetValue(globalBypass || s.bypassed.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
@@ -259,10 +263,22 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     float* target[2]{};
     for (int c = 0; c < width; ++c)
     {
-        if (input + c < inputCount)
-            source[c] = inputs[input + c];
-        if (output + c < outputCount)
-            target[c] = outputs[output + c];
+        if (isBus)
+            source[c] = s.busAccumBuffer.getReadPointer(c);
+        else if (input + c < inputCount && inputs[input + c])
+            source[c] = inputs[input + c] + offset;
+    }
+
+    if (targetBusState)
+    {
+        for (int c = 0; c < targetBusChannels; ++c)
+            target[c] = targetBusState->busAccumBuffer.getWritePointer(c);
+    }
+    else
+    {
+        for (int c = 0; c < width; ++c)
+            if (output + c < outputCount && outputs[output + c])
+                target[c] = outputs[output + c] + offset;
     }
 
     const int chainDelay = std::clamp(latency(), 0, s.dryDelay.maxDelay());
@@ -271,7 +287,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
         auto gain = s.trimRamp.getNextValue() * s.polarityRamp.getNextValue();
         for (int c = 0; c < width; ++c)
         {
-            const auto raw = source[c] ? source[c][offset + i] : 0.0f;
+            const auto raw = source[c] ? source[c][i] : 0.0f;
             if (std::isfinite(raw))
                 inPeak[c] = std::max(inPeak[c], std::abs(raw));
             s.wet[c][i] = finiteOrZero(raw * gain);
@@ -290,6 +306,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     {
         auto mix = s.wetDryRamp.getNextValue() * s.bypassRamp.getNextValue();
         auto mute = s.muteRamp.getNextValue();
+        std::array<float, 2> processed{};
         for (int c = 0; c < width; ++c)
         {
             const auto wet = s.wet[c][i];
@@ -297,8 +314,22 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
             const auto raw = (mix == 1.0f ? wet : std::lerp(dry, finiteOrZero(wet), mix)) * mute;
             if (std::isfinite(raw))
                 outPeak[c] = std::max(outPeak[c], std::abs(raw));
-            if (target[c])
-                target[c][offset + i] += sanitize(raw);
+            processed[c] = raw;
+        }
+
+        if (targetBusState)
+        {
+            const auto left = finiteOrZero(processed[0]);
+            const auto right = finiteOrZero(processed[width - 1]);
+            target[0][i] += targetBusChannels == 1 ? std::midpoint(left, right) : left;
+            if (targetBusChannels == 2)
+                target[1][i] += right;
+        }
+        else
+        {
+            for (int c = 0; c < width; ++c)
+                if (target[c])
+                    target[c][i] += sanitize(processed[c]);
         }
     }
 

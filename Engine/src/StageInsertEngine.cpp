@@ -164,6 +164,16 @@ int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool stereo, int
     return withEngine(engine, [&](auto& core) { return core.addChain(name, stereo, input, output); });
 }
 
+int32_t si_engine_add_bus(SIEngine* engine, const char* name, bool stereo, int32_t output)
+{
+    return withEngine<-1>(engine, [&](auto& core) { return core.addBus(name, stereo, output); });
+}
+
+bool si_engine_set_chain_output_bus(SIEngine* engine, int32_t chainId, int32_t busId)
+{
+    return withEngine(engine, [&](auto& core) { return core.setChainOutputBus(chainId, busId); });
+}
+
 bool si_engine_remove_chain(SIEngine* engine, int32_t id)
 {
     return withEngine(engine, [&](auto& core) { return core.removeChain(id); });

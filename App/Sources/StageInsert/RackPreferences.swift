@@ -87,7 +87,11 @@ struct RackCommands: Commands {
     var prefs = RackPreferences()
 
     private var hasSelectionOutsideSheet: Bool {
-        engine.picking == nil && !engine.showingPluginManager && !engine.selectedChainIDs.isEmpty
+        routingCommandsEnabled && !engine.selectedChainIDs.isEmpty
+    }
+
+    private var routingCommandsEnabled: Bool {
+        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix
     }
 
     private var selectionCommandsEnabled: Bool { focus.acceptsCommands && hasSelectionOutsideSheet }
@@ -122,6 +126,9 @@ struct RackCommands: Commands {
                 .keyboardShortcut("s", modifiers: [.command, .shift])
         }
         CommandGroup(after: .toolbar) {
+            Button("I/O Matrix") { engine.showingIOMatrix = true }
+                .keyboardShortcut("m", modifiers: .command)
+                .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
             WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
@@ -136,6 +143,10 @@ struct RackCommands: Commands {
                 .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
         }
         CommandMenu("Channel") {
+            Button("New Bus") { engine.addBus() }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
+            Divider()
             Button("Mute / Unmute Selected") {
                 performSelectionCommand(engine.toggleMuteSelected)
             }

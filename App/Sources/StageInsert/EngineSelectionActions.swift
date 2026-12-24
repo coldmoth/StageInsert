@@ -94,9 +94,9 @@ extension EngineController {
         guard !planned.isEmpty else { return }
         for item in planned {
             let width = routingWidth(item.chain)
-            guard item.newInput >= 0, item.newOutput >= 0,
-                  item.newInput + width <= audio.input_channels,
-                  item.newOutput + width <= audio.output_channels else {
+            let inputValid = item.chain.isBus || (item.newInput >= 0 && item.newInput + width <= audio.input_channels)
+            let outputValid = item.newOutput >= 0 && item.newOutput + width <= audio.output_channels
+            guard inputValid, outputValid else {
                 error = "Could not change chain routing."
                 return
             }

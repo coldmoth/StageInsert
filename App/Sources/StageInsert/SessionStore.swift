@@ -66,6 +66,8 @@ struct SessionChain: Codable {
     let muted: Bool
     let colorIndex: Int
     let slots: [SessionSlot]
+    let isBus: Bool?
+    let outputBusIndex: Int?
 }
 
 struct SessionSlot: Codable {
@@ -239,7 +241,9 @@ extension EngineController {
                 bypassed: chain.bypassed,
                 muted: chain.muted,
                 colorIndex: chain.colorIndex,
-                slots: slots
+                slots: slots,
+                isBus: chain.isBus ? true : nil,
+                outputBusIndex: chains.firstIndex { $0.isBus && $0.id == chain.outputBusID }
             )
         }
         return StageInsertSession(
@@ -384,16 +388,17 @@ extension EngineController {
         for (index, savedChain) in session.chains.enumerated() {
             let safeInput = max(0, savedChain.input)
             let safeOutput = max(0, savedChain.output)
-            let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Insert" : savedChain.name
-            let chainId = si_engine_add_chain(handle, title, savedChain.stereo, safeInput, safeOutput)
-            guard chainId > 0 else {
+            let isBus = savedChain.isBus == true
+            let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (isBus ? "Bus" : "Insert") : savedChain.name
+            let restored = isBus
+                ? addBus(name: title, stereo: savedChain.stereo, output: safeOutput)
+                : addChain(named: title, stereo: savedChain.stereo, routing: (safeInput, safeOutput))
+            guard let chain = restored else {
                 warnings.append("Could not recreate channel \"\(title)\".")
                 continue
             }
-            let chain = Chain(id: chainId, name: title)
-            chain.stereo = savedChain.stereo
-            chain.input = safeInput
-            chain.output = safeOutput
+            let chainId = chain.id
             let clampedColor = Desk.channelColors.indices.contains(savedChain.colorIndex)
                 ? savedChain.colorIndex
                 : (abs(savedChain.colorIndex) % Desk.channelColors.count)
@@ -401,16 +406,16 @@ extension EngineController {
 
             let safeTrim = savedChain.trim.isFinite ? min(12, max(-24, savedChain.trim)) : 0
             let safeMix = savedChain.mix.isFinite ? min(1, max(0, savedChain.mix)) : 1
+            let initialMuted = savedChain.outputBusIndex != nil ? true : savedChain.muted
             if si_engine_set_chain_params(handle, chainId, safeTrim, savedChain.inverted,
-                                          savedChain.muted, savedChain.bypassed, safeMix) {
+                                          initialMuted, savedChain.bypassed, safeMix) {
                 chain.trim = safeTrim
                 chain.mix = safeMix
                 chain.inverted = savedChain.inverted
                 chain.bypassed = savedChain.bypassed
-                chain.muted = savedChain.muted
+                chain.muted = initialMuted
             }
 
-            appendSessionChain(chain)
             restoredChainIDs[index] = chain.id
 
             for savedSlot in savedChain.slots {
@@ -443,6 +448,24 @@ extension EngineController {
                 }
             }
             refreshSlots(chain)
+        }
+
+        let restoredChains = Dictionary(uniqueKeysWithValues: chains.map { ($0.id, $0) })
+        for (index, savedChain) in session.chains.enumerated() {
+            guard let busIndex = savedChain.outputBusIndex,
+                  let chainID = restoredChainIDs[index], let chain = restoredChains[chainID],
+                  !chain.isBus else { continue }
+            guard let busID = restoredChainIDs[busIndex], restoredChains[busID]?.isBus == true,
+                  setOutputBus(chain, busID: busID) else {
+                warnings.append("Could not restore the bus route for \"\(chain.name)\" — muted for safety.")
+                continue
+            }
+            if !savedChain.muted {
+                if si_engine_set_chain_params(handle, chain.id, chain.trim, chain.inverted,
+                                              false, chain.bypassed, chain.mix) {
+                    chain.muted = false
+                }
+            }
         }
 
         let savedGroups = session.linkGroups ?? [

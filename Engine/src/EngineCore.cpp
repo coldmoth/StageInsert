@@ -332,7 +332,7 @@ void EngineCore::audioDeviceAboutToStart(juce::AudioIODevice* startingDevice)
     {
         for (const auto& chain : graph.current().chains)
         {
-            chain.state->prepare(actualRate);
+            chain.state->prepare(actualRate, maxBlockSize);
             for (const auto& slot : chain.slots)
                 if (slot)
                     slot->prepare(actualRate, actualSize);
@@ -397,16 +397,66 @@ const Chain* EngineCore::findChain(int32_t id) const
 
 int32_t EngineCore::addChain(const char* name, bool stereo, int input, int output)
 {
+    return std::max<int32_t>(0, addChainImpl(name, stereo, input, output, false));
+}
+
+int32_t EngineCore::addBus(const char* name, bool stereo, int output)
+{
+    return addChainImpl(name, stereo, -1, output, true);
+}
+
+int32_t EngineCore::addChainImpl(const char* name, bool stereo, int input, int output, bool isBus)
+{
     std::lock_guard lock(controlMutex);
-    if (!name || !validRouting(stereo, input, output) || nextId > std::numeric_limits<int32_t>::max())
-        return 0;
+    if (!name || !validRouting(stereo, isBus ? 0 : input, output) || nextId > std::numeric_limits<int32_t>::max())
+        return -1;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     const auto id = static_cast<int32_t>(nextId);
     next->chains.push_back({id, input, output, stereo ? 2 : 1, juce::String::fromUTF8(name),
                             std::make_shared<ChainState>(sampleRate)});
-    graph.publish(std::move(next));
+    next->chains.back().isBus = isBus;
+    publishGraph(std::move(next));
     ++nextId;
     return id;
+}
+
+bool EngineCore::setChainOutputBus(int32_t chainId, int32_t busId)
+{
+    std::lock_guard lock(controlMutex);
+    const auto* chain = findChain(chainId);
+    if (!chain || chain->isBus || busId < 0)
+        return false;
+    if (busId > 0)
+    {
+        const auto* bus = findChain(busId);
+        if (!bus || !bus->isBus)
+            return false;
+    }
+    if (chain->outputBusId == busId)
+        return true;
+    auto next = std::make_unique<AudioSnapshot>(graph.current());
+    findChainById(next->chains, chainId)->outputBusId = busId;
+    publishGraph(std::move(next));
+    return true;
+}
+
+void EngineCore::publishGraph(std::unique_ptr<AudioSnapshot> next)
+{
+    for (auto& chain : next->chains)
+    {
+        chain.targetBusState = nullptr;
+        chain.targetBusChannels = 0;
+        if (chain.isBus || chain.outputBusId == 0)
+            continue;
+        const auto bus = findChainById(next->chains, chain.outputBusId);
+        if (bus != next->chains.end() && bus->isBus)
+        {
+            // The same snapshot owns the bus state for the lifetime of this pointer.
+            chain.targetBusState = bus->state.get();
+            chain.targetBusChannels = bus->width;
+        }
+    }
+    graph.publish(std::move(next));
 }
 
 bool EngineCore::removeChain(int32_t id)
@@ -420,7 +470,15 @@ bool EngineCore::removeChain(int32_t id)
             slot->closeEditor();
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     next->chains.erase(findChainById(next->chains, id));
-    graph.publish(std::move(next));
+    if (removed->isBus)
+        for (auto& chain : next->chains)
+            if (chain.outputBusId == id)
+            {
+                chain.outputBusId = 0;
+                chain.state->muted.store(true, std::memory_order_relaxed);
+                chain.state->snapMuteZero.store(true, std::memory_order_release);
+            }
+    publishGraph(std::move(next));
     for (auto& group : linkGroups)
     {
         if (std::erase(group.chains, id) == 0)
@@ -619,14 +677,15 @@ void EngineCore::pumpLinkEvents()
 bool EngineCore::routeChain(int32_t id, bool stereo, int input, int output)
 {
     std::lock_guard lock(controlMutex);
-    if (!findChain(id) || !validRouting(stereo, input, output))
+    const auto* current = findChain(id);
+    if (!current || !validRouting(stereo, current->isBus ? 0 : input, output))
         return false;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     auto& chain = *findChainById(next->chains, id);
-    chain.input = input;
+    chain.input = chain.isBus ? -1 : input;
     chain.output = output;
     chain.width = stereo ? 2 : 1;
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return true;
 }
 
@@ -637,7 +696,7 @@ bool EngineCore::nameChain(int32_t id, const char* name)
         return false;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     findChainById(next->chains, id)->name = juce::String::fromUTF8(name);
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return true;
 }
 
@@ -659,7 +718,7 @@ bool EngineCore::moveSlot(int32_t fromId, int fromIndex, int32_t toId, int toInd
     auto& from = *findChainById(next->chains, fromId);
     auto& to = *findChainById(next->chains, toId);
     std::swap(from.slots[fromIndex], to.slots[toIndex]);
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return true;
 }
 
@@ -672,7 +731,7 @@ bool EngineCore::unloadPlugin(int32_t id, int index)
     slot->closeEditor();
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     findChainById(next->chains, id)->slots[index].reset();
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return true;
 }
 
@@ -955,7 +1014,7 @@ void EngineCore::publishSlot(int32_t id, int index, std::shared_ptr<Slot> slot)
     if (auto* replaced = findSlot(id, index))
         replaced->closeEditor();
     findChainById(next->chains, id)->slots[index] = std::move(slot);
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
 }
 
 Slot* EngineCore::findInstance(uint64_t id) const
@@ -980,7 +1039,7 @@ bool EngineCore::reorderSlot(int id, int from, int to)
         std::rotate(first + from, first + from + 1, first + to + 1);
     else
         std::rotate(first + to, first + from, first + from + 1);
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return true;
 }
 
@@ -1064,7 +1123,7 @@ int EngineCore::copySlot(int src, int from, int dst, int to, bool overwrite)
         return result;
     if (auto* replaced = findSlot(dst, to))
         replaced->closeEditor();
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return 0;
 }
 
@@ -1085,7 +1144,7 @@ int EngineCore::copyChainSlots(int src, int dst, bool replace)
     for (const auto& replaced : target->slots)
         if (replaced)
             replaced->closeEditor();
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     return 0;
 }
 
@@ -1095,7 +1154,8 @@ int EngineCore::duplicateChain(int src, const char* name, int input, int output)
     const auto* source = findChain(src);
     if (!source)
         return SI_COPY_ERR_INVALID_SOURCE;
-    if (!name || !validRouting(source->width == 2, input, output) || nextId > std::numeric_limits<int32_t>::max())
+    if (!name || !validRouting(source->width == 2, source->isBus ? 0 : input, output)
+        || nextId > std::numeric_limits<int32_t>::max())
         return SI_COPY_ERR_INVALID_DESTINATION;
     auto state = std::make_shared<ChainState>(sampleRate);
     state->muted = true;
@@ -1109,12 +1169,14 @@ int EngineCore::duplicateChain(int src, const char* name, int input, int output)
     state->wetDryRamp.setCurrentAndTargetValue(state->wetDry.load());
     state->bypassRamp.setCurrentAndTargetValue(state->bypassed ? 0 : 1);
     const auto id = static_cast<int32_t>(nextId);
-    Chain duplicate{id, input, output, source->width, juce::String::fromUTF8(name), state};
+    Chain duplicate{id, source->isBus ? -1 : input, output, source->width, juce::String::fromUTF8(name), state};
+    duplicate.isBus = source->isBus;
+    duplicate.outputBusId = source->outputBusId;
     if (auto result = cloneSlots(*source, duplicate))
         return result;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     next->chains.push_back(std::move(duplicate));
-    graph.publish(std::move(next));
+    publishGraph(std::move(next));
     ++nextId;
     return id;
 }

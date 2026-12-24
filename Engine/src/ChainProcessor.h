@@ -163,14 +163,15 @@ private:
 struct ChainState
 {
     explicit ChainState(double rate);
-    void prepare(double rate);
+    void prepare(double rate, int blockSize);
 
     std::atomic<float> trim{1.0f}, polarity{1.0f}, wetDry{1.0f};
-    std::atomic<bool> muted{false}, bypassed{false};
+    std::atomic<bool> muted{false}, bypassed{false}, snapMuteZero{false};
     std::array<std::atomic<float>, 2> inPeak{}, outPeak{};
     PeakAccumulator inHold, outHold;
 
     Scratch dry{}, wet{};
+    juce::AudioBuffer<float> busAccumBuffer;
     DryDelayLine dryDelay;
     juce::SmoothedValue<float> trimRamp{1.0f}, polarityRamp{1.0f}, muteRamp{1.0f};
     juce::SmoothedValue<float> wetDryRamp{1.0f}, bypassRamp{1.0f};
@@ -183,6 +184,10 @@ struct Chain
     juce::String name;
     std::shared_ptr<ChainState> state;
     std::array<std::shared_ptr<Slot>, SI_MAX_SLOTS_PER_CHAIN> slots{};
+    bool isBus = false;
+    int32_t outputBusId = 0;
+    ChainState* targetBusState = nullptr;
+    int32_t targetBusChannels = 0;
 
     int latency() const;
     void process(const float* const*, int, float* const*, int, int offset, int samples, bool globalBypass) const;

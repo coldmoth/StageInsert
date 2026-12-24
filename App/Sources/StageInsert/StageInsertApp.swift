@@ -64,7 +64,9 @@ private struct RackView: View {
     private var prefs = RackPreferences()
     @State private var anchor: Int32?
 
-    private var isPluginSheetPresented: Bool { engine.picking != nil || engine.showingPluginManager }
+    private var isModalSheetPresented: Bool {
+        engine.picking != nil || engine.showingPluginManager || engine.showingIOMatrix
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -82,7 +84,7 @@ private struct RackView: View {
                         }
                     }
                     .onChange(of: engine.chains.map(\.id)) { old, ids in
-                        if ids.count > old.count, let id = ids.last {
+                        if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
                             DispatchQueue.main.async { reader.scrollTo(id) }
                         }
                     }
@@ -104,35 +106,33 @@ private struct RackView: View {
         .onChange(of: engine.isDirty) { _, _ in syncWindowTitle() }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
-        .onChange(of: isPluginSheetPresented, initial: true) { _, presented in
+        .onChange(of: isModalSheetPresented, initial: true) { _, presented in
             engine.windows.setModalSheetPresented(presented)
             focus.update()
             DispatchQueue.main.async { focus.update() }
         }
         .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }
         .sheet(isPresented: $engine.showingPluginManager) { PluginPickerSheet(engine: engine, address: nil) }
+        .sheet(isPresented: $engine.showingIOMatrix) { IOMatrixView(engine: engine) }
         .onChange(of: prefs.previews) { _, enabled in
             if enabled { engine.captureOpenPreviews() }
         }
-        .engineAlert(engine, when: engine.picking == nil && !engine.showingPluginManager)
+        .engineAlert(engine, when: !isModalSheetPresented)
     }
 
     private func strips(viewport: CGSize) -> some View {
         let height = max(420, viewport.height - 20)
         let width = CGFloat(prefs.stripWidth)
         let occupiedWidth = CGFloat(engine.chains.count) * (width + 5) + 136
+            + (engine.busChains.isEmpty ? 0 : 35)
         return ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: 5) {
-                ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
-                    ChainStripView(chain: chain, position: index + 1, engine: engine,
-                                   isSelected: engine.selectedChainIDs.contains(chain.id),
-                                   linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
-                                   loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
-                                   inputs: engine.audio.input_channels,
-                                   outputs: engine.audio.output_channels, height: height, width: width)
-                        .id(chain.id)
+                stripChannels(engine.insertChains, height: height, width: width)
+                AddChainCard(height: height, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                if !engine.busChains.isEmpty {
+                    busDivider.frame(width: 30, height: height)
+                    stripChannels(engine.busChains, height: height, width: width)
                 }
-                AddChainCard(height: height) { engine.addChain() }
             }
             .scrollTargetLayout()
             .padding(10)
@@ -152,27 +152,59 @@ private struct RackView: View {
         let rowHeight = CGFloat(prefs.listRowHeight)
         return ScrollView {
             LazyVStack(spacing: 3) {
-                ForEach(Array(engine.chains.enumerated()), id: \.element.id) { index, chain in
-                    ChainRowView(chain: chain, position: index + 1, engine: engine,
-                                 isSelected: engine.selectedChainIDs.contains(chain.id),
-                                 linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
-                                 loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
-                                 inputs: engine.audio.input_channels,
-                                 outputs: engine.audio.output_channels, scrollInserts: viewport.width < 1226,
-                                 rowHeight: rowHeight)
-                        .id(chain.id)
+                rowChannels(engine.insertChains, viewport: viewport, height: rowHeight)
+                AddChainCard(height: 44, width: nil, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                if !engine.busChains.isEmpty {
+                    busDivider.frame(height: 24)
+                    rowChannels(engine.busChains, viewport: viewport, height: rowHeight)
                 }
-                AddChainRow { engine.addChain() }
             }.padding(8)
             .frame(minHeight: viewport.height, alignment: .top)
             .background {
                 let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
+                    + (engine.busChains.isEmpty ? 0 : 27)
                 RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: viewport.width - 16, height: occupiedHeight),
                               clearSelection: engine.clearSelection) {
                     engine.addChain()
                 }
             }
         }
+    }
+
+    private func stripChannels(_ chains: [Chain], height: CGFloat, width: CGFloat) -> some View {
+        ForEach(Array(chains.enumerated()), id: \.element.id) { index, chain in
+            ChainStripView(chain: chain, position: index + 1, engine: engine,
+                           isSelected: engine.selectedChainIDs.contains(chain.id),
+                           linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
+                           loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
+                           inputs: engine.audio.input_channels, outputs: engine.audio.output_channels,
+                           height: height, width: width)
+                .id(chain.id)
+        }
+    }
+
+    private func rowChannels(_ chains: [Chain], viewport: CGSize, height: CGFloat) -> some View {
+        ForEach(Array(chains.enumerated()), id: \.element.id) { index, chain in
+            ChainRowView(chain: chain, position: index + 1, engine: engine,
+                         isSelected: engine.selectedChainIDs.contains(chain.id),
+                         linkGroup: engine.linkGroup(for: chain.id), selectedCount: engine.selectedChainIDs.count,
+                         loadingSlots: engine.loadingSlots.filter { $0.key.chain == chain.id },
+                         inputs: engine.audio.input_channels, outputs: engine.audio.output_channels,
+                         scrollInserts: viewport.width < 1226, rowHeight: height)
+                .id(chain.id)
+        }
+    }
+
+    private var busDivider: some View {
+        Text("BUSES")
+            .font(.system(size: 8, weight: .semibold))
+            .foregroundStyle(Desk.secondary)
+            .padding(.top, 6)
+            .padding(.horizontal, 3)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Desk.surface)
+            .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func syncWindowTitle() {
@@ -182,36 +214,27 @@ private struct RackView: View {
     }
 }
 
-private struct AddChainRow: View {
-    let add: () -> Void
-
-    var body: some View {
-        AddChainCard(height: 44, width: nil, add: add)
-    }
-}
-
 private struct AddChainCard: View {
     let height: CGFloat
     var width: CGFloat? = 136
-    let add: () -> Void
-    @State private var hovered = false
+    let addChain: () -> Void
+    let addBus: () -> Void
 
     var body: some View {
-        Button(action: add) {
-            Label("Add Chain", systemImage: "plus")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(hovered ? Desk.text : Desk.secondary)
-                .frame(maxWidth: width ?? .infinity)
-                .frame(width: width, height: height)
-                .background(hovered ? Desk.surface : Color.clear)
-                .overlay {
-                    Rectangle().inset(by: Desk.hairline / 2)
-                        .stroke(hovered ? Desk.blue : Desk.border,
-                                style: StrokeStyle(lineWidth: Desk.hairline, dash: [4, 3]))
-                }
-                .contentShape(Rectangle())
+        HStack(spacing: 4) {
+            Button("+ Chain", action: addChain)
+                .accessibilityLabel("Add Chain")
+            Button("+ Bus", action: addBus)
+                .accessibilityLabel("Add Bus")
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
+        .buttonStyle(DeskButton())
+        .fixedSize()
+        .frame(maxWidth: .infinity)
+        .frame(width: width, height: height)
+        .overlay {
+            Rectangle().inset(by: Desk.hairline / 2)
+                .stroke(Desk.border, style: StrokeStyle(lineWidth: Desk.hairline, dash: [4, 3]))
+                .allowsHitTesting(false)
+        }
     }
 }

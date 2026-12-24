@@ -32,14 +32,19 @@ void AudioGraph::process(const float* const* inputs, int inputCount, float* cons
     {
         const auto count = std::min(blockSize, samples - offset);
         for (const auto& chain : snapshot->chains)
-            chain.process(inputs, inputCount, outputs, outputCount, offset, count, bypass);
+            if (chain.isBus)
+                chain.state->busAccumBuffer.clear(0, count);
+        for (const auto& chain : snapshot->chains)
+            if (!chain.isBus)
+                chain.process(inputs, inputCount, outputs, outputCount, offset, count, bypass);
+        for (const auto& chain : snapshot->chains)
+            if (chain.isBus)
+                chain.process(inputs, inputCount, outputs, outputCount, offset, count, bypass);
+        for (int c = 0; c < outputCount; ++c)
+            if (auto* channel = outputs[c])
+                for (int i = offset; i < offset + count; ++i)
+                    channel[i] = sanitize(channel[i]);
         offset += count;
-    }
-    for (int c = 0; c < outputCount; ++c)
-    {
-        if (auto* channel = outputs[c])
-            for (int i = 0; i < samples; ++i)
-                channel[i] = sanitize(channel[i]);
     }
     callbackEpoch.fetch_add(1);
 }

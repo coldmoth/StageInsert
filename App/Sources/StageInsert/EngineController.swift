@@ -75,6 +75,8 @@ struct Slot {
 @MainActor
 final class Chain: ObservableObject, Identifiable {
     let id: Int32
+    let isBus: Bool
+    @Published var outputBusID: Int32
     @Published var name: String
     @Published var stereo = false
     @Published var input: Int32 = 0
@@ -95,9 +97,11 @@ final class Chain: ObservableObject, Identifiable {
     let inputMeter = MeterState()
     let outputMeter = MeterState()
 
-    init(id: Int32, name: String) {
+    init(id: Int32, name: String, isBus: Bool = false, outputBusID: Int32 = 0) {
         self.id = id
         self.name = name
+        self.isBus = isBus
+        self.outputBusID = outputBusID
     }
 }
 
@@ -168,6 +172,7 @@ final class EngineController: ObservableObject {
     @Published var error: String?
     @Published var picking: SlotAddress?
     @Published var showingPluginManager = false
+    @Published var showingIOMatrix = false
 
     var inputDevice: String { cString(audio.input_device) }
     var outputDevice: String { cString(audio.output_device) }
@@ -323,8 +328,10 @@ final class EngineController: ObservableObject {
         poll()
     }
 
-    func addChain(named name: String? = nil, stereo: Bool = false) {
-        guard let handle else { return }
+    @discardableResult
+    func addChain(named name: String? = nil, stereo: Bool = false,
+                  routing: (input: Int32, output: Int32)? = nil) -> Chain? {
+        guard let handle else { return nil }
         let title: String
         if let name {
             title = name
@@ -334,14 +341,15 @@ final class EngineController: ObservableObject {
             while names.contains("Insert \(number)") { number += 1 }
             title = "Insert \(number)"
         }
-        let (input, output) = freeRouting(stereo: stereo)
+        let (input, output) = routing ?? freeRouting(stereo: stereo)
         let id = si_engine_add_chain(handle, title, stereo, input, output)
-        guard id > 0 else { error = "Could not add the chain."; return }
+        guard id > 0 else { error = "Could not add the chain."; return nil }
         let chain = Chain(id: id, name: title)
         chain.stereo = stereo
         chain.input = input
         chain.output = output
         append(chain)
+        return chain
     }
 
     func append(_ chain: Chain) {
@@ -350,11 +358,6 @@ final class EngineController: ObservableObject {
         graphRevision &+= 1
         chains.append(chain)
         markDirty()
-    }
-
-    func appendSessionChain(_ chain: Chain) {
-        graphRevision &+= 1
-        chains.append(chain)
     }
 
     func clearAllChainsForSession() {
@@ -381,12 +384,12 @@ final class EngineController: ObservableObject {
         var usedInputs = Set<Int32>()
         var usedOutputs = Set<Int32>()
         for chain in chains {
-            usedInputs.insert(chain.input)
-            usedOutputs.insert(chain.output)
-            if chain.stereo {
-                usedInputs.insert(chain.input + 1)
-                usedOutputs.insert(chain.output + 1)
+            if !chain.isBus {
+                usedInputs.insert(chain.input)
+                if chain.stereo { usedInputs.insert(chain.input + 1) }
             }
+            usedOutputs.insert(chain.output)
+            if chain.stereo { usedOutputs.insert(chain.output + 1) }
         }
         var input: Int32 = 0
         while usedInputs.contains(input) || (stereo && usedInputs.contains(input + 1)) { input += 1 }
@@ -398,12 +401,19 @@ final class EngineController: ObservableObject {
     @discardableResult
     func duplicateChain(_ source: Chain) -> Chain? {
         guard let handle else { return nil }
-        let (input, output) = freeRouting(stereo: source.stereo)
+        let (input, freeOutput) = source.isBus ? (0, source.output) : freeRouting(stereo: source.stereo)
+        let usesFreeOutput = !source.isBus && source.outputBusID == 0
         let channels: Int32 = source.stereo ? 2 : 1
-        guard input + channels <= audio.input_channels, output + channels <= audio.output_channels else {
-            error = "No free \(source.stereo ? "stereo" : "mono") input and output available."
+        let format = source.stereo ? "stereo" : "mono"
+        guard source.isBus || input <= audio.input_channels - channels else {
+            error = "No free \(format) input available."
             return nil
         }
+        guard !usesFreeOutput || freeOutput <= audio.output_channels - channels else {
+            error = "No free \(format) output available."
+            return nil
+        }
+        let output = usesFreeOutput ? freeOutput : source.output
         let base = source.name + " Copy"
         var name = base
         var suffix = 2
@@ -414,7 +424,7 @@ final class EngineController: ObservableObject {
         var message = [CChar](repeating: 0, count: 512)
         let id = si_engine_duplicate_chain(handle, source.id, name, input, output, &message, 512)
         guard id > 0 else { error = String(cString: message); return nil }
-        let chain = Chain(id: id, name: name)
+        let chain = Chain(id: id, name: name, isBus: source.isBus, outputBusID: source.outputBusID)
         chain.input = input
         chain.output = output
         chain.stereo = source.stereo
@@ -439,6 +449,12 @@ final class EngineController: ObservableObject {
         graphRevision &+= 1
         chain.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         chains.removeAll { $0.id == chain.id }
+        if chain.isBus {
+            for feeder in feeders(forBus: chain.id) {
+                feeder.outputBusID = 0
+                feeder.muted = true
+            }
+        }
         selectedChainIDs.remove(chain.id)
         if selectionAnchorID == chain.id { selectionAnchorID = nil }
         if let group = linkGroup(for: chain.id) {
@@ -448,6 +464,7 @@ final class EngineController: ObservableObject {
     }
 
     func selectChain(_ chain: Chain, modifiers: NSEvent.ModifierFlags) {
+        let chains = insertChains + busChains
         guard let index = chains.firstIndex(where: { $0.id == chain.id }) else { return }
         if modifiers.contains(.shift) {
             let anchor = chains.firstIndex(where: { $0.id == selectionAnchorID }) ?? index
@@ -478,7 +495,8 @@ final class EngineController: ObservableObject {
     func moveChain(sourceID: Int32, targetID: Int32, insertAfter: Bool) -> Bool {
         guard sourceID != targetID,
               let sourceIndex = chains.firstIndex(where: { $0.id == sourceID }),
-              let targetIndex = chains.firstIndex(where: { $0.id == targetID }) else { return false }
+              let targetIndex = chains.firstIndex(where: { $0.id == targetID }),
+              chains[sourceIndex].isBus == chains[targetIndex].isBus else { return false }
 
         let insertionIndex = targetIndex + (insertAfter ? 1 : 0)
         let destination = insertionIndex - (sourceIndex < insertionIndex ? 1 : 0)

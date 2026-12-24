@@ -30,6 +30,8 @@ public:
     void resetDropouts() { dropouts.store(0, std::memory_order_relaxed); }
 
     int32_t addChain(const char* name, bool stereo, int input, int output);
+    int32_t addBus(const char* name, bool stereo, int output);
+    bool setChainOutputBus(int32_t chainId, int32_t busId);
     bool removeChain(int32_t id);
     bool setLinkGroup(int32_t groupIndex, const int32_t* chainIds, int32_t count, bool syncPluginParams);
     bool setLinkedChains(const int32_t* chainIds, int32_t count);
@@ -68,6 +70,8 @@ public:
     PluginHost plugins;
 
 private:
+    int32_t addChainImpl(const char* name, bool stereo, int input, int output, bool isBus);
+    void publishGraph(std::unique_ptr<AudioSnapshot>);
     bool anyParamLinkActive() const;
     void resetParamLinks();
     struct LoadOutcome

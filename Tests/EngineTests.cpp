@@ -539,6 +539,201 @@ void routing()
     near(signal.outputs[3][0], 0.0f, "Previously used output must be cleared");
 }
 
+void summingBusRouting()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    auto& core = engine.core;
+    const auto bus = si_engine_add_bus(e, "Sum", true, 2);
+    const auto mono = si_engine_add_chain(e, "Mono", false, 0, 0);
+    const auto stereo = si_engine_add_chain(e, "Stereo", true, 1, 0);
+    const auto otherBus = si_engine_add_bus(e, "Other sum", false, 3);
+    require(bus > 0 && otherBus > 0 && core.findChain(bus)->input == -1, "Create buses");
+    require(si_engine_add_bus(nullptr, "Invalid", true, 0) == -1
+            && si_engine_add_bus(e, nullptr, true, 0) == -1
+            && si_engine_add_bus(e, "Invalid", true, -1) == -1, "Invalid bus creation");
+    require(si_engine_set_chain_output_bus(e, mono, bus)
+            && si_engine_set_chain_output_bus(e, stereo, bus), "Route inserts to sum");
+    require(!si_engine_set_chain_output_bus(e, bus, bus)
+            && !si_engine_set_chain_output_bus(e, bus, otherBus)
+            && !si_engine_set_chain_output_bus(e, bus, 0)
+            && !si_engine_set_chain_output_bus(e, mono, stereo)
+            && !si_engine_set_chain_output_bus(e, mono, -1)
+            && !si_engine_set_chain_output_bus(e, mono, 999), "Reject invalid routes and cycles");
+
+    constexpr int samples = si::maxBlockSize + 3;
+    std::array<std::array<float, samples>, 3> input{};
+    std::array<std::array<float, samples>, 4> output{};
+    const float* in[]{input[0].data(), input[1].data(), input[2].data()};
+    float* out[]{output[0].data(), output[1].data(), output[2].data(), output[3].data()};
+    input[0].fill(0.25f);
+    input[1].fill(0.5f);
+    input[2].fill(-0.125f);
+    input[0].back() = input[1].back() = input[2].back() = 0.0f;
+    core.processOfflineBlock(in, 3, out, 4, samples);
+    for (int i = 0; i < samples; ++i)
+    {
+        near(output[0][i], 0.0f, "Routed insert must not write hardware left");
+        near(output[1][i], 0.0f, "Routed insert must not write hardware right");
+        near(output[2][i], input[0][i] + input[1][i], "Stereo bus left sum across chunks");
+        near(output[3][i], input[0][i] + input[2][i], "Stereo bus right sum across chunks");
+    }
+
+    require(si_engine_set_chain_routing(e, bus, false, -99, 2)
+            && core.findChain(bus)->input == -1, "Bus resize ignores hardware input");
+    core.processOfflineBlock(in, 3, out, 4, samples);
+    near(output[2][0], 0.4375f, "Mono sum uses unity mono and averaged stereo");
+    near(output[3][0], 0.0f, "Mono bus only writes one output");
+
+    require(si_engine_set_chain_output_bus(e, mono, 0), "Explicit hardware route");
+    core.processOfflineBlock(in, 3, out, 4, samples);
+    near(output[0][0], 0.25f, "Explicit hardware fallback");
+    near(output[2][0], 0.1875f, "Stereo downmix after mono disconnect");
+    require(si_engine_set_chain_output_bus(e, mono, bus), "Reconnect mono");
+
+    const auto busCopy = si_engine_duplicate_chain(e, bus, "Bus copy", -1, 3, nullptr, 0);
+    const auto monoCopy = si_engine_duplicate_chain(e, mono, "Insert copy", 0, 0, nullptr, 0);
+    require(busCopy > 0 && core.findChain(busCopy)->isBus && core.findChain(busCopy)->input == -1
+            && core.findChain(busCopy)->state != core.findChain(bus)->state
+            && monoCopy > 0 && core.findChain(monoCopy)->outputBusId == bus, "Duplicate bus and insert routes");
+
+    require(si_engine_remove_chain(e, bus), "Remove routed bus");
+    for (const auto id : {mono, stereo, monoCopy})
+        require(core.findChain(id)->outputBusId == 0 && core.findChain(id)->targetBusState == nullptr
+                && core.findChain(id)->state->muted.load(),
+                "Removal clears every route to the bus and mutes feeders for safety");
+    core.processOfflineBlock(in, 3, out, 4, samples);
+    near(output[0][0], 0.0f, "Removed bus feeders stay silent until unmuted (L)");
+    near(output[1][0], 0.0f, "Removed bus feeders stay silent until unmuted (R)");
+    near(output[2][0], 0.0f, "Removed bus output is silent");
+    for (const auto id : {mono, stereo})
+        require(si_engine_set_chain_params(e, id, 0.0f, false, false, false, 1.0f), "Unmute feeder after bus removal");
+    for (int i = 0; i < 2; ++i)
+        core.processOfflineBlock(in, 3, out, 4, samples);
+    near(output[0][0], 0.75f, "Unmuted feeders route to hardware left");
+    near(output[1][0], -0.125f, "Unmuted feeders route to hardware right");
+}
+
+void summingBusControls()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    const auto insert = si_engine_add_chain(e, "Source", false, 0, 0);
+    const auto bus = si_engine_add_bus(e, "Sum", false, 1);
+    require(si_engine_set_chain_output_bus(e, insert, bus), "Connect source");
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    require(si_engine_set_chain_params(e, bus, 20.0f * std::log10(2.0f), true, false, false, 1.0f),
+            "Set bus trim and polarity");
+    for (int i = 0; i < 2; ++i)
+        signal.process(engine.core);
+    near(signal.outputs[1].back(), -0.5f, "Bus trim and phase");
+    SIChainMeter meter{};
+    require(si_engine_poll_chain_meter(e, bus, &meter), "Read bus meters");
+    near(meter.in_peak_l, 0.25f, "Bus input meter precedes trim");
+    near(meter.out_peak_l, 0.5f, "Bus output meter follows trim");
+
+    require(si_engine_set_chain_params(e, bus, 0, false, true, false, 1.0f), "Mute bus");
+    // Measure a full silent block after the mute ramp completes.
+    for (int i = 0; i < 3; ++i)
+        signal.process(engine.core);
+    near(signal.outputs[1].back(), 0.0f, "Bus mute");
+    require(si_engine_poll_chain_meter(e, bus, &meter), "Read muted bus meters");
+    near(meter.in_peak_l, 0.25f, "Muted bus retains input meter");
+    near(meter.out_peak_l, 0.0f, "Muted bus output meter");
+    require(si_engine_set_chain_params(e, bus, 0, false, false, false, 1.0f), "Unmute bus");
+
+    auto processor = std::make_unique<GainProcessor>();
+    auto* mock = processor.get();
+    juce::String error;
+    require(engine.core.injectPlugin(bus, 0, std::move(processor), error), "Insert processor on bus");
+    for (int b = 0; b < 2; ++b)
+        signal.process(engine.core);
+    near(signal.outputs[1].back(), 0.0f, "Bus plugin processes the sum after unmute");
+    for (bool global : {false, true})
+    {
+        if (global)
+            si_engine_set_global_bypass(e, true);
+        else
+            require(si_engine_set_chain_params(e, bus, 0, false, false, true, 1.0f), "Bypass bus");
+        constexpr int fadeSamples = 480;
+        const auto processed = mock->processedSamples;
+        for (int b = 0; b < 3; ++b)
+        {
+            signal.process(engine.core);
+            for (int i = 0; i < block; ++i)
+            {
+                const auto dry = std::min(1.0f, static_cast<float>(b * block + i + 1) / fadeSamples);
+                near(signal.outputs[1][i], 0.25f * dry, "10 ms bus bypass envelope");
+                near(signal.outputs[0][i], 0.0f, "Bypass retains bus routing");
+            }
+        }
+        require(mock->processedSamples - processed == fadeSamples, "Bus plugin stops after bypass fade");
+        require(si_engine_set_chain_params(e, bus, 0, false, false, false, 1.0f), "Restore bus processing");
+        si_engine_set_global_bypass(e, false);
+        for (int b = 0; b < 2; ++b)
+            signal.process(engine.core);
+        near(signal.outputs[1].back(), 0.0f, "Bus plugin resumes after bypass");
+    }
+}
+
+void summingBusAppleAU()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    const auto bus = si_engine_add_bus(e, "Low-pass sum", true, 0);
+    const auto mono = si_engine_add_chain(e, "Mono", false, 0, 0);
+    const auto stereo = si_engine_add_chain(e, "Stereo", true, 1, 0);
+    const auto reference = si_engine_add_chain(e, "Pre-summed reference", true, 3, 2);
+    require(si_engine_set_chain_output_bus(e, mono, bus)
+            && si_engine_set_chain_output_bus(e, stereo, bus), "Route sources to AU bus");
+    require(si_engine_scan_apple_aus_fast(e) > 0, "Discover Apple Audio Units");
+    juce::String identifier;
+    for (const auto& description : engine.core.plugins.descriptions())
+        if (description.fileOrIdentifier.endsWith(",lpas,appl"))
+            identifier = description.createIdentifierString();
+    require(identifier.isNotEmpty(), "Discover Apple AULowpass");
+    juce::String error;
+    for (const auto id : {bus, reference})
+        if (!engine.core.loadPlugin(id, 0, identifier.toRawUTF8(), error))
+            throw std::runtime_error("Load AULowpass: " + error.toStdString());
+
+    std::array<std::array<float, block>, 5> input{};
+    std::array<std::array<float, block>, 4> output{};
+    const float* in[]{input[0].data(), input[1].data(), input[2].data(), input[3].data(), input[4].data()};
+    float* out[]{output[0].data(), output[1].data(), output[2].data(), output[3].data()};
+    bool changed = false;
+    for (int b = 0; b < 4; ++b)
+    {
+        for (int i = 0; i < block; ++i)
+        {
+            const auto high = i % 2 == 0 ? 0.25f : -0.25f;
+            input[0][i] = high;
+            input[1][i] = 0.125f;
+            input[2][i] = -0.25f;
+            input[3][i] = input[0][i] + input[1][i];
+            input[4][i] = input[0][i] + input[2][i];
+        }
+        engine.core.processOfflineBlock(in, 5, out, 4, block);
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < block; ++i)
+            {
+                near(output[c][i], output[c + 2][i], "Bus AU matches pre-summed input through the same AU");
+                changed |= std::abs(output[c][i] - input[3 + c][i]) > 0.01f;
+            }
+    }
+    require(changed, "The real AU filtered the summed signal");
+    SIChainMeter meter{};
+    require(si_engine_poll_chain_meter(e, bus, &meter), "Read AU bus meters");
+    near(meter.in_peak_l, 0.375f, "AU bus left input peak");
+    near(meter.in_peak_r, 0.5f, "AU bus right input peak");
+    for (auto& channel : output)
+        for (auto& sample : channel)
+            sample = std::abs(sample);
+    near(meter.out_peak_l, *std::max_element(output[0].begin(), output[0].end()), "AU bus left output peak");
+    near(meter.out_peak_r, *std::max_element(output[1].begin(), output[1].end()), "AU bus right output peak");
+}
+
 void appleAU()
 {
     si::EngineCore core;
@@ -1033,6 +1228,9 @@ int main()
     test("Chain true bypass", [] { trueBypass(true); });
     test("Output safety", sanitize);
     test("Routing and summing", routing);
+    test("Summing bus routing", summingBusRouting);
+    test("Summing bus controls", summingBusControls);
+    test("Summing bus Apple Audio Unit", summingBusAppleAU);
     test("Apple Audio Unit", appleAU);
     test("Async Apple Audio Unit", asyncAppleAU);
     test("C ABI", bridge);

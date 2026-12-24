@@ -161,13 +161,22 @@ struct ChainHeaderView: View {
     var body: some View {
         HStack(spacing: 3) {
             ChannelColorPicker(chain: chain, engine: engine)
-            Text(String(position))
+            Text(chain.isBus ? "B\(position)" : String(position))
                 .font(Desk.label.monospacedDigit())
                 .frame(minHeight: 27)
                 .overlay {
                     ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
                                            onSelect: { engine.selectChain(chain, modifiers: $0) })
                 }
+            if chain.isBus {
+                Text("BUS")
+                    .font(Desk.label)
+                    .foregroundStyle(Desk.amber)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .overlay(Capsule().strokeBorder(Desk.amber, lineWidth: Desk.hairline))
+                    .accessibilityLabel("Bus")
+            }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
                           isEditing: $isRenaming, size: nameSize)
             ChannelDeleteButton(chain: chain, engine: engine)
@@ -261,12 +270,26 @@ struct ChainRoutingView: View {
             .buttonStyle(DeskButton())
             .fixedSize()
             .help("Channel format: \(chain.stereo ? "Stereo" : "Mono") — click to toggle")
-            channelMenu("IN", direction: .input, current: chain.input, count: inputs) {
-                engine.route(chain, stereo: chain.stereo, input: $0, output: chain.output)
+            if chain.isBus {
+                let feeders = engine.feeders(forBus: chain.id)
+                Text("BUS IN (\(feeders.count))")
+                    .font(Desk.label.monospacedDigit())
+                    .foregroundStyle(Desk.amber)
+                    .padding(.horizontal, 4)
+                    .frame(height: 24)
+                    .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+                    .fixedSize()
+                    .help(feeders.isEmpty ? "No chains routed to this bus" : feeders.map(\.name).joined(separator: "\n"))
+            } else {
+                channelMenu("IN", direction: .input, current: chain.input, count: inputs) {
+                    engine.route(chain, stereo: chain.stereo, input: $0, output: chain.output)
+                }
+                if chain.outputBusID == 0 {
+                    Text("→").font(Desk.label).foregroundStyle(Desk.secondary)
+                }
             }
-            Text("→").font(Desk.label).foregroundStyle(Desk.secondary)
             channelMenu("OUT", direction: .output, current: chain.output, count: outputs) {
-                engine.route(chain, stereo: chain.stereo, input: chain.input, output: $0)
+                engine.routeToHardware(chain, output: $0)
             }
         }
     }
@@ -277,8 +300,14 @@ struct ChainRoutingView: View {
                              count: Int32, select: @escaping (Int32) -> Void) -> some View {
         let available = count >= (chain.stereo ? 2 : 1)
         let end = maxStart(count, chain.stereo)
+        let isOutput = direction == .output
+        let buses = isOutput && !chain.isBus ? engine.busChains : []
+        let routedBus = buses.first { $0.id == chain.outputBusID }
+        let supportsBulk = isSelected && selectedCount >= 2 && engine.selectedChainsOrdered.allSatisfy {
+            isOutput ? $0.outputBusID == 0 : !$0.isBus
+        }
         return Menu {
-            if isSelected && selectedCount >= 2 {
+            if supportsBulk {
                 let ascending = engine.ascendingStartOptions(direction: direction, channelCount: count)
                 let stereo = engine.selectedChainsOrdered.contains(where: \.stereo)
                 Menu("Assign Ascending (\(selectedCount) ch)") {
@@ -302,28 +331,48 @@ struct ChainRoutingView: View {
                 }
                 Divider()
             }
-            if available {
-                ForEach(0...end, id: \.self) { index in
-                    Button(channelRoutingLabel(index, stereo: chain.stereo)) { select(index) }
+            if isOutput {
+                Section("Hardware Outputs") {
+                    if available {
+                        hardwareOptions(end: end, select: select)
+                    } else {
+                        Button("Not enough channels") {}.disabled(true)
+                    }
                 }
+                if !buses.isEmpty {
+                    Section("Buses") {
+                        ForEach(buses) { bus in
+                            Button(bus.name) { engine.setOutputBus(chain, busID: bus.id) }
+                        }
+                    }
+                }
+            } else if available {
+                hardwareOptions(end: end, select: select)
             }
         } label: {
-            Text(channelRoutingLabel(current, stereo: chain.stereo))
+            Text(routedBus.map { "→ \($0.name)" } ?? channelRoutingLabel(current, stereo: chain.stereo))
                 .font(.system(size: compact ? 11 : 12).monospacedDigit())
-                .foregroundStyle(available && current <= end ? Desk.text : Desk.amber)
+                .foregroundStyle(routedBus != nil ? Desk.blue : available && current <= end ? Desk.text : Desk.amber)
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: compact ? 45 : 59, height: 24)
+        .frame(width: routedBus == nil ? (compact ? 45 : 59) : (compact ? 59 : 112), height: 24)
         .background(hoveredMenu == label ? Desk.active : Desk.control)
         .overlay(Rectangle().strokeBorder(hoveredMenu == label ? Desk.secondary : Desk.border, lineWidth: Desk.hairline))
         .onHover { hovering in
             if hovering { hoveredMenu = label }
             else if hoveredMenu == label { hoveredMenu = nil }
         }
-        .disabled(!available)
-        .help(available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device")
+        .disabled(!available && buses.isEmpty)
+        .help(routedBus.map { "OUT → \($0.name)" }
+              ?? (available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device"))
+    }
+
+    private func hardwareOptions(end: Int32, select: @escaping (Int32) -> Void) -> some View {
+        ForEach(0...end, id: \.self) { index in
+            Button(channelRoutingLabel(index, stereo: chain.stereo)) { select(index) }
+        }
     }
 }
 

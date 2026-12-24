@@ -99,6 +99,10 @@ int32_t si_engine_get_plugin_count(SIEngine* engine);
 bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* out_info);
 /* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor. */
 int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool is_stereo, int32_t input_channel, int32_t output_channel);
+/* Creates a hardware-output summing bus. Returns its positive chain ID, or -1 on error. */
+int32_t si_engine_add_bus(SIEngine* engine, const char* name, bool is_stereo, int32_t output_channel);
+/* Routes an insert chain to a bus. Pass 0 to restore the chain's hardware output. */
+bool si_engine_set_chain_output_bus(SIEngine* engine, int32_t chain_id, int32_t bus_id);
 bool si_engine_remove_chain(SIEngine* engine, int32_t chain_id);
 /* Configures link group group_index (0 .. SI_MAX_LINK_GROUPS-1).
    A chain belongs to at most one group; assigning it here removes it from any other group.
