@@ -41,16 +41,26 @@ struct IOMatrixView: View {
             .pickerStyle(.segmented)
             .fixedSize()
             Spacer(minLength: 10)
-            Button("+ Chain") { engine.addChain() }
-                .buttonStyle(DeskButton())
-                .accessibilityLabel("Add Chain")
-            Button("+ Bus") { engine.addBus() }
-                .buttonStyle(DeskButton())
-                .accessibilityLabel("Add Bus")
-            Button("Auto 1:1") { engine.autoPatchOneToOne() }
-                .buttonStyle(DeskButton())
-                .disabled(required == 0)
-                .help("Patch insert chains directly to matching hardware inputs and outputs in rack order. Requires \(required) channels in each direction.")
+            if engine.showMode {
+                Text("Show Mode — Read Only")
+                    .font(Desk.label)
+                    .foregroundStyle(Desk.amber)
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .overlay(Rectangle().strokeBorder(Desk.amber.opacity(0.5), lineWidth: Desk.hairline))
+                    .fixedSize()
+            } else {
+                Button("+ Chain") { engine.addChain() }
+                    .buttonStyle(DeskButton())
+                    .accessibilityLabel("Add Chain")
+                Button("+ Bus") { if !engine.showMode { engine.addBus() } }
+                    .buttonStyle(DeskButton())
+                    .accessibilityLabel("Add Bus")
+                Button("Auto 1:1") { if !engine.showMode { engine.autoPatchOneToOne() } }
+                    .buttonStyle(DeskButton())
+                    .disabled(required == 0)
+                    .help("Patch insert chains directly to matching hardware inputs and outputs in rack order. Requires \(required) channels in each direction.")
+            }
             Button("Close") { dismiss() }
                 .buttonStyle(DeskButton())
                 .keyboardShortcut(.cancelAction)
@@ -177,8 +187,9 @@ struct IOMatrixView: View {
             ? "Patch \(chain.name) \(input ? "from hardware input" : "to hardware output") \(target)"
             : "No adjacent channel for the stereo pair"
         return MatrixPatchCell(width: hardwareWidth, active: active, shared: active && shared,
-                               enabled: channel <= end, label: active ? (chain.stereo ? (left ? "L" : "R") : "●") : "",
+                               enabled: !engine.showMode && channel <= end, label: active ? (chain.stereo ? (left ? "L" : "R") : "●") : "",
                                help: help) {
+            guard !engine.showMode else { return }
             if input {
                 if chain.input != channel {
                     engine.route(chain, stereo: chain.stereo, input: channel, output: chain.output)
@@ -191,9 +202,9 @@ struct IOMatrixView: View {
 
     private func busCell(_ chain: Chain, bus: Chain) -> some View {
         MatrixPatchCell(width: busWidth, active: chain.outputBusID == bus.id, shared: false,
-                        enabled: !chain.isBus, hatched: chain.isBus, label: chain.outputBusID == bus.id ? "●" : "",
+                        enabled: !engine.showMode && !chain.isBus, hatched: chain.isBus, label: chain.outputBusID == bus.id ? "●" : "",
                         help: chain.isBus ? "Bus-to-bus routing disabled to prevent feedback loops" : "Route \(chain.name) to \(bus.name)") {
-            engine.setOutputBus(chain, busID: bus.id)
+            if !engine.showMode { engine.setOutputBus(chain, busID: bus.id) }
         }
     }
 }

@@ -23,6 +23,8 @@ struct StageInsertApp: App {
 final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     let engine = EngineController()
     private var pendingOpenURL: URL?
+    private var requestedFileOpen = false
+    private var offeringRecovery = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -32,12 +34,25 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         if let url = pendingOpenURL {
             pendingOpenURL = nil
             engine.openSession(from: url, confirmDirty: false)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.requestedFileOpen else { return }
+                self.offeringRecovery = true
+                self.engine.autosave.offerRecovery()
+                self.offeringRecovery = false
+                if let queued = self.pendingOpenURL {
+                    self.pendingOpenURL = nil
+                    self.engine.openSession(from: queued, confirmDirty: true)
+                }
+            }
         }
     }
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        guard !engine.showMode else { return false }
+        requestedFileOpen = true
         let url = URL(fileURLWithPath: filename)
-        if engine.handle == nil {
+        if engine.handle == nil || offeringRecovery {
             pendingOpenURL = url
         } else {
             engine.openSession(from: url, confirmDirty: true)
@@ -46,6 +61,7 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if engine.showMode && !confirmShowModeQuit() { return .terminateCancel }
         guard engine.isDirty else { return .terminateNow }
         let ok = SessionStore.confirmDiscardIfNeeded(sessionName: engine.sessionTitle) {
             self.engine.saveSession()
@@ -123,12 +139,14 @@ private struct RackView: View {
     private func strips(viewport: CGSize) -> some View {
         let height = max(420, viewport.height - 20)
         let width = CGFloat(prefs.stripWidth)
-        let occupiedWidth = CGFloat(engine.chains.count) * (width + 5) + 136
+        let occupiedWidth = CGFloat(engine.chains.count) * (width + 5) + (engine.showMode ? 0 : 136)
             + (engine.busChains.isEmpty ? 0 : 35)
         return ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: 5) {
                 stripChannels(engine.insertChains, height: height, width: width)
-                AddChainCard(height: height, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                if !engine.showMode {
+                    AddChainCard(height: height, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                }
                 if !engine.busChains.isEmpty {
                     busDivider.frame(width: 30, height: height)
                     stripChannels(engine.busChains, height: height, width: width)
@@ -141,7 +159,7 @@ private struct RackView: View {
             .background {
                 RackEmptyArea(focus: focus, occupied: CGRect(x: 10, y: 10, width: occupiedWidth, height: height),
                               clearSelection: engine.clearSelection) {
-                    engine.addChain()
+                    if !engine.showMode { engine.addChain() }
                 }
             }
         }
@@ -153,7 +171,9 @@ private struct RackView: View {
         return ScrollView {
             LazyVStack(spacing: 3) {
                 rowChannels(engine.insertChains, viewport: viewport, height: rowHeight)
-                AddChainCard(height: 44, width: nil, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                if !engine.showMode {
+                    AddChainCard(height: 44, width: nil, addChain: { engine.addChain() }, addBus: { engine.addBus() })
+                }
                 if !engine.busChains.isEmpty {
                     busDivider.frame(height: 24)
                     rowChannels(engine.busChains, viewport: viewport, height: rowHeight)
@@ -161,11 +181,11 @@ private struct RackView: View {
             }.padding(8)
             .frame(minHeight: viewport.height, alignment: .top)
             .background {
-                let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + 44
+                let occupiedHeight = CGFloat(engine.chains.count) * (rowHeight + 3) + (engine.showMode ? 0 : 44)
                     + (engine.busChains.isEmpty ? 0 : 27)
                 RackEmptyArea(focus: focus, occupied: CGRect(x: 8, y: 8, width: viewport.width - 16, height: occupiedHeight),
                               clearSelection: engine.clearSelection) {
-                    engine.addChain()
+                    if !engine.showMode { engine.addChain() }
                 }
             }
         }

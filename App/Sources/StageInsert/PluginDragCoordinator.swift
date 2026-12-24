@@ -55,11 +55,15 @@ struct PluginDragCoordinator: NSViewRepresentable {
         override func mouseUp(with event: NSEvent) {
             defer { start = nil }
             guard start != nil, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-            if slot == nil { engine.picking = address }
-            else { engine.toggleEditor(address, chain: chain) }
+            if slot != nil { engine.toggleEditor(address, chain: chain) }
+            else if !engine.showMode { engine.picking = address }
         }
 
         override func mouseDragged(with event: NSEvent) {
+            if engine.showMode {
+                start = nil
+                return
+            }
             guard let start, let slot else { return }
             let p = start.locationInWindow, q = event.locationInWindow
             guard hypot(p.x - q.x, p.y - q.y) >= 4 else { return }
@@ -85,7 +89,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
         }
 
         private func resolve(_ sender: NSDraggingInfo) -> (SlotDrag, SlotCue, String)? {
-            guard let source = sender.draggingSource as? Surface, source.engine === engine,
+            guard !engine.showMode, let source = sender.draggingSource as? Surface, source.engine === engine,
                   let data = sender.draggingPasteboard.data(forType: Self.type),
                   let drag = try? JSONDecoder().decode(SlotDrag.self, from: data),
                   drag.sessionUUID == engine.sessionUUID, drag.graphRevision == engine.graphRevision,
@@ -134,7 +138,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
                 let message = "Replace \"\(slot.name)\" on \"\(chain.name)\" with a copy of \"\(name)\"?"
                 let controller = engine
                 DispatchQueue.main.async {
-                    guard controller.graphRevision == drag.graphRevision, confirmReplacement(message),
+                    guard !controller.showMode, controller.graphRevision == drag.graphRevision, confirmReplacement(message),
                           controller.graphRevision == drag.graphRevision else { return }
                     controller.copySlot(from: drag.address, to: target, allowOverwrite: true)
                 }
@@ -154,19 +158,26 @@ struct PluginDragCoordinator: NSViewRepresentable {
                 let isOpen = engine.openEditors.contains(address)
                 add(isOpen ? "Hide Editor" : "Open Editor", #selector(toggleEditor)).isEnabled = slot.hasEditor
                 add("Bypass", #selector(bypass)).state = slot.bypassed ? .on : .off
-                _ = add("Duplicate", #selector(duplicateSlot))
-                menu.addItem(.separator())
-                _ = add("Remove", #selector(removeSlot))
-            } else { _ = add("Add Plugin…", #selector(addPlugin)) }
+                if !engine.showMode {
+                    _ = add("Duplicate", #selector(duplicateSlot))
+                    menu.addItem(.separator())
+                    _ = add("Remove", #selector(removeSlot))
+                }
+            } else if !engine.showMode {
+                _ = add("Add Plugin…", #selector(addPlugin))
+            } else {
+                return nil
+            }
             return menu
         }
-        @objc private func addPlugin() { engine.picking = address }
+        @objc private func addPlugin() { if !engine.showMode { engine.picking = address } }
         @objc private func toggleEditor() { engine.toggleEditor(address, chain: chain) }
         @objc private func removeSlot() { engine.unload(address, chain: chain) }
         @objc private func bypass() {
             if let slot { engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed) }
         }
         @objc private func duplicateSlot() {
+            guard !engine.showMode else { return }
             let count = chain.slots.count
             for offset in 1..<count {
                 let index = (owner.index + offset) % count

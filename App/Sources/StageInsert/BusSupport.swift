@@ -10,7 +10,7 @@ extension EngineController {
 
     @discardableResult
     func addBus(name: String? = nil, stereo: Bool = true, output: Int32? = nil) -> Chain? {
-        guard let handle else { return nil }
+        guard !showMode, let handle else { return nil }
         let title = name ?? "Bus \(busChains.count + 1)"
         let channel = output ?? 0
         let id = si_engine_add_bus(handle, title, stereo, channel)
@@ -27,7 +27,7 @@ extension EngineController {
 
     @discardableResult
     func setOutputBus(_ chain: Chain, busID: Int32) -> Bool {
-        guard let handle, !chain.isBus else { return false }
+        guard !showMode, let handle, !chain.isBus else { return false }
         guard chain.outputBusID != busID else { return true }
         guard si_engine_set_chain_output_bus(handle, chain.id, busID) else {
             error = "Could not change the bus routing."
@@ -39,6 +39,7 @@ extension EngineController {
     }
 
     func routeToHardware(_ chain: Chain, output: Int32) {
+        guard !showMode else { return }
         if output != chain.output {
             guard applyRouting(chain, stereo: chain.stereo, input: chain.input, output: output) else { return }
             markDirty()
@@ -51,6 +52,7 @@ extension EngineController {
     }
 
     func autoPatchOneToOne() {
+        guard !showMode else { return }
         let required = requiredAutoPatchChannels
         guard required <= min(audio.input_channels, audio.output_channels) else {
             error = "Auto 1:1 requires \(required) hardware inputs and outputs."

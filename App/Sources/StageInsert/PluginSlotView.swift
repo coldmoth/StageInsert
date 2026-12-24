@@ -48,16 +48,18 @@ struct PluginSlotView: View {
                 } else {
                     if let slot {
                         content(slot, frame, proxy.size.width)
-                    } else {
+                    } else if !engine.showMode {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(Desk.muted)
                     }
-                    PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
-                        .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
-                        .help(slotTooltip(slot))
+                    if slot != nil || !engine.showMode {
+                        PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
+                            .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
+                            .help(slotTooltip(slot))
+                    }
                     if let slot { controls(slot, hasPreview: frame != nil) }
-                    if let cue { feedback(cue).allowsHitTesting(false) }
+                    if let cue, !engine.showMode { feedback(cue).allowsHitTesting(false) }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -74,6 +76,9 @@ struct PluginSlotView: View {
         .onReceive(engine.$openEditors) { open = $0.contains(address) }
         .onChange(of: loadingName) { _, name in
             if name != nil { cue = nil }
+        }
+        .onChange(of: engine.showMode) { _, locked in
+            if locked { cue = nil }
         }
         .onHover { hovered = $0 }
     }
@@ -211,7 +216,7 @@ struct PluginSlotView: View {
 
             Spacer(minLength: 0)
 
-            if hovered {
+            if hovered && !engine.showMode {
                 Button { engine.unload(address, chain: chain) } label: {
                     ZStack {
                         if hasPreview {

@@ -75,7 +75,7 @@ struct ChainRowView: View {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
         .overlay {
-            if insertsDropTarget {
+            if insertsDropTarget && !engine.showMode {
                 Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
                     .overlay {
                         Text("Copy Inserts")

@@ -103,21 +103,24 @@ struct RackCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Session") { engine.newSession() }
+            Button("New Session") { if !engine.showMode { engine.newSession() } }
                 .keyboardShortcut("n", modifiers: .command)
-            Button("Open Session…") { engine.openSessionPanel() }
+                .disabled(engine.showMode)
+            Button("Open Session…") { engine.openUnlockedSessionPanel() }
                 .keyboardShortcut("o", modifiers: .command)
+                .disabled(engine.showMode)
             Menu("Open Recent") {
                 if engine.recentSessionURLs.isEmpty {
                     Button("No Recent Sessions") {}.disabled(true)
                 } else {
                     ForEach(engine.recentSessionURLs, id: \.path) { url in
-                        Button(url.lastPathComponent) { engine.openSession(from: url) }
+                        Button(url.lastPathComponent) { if !engine.showMode { engine.openSession(from: url) } }
                     }
                     Divider()
                     Button("Clear Menu") { engine.clearRecentSessions() }
                 }
             }
+            .disabled(engine.showMode)
         }
         CommandGroup(replacing: .saveItem) {
             Button("Save Session") { _ = engine.saveSession() }
@@ -129,6 +132,9 @@ struct RackCommands: Commands {
             Button("I/O Matrix") { engine.showingIOMatrix = true }
                 .keyboardShortcut("m", modifiers: .command)
                 .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
+            Button(engine.showMode ? "Unlock Show Mode" : "Lock Show Mode") { engine.toggleShowMode() }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(!engine.showMode && !engine.loadingSlots.isEmpty)
             WidthCommands(shortcuts: focus.acceptsCommands)
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
@@ -136,7 +142,7 @@ struct RackCommands: Commands {
             Divider()
             Button("Reset All Peaks") { engine.resetAllPeaks() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-            Button("Plugins & Scanner…") { engine.openPluginManager() }
+            Button("Plugins & Scanner…") { engine.openPluginManager() }.disabled(engine.showMode)
             Divider()
             Button("Link / Unlink Selected Channels") { engine.quickLinkSelection() }
                 .keyboardShortcut("l", modifiers: .command)
@@ -158,9 +164,9 @@ struct RackCommands: Commands {
                 .keyboardShortcut("p", modifiers: [.command, .option])
                 .disabled(engine.pflActiveChains.isEmpty)
             Divider()
-            Button("New Bus") { engine.addBus() }
+            Button("New Bus") { if !engine.showMode { engine.addBus() } }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
-                .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
+                .disabled(engine.showMode || !focus.acceptsCommands || !routingCommandsEnabled)
             Divider()
             Button("Mute / Unmute Selected") {
                 performSelectionCommand(engine.toggleMuteSelected)
@@ -173,15 +179,15 @@ struct RackCommands: Commands {
             .keyboardShortcut("b", modifiers: [])
             .disabled(!selectionCommandsEnabled)
             Button("Duplicate Selected") {
-                performSelectionCommand(engine.duplicateSelectedChains)
+                if !engine.showMode { performSelectionCommand(engine.duplicateSelectedChains) }
             }
             .keyboardShortcut("d", modifiers: [])
-            .disabled(!selectionCommandsEnabled)
+            .disabled(engine.showMode || !selectionCommandsEnabled)
             Button("Delete Selected") {
                 performSelectionCommand { deleteSelectedChannels(engine: engine) }
             }
             .keyboardShortcut(.delete, modifiers: [])
-            .disabled(!selectionCommandsEnabled)
+            .disabled(engine.showMode || !selectionCommandsEnabled)
             Divider()
             Button("Clear Channel Selection") {
                 performSelectionCommand(engine.clearSelection)

@@ -125,7 +125,7 @@ struct ChainStripView: View {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
         .overlay {
-            if insertsDropTarget {
+            if insertsDropTarget && !engine.showMode {
                 Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
                     .overlay {
                         Text("Copy Inserts")
@@ -179,7 +179,7 @@ struct ChainHeaderView: View {
             }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
                           isEditing: $isRenaming, size: nameSize)
-            ChannelDeleteButton(chain: chain, engine: engine)
+            if !engine.showMode { ChannelDeleteButton(chain: chain, engine: engine) }
         }
         .overlay {
             Desk.blue.opacity(isSelected ? 0.14 : 0).allowsHitTesting(false)
@@ -269,6 +269,7 @@ struct ChainRoutingView: View {
             }
             .buttonStyle(DeskButton())
             .fixedSize()
+            .disabled(engine.showMode)
             .help("Channel format: \(chain.stereo ? "Stereo" : "Mono") — click to toggle")
             if chain.isBus {
                 let feeders = engine.feeders(forBus: chain.id)
@@ -289,7 +290,7 @@ struct ChainRoutingView: View {
                 }
             }
             channelMenu("OUT", direction: .output, current: chain.output, count: outputs) {
-                engine.routeToHardware(chain, output: $0)
+                if !engine.showMode { engine.routeToHardware(chain, output: $0) }
             }
         }
     }
@@ -315,14 +316,16 @@ struct ChainRoutingView: View {
                         Button("Not enough channels") {}.disabled(true)
                     }
                     ForEach(ascending, id: \.start) { option in
-                        Button(option.label) { engine.routeSelectedAscending(direction: direction, startChannel: option.start) }
+                        Button(option.label) {
+                            if !engine.showMode { engine.routeSelectedAscending(direction: direction, startChannel: option.start) }
+                        }
                     }
                 }
                 Menu("Assign Same to All (\(selectedCount) ch)") {
                     if count >= (stereo ? 2 : 1) {
                         ForEach(0...maxStart(count, stereo), id: \.self) { index in
                             Button(channelRoutingLabel(index, stereo: stereo)) {
-                                engine.routeSelectedSame(direction: direction, channel: index)
+                                if !engine.showMode { engine.routeSelectedSame(direction: direction, channel: index) }
                             }
                         }
                     } else {
@@ -342,7 +345,7 @@ struct ChainRoutingView: View {
                 if !buses.isEmpty {
                     Section("Buses") {
                         ForEach(buses) { bus in
-                            Button(bus.name) { engine.setOutputBus(chain, busID: bus.id) }
+                            Button(bus.name) { if !engine.showMode { engine.setOutputBus(chain, busID: bus.id) } }
                         }
                     }
                 }
@@ -364,7 +367,7 @@ struct ChainRoutingView: View {
             if hovering { hoveredMenu = label }
             else if hoveredMenu == label { hoveredMenu = nil }
         }
-        .disabled(!available && buses.isEmpty)
+        .disabled(engine.showMode || (!available && buses.isEmpty))
         .help(routedBus.map { "OUT → \($0.name)" }
               ?? (available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device"))
     }

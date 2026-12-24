@@ -25,7 +25,9 @@ struct ChainReorderDragSource: NSViewRepresentable {
     func makeNSView(context: Context) -> DragSurface { DragSurface(self) }
 
     func updateNSView(_ view: DragSurface, context: Context) {
-        let cursorChanged = view.owner.enabled != enabled || view.owner.showHandCursor != showHandCursor
+        let usesHandCursor = enabled && showHandCursor && !engine.showMode
+        let cursorChanged = view.usesHandCursor != usesHandCursor
+        view.usesHandCursor = usesHandCursor
         view.owner = self
         view.toolTip = onDoubleClick == nil ? nil : chain.name
         if cursorChanged { view.window?.invalidateCursorRects(for: view) }
@@ -33,10 +35,12 @@ struct ChainReorderDragSource: NSViewRepresentable {
 
     final class DragSurface: NSView, NSDraggingSource {
         var owner: ChainReorderDragSource
+        var usesHandCursor: Bool
         private var startPoint: NSPoint?
 
         init(_ owner: ChainReorderDragSource) {
             self.owner = owner
+            usesHandCursor = owner.enabled && owner.showHandCursor && !owner.engine.showMode
             super.init(frame: .zero)
         }
 
@@ -49,7 +53,7 @@ struct ChainReorderDragSource: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {
-            if owner.enabled && owner.showHandCursor { addCursorRect(bounds, cursor: .openHand) }
+            if usesHandCursor { addCursorRect(bounds, cursor: .openHand) }
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -75,7 +79,7 @@ struct ChainReorderDragSource: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard owner.enabled, let startPoint else { return }
+            guard !owner.engine.showMode, owner.enabled, let startPoint else { return }
             let point = event.locationInWindow
             guard hypot(startPoint.x - point.x, startPoint.y - point.y) >= 5 else { return }
             self.startPoint = nil
@@ -159,7 +163,7 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
-            ChainReorderDragState.active == nil ? nil : super.hitTest(point)
+            owner.engine.showMode || ChainReorderDragState.active == nil ? nil : super.hitTest(point)
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -206,7 +210,7 @@ struct ChainReorderDropOverlay: NSViewRepresentable {
         }
 
         private func resolveSource(_ sender: NSDraggingInfo) -> Int32? {
-            guard ChainReorderDragState.active != nil,
+            guard !owner.engine.showMode, ChainReorderDragState.active != nil,
                   let data = sender.draggingPasteboard.data(forType: ChainReorderPayload.pasteboardType),
                   let payload = try? JSONDecoder().decode(ChainReorderPayload.self, from: data),
                   payload.sessionUUID == owner.engine.sessionUUID,

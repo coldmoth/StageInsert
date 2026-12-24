@@ -1,6 +1,6 @@
 # StageInsert — Project State
 
-**Phase:** Phase 1 (Vertical Slice) COMPLETE -> Next: Phase 2 (Multi-chain/Bus Rack & Resilient Per-Plugin Scanner)
+**Phase:** Phase 1–4 COMPLETE (Remaining optional DSP optimization: CoreAudio Audio Workgroups multicore scheduling)
 **License:** GPLv3
 **Target:** macOS 14+ (Apple Silicon arm64 primary), English UI
 **Stack:** SwiftUI + AppKit (`App/`) -> C ABI (`Bridge/`) -> C++20 + JUCE 9.0.7 (`Engine/`)
@@ -28,9 +28,16 @@
   - [x] Multi-Select & Channel Link / Plugin Ganging (`Shift+Click` range / `⌘+Click` toggle, single shared Link group via TopBar `Link` / `⌘L`, relative `TRIM`/`MIX` + absolute `Ø`/`BYP`/`MUTE` + safe slot add/remove/bypass sync + RT-safe lock-free parameter ganging with overflow resync & echo suppression, saved in `.stageinsert`).
   - [x] Stage 1 UX & Windowing Polish: reactive `isSelected`/`isLinked` strip/row rendering, smooth selection tint + single-click deselect toggle, horizontal-only Strips scroll with local insert slot scroll (no vertical bounce or 10-channel overflow), body-background drag-to-reorder, `acceptsFirstMouse` 1-click slot editor toggle, child-window non-floating plugin panels with modal sheet hide/restore (never over Plugin Scanner or other apps), `Return` delete confirmation, and text-safe channel shortcuts (`M`/`B`/`D`/`Backspace`).
   - [x] Stage 2 Multi-Group Link, Batch Routing, 16 Dynamic Slots, Shared Previews & Console Bottom Redesign: `SI_MAX_SLOTS_PER_CHAIN = 16`, `SI_MAX_LINK_GROUPS = 4` (`si_engine_set_link_group` with disjoint group isolation & multi-source lock-free overflow resync), L1–L4 color-coded Link groups + per-group scope settings popover (`Trim`/`Mix`/`Ø`/`Bypass`/`Mute`/`Inserts`/`Plugin Params`) + clickable footer Link button + `.stageinsert` persistence, `Assign Ascending` / `Assign Same` batch IN/OUT routing with rollback, Logic-style 8→16 dynamic insert slots, linked preview propagation + identifier fallback cache, and custom AppKit flat faders (`DeskLevelFader`) + framed bottom console bay.
-  - [ ] Remaining Phase 2: Stage 3 slow-plugin load diagnostics (CLA-76 / Cellap), Buses & I/O Matrix.
-- [ ] Phase 3: PFL/Listen bus, Global Snapshots, CoreAudio Audio Workgroups multicore scheduling.
-- [ ] Phase 4: Crash recovery, Show Mode, GitHub Actions DMG/release.
+  - [x] Stage 3 Slow-Plugin Load Diagnostics: phase-by-phase timing (`queue`/`create`/`prepare`/`publish`/`editor`), thread-safe 64-entry ring buffer (`SIPluginLoadDiagnostic`), non-blocking AUv2/AUv3 load timeout (30s / `STAGEINSERT_PLUGIN_LOAD_TIMEOUT_MS`) & slot cancellation (`si_engine_cancel_plugin_load`) with `shared_ptr` safe abandonment, main-thread callback guarantee fix, live elapsed/phase slot indicator + cancel `×`, and `Load Log` tab in Plugins & Scanner with clipboard report export.
+  - [x] Phase 2 Complete — RT-safe Summing Buses & I/O Matrix: pre-allocated `busAccumBuffer`, cycle-free 2-stage `AudioGraph::process`, `si_engine_add_bus` / `si_engine_set_chain_output_bus`, mono/stereo bus summing, instant safety-mute on bus deletion or failed bus restore, Rack `BUSES` divider & `→ Bus` routing pills, interactive `I/O Matrix` (`⌘M`, `Inputs -> Chains` & `Outputs & Buses`, summing badges, `Auto 1:1`), and backward-compatible `.stageinsert` schema v1 persistence.
+- [~] Phase 3 (CoreAudio Audio Workgroups deferred for live hardware profiling):
+  - [x] RT-safe PFL / Listen Bus: post-inserts pre-mute tap (`si_engine_set_pfl_bus`, `si_engine_set_chain_pfl`, `si_engine_clear_all_pfl`), 10 ms clickless fades on enable/disable/clear AND PFL output-pair switching, per-channel/bus `PFL` switches (`Option+Click` exclusive), TopBar Listen popover (`⌥⌘P`), and `.stageinsert` persistence.
+  - [x] Global Snapshots: `GlobalSnapshot` capture & glitch-free live recall on existing plugin instances (binary states + slot bypass + chain params + global bypass), recall scope filters, safe name/type matching without position-only overwrite, TopBar `SNAP` popover + `⇧⌘K`/`⌥⌘[`/`⌥⌘]` shortcuts, and `.stageinsert` persistence.
+  - [ ] Optional: CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain scheduling (deferred to profile on live multi-channel hardware).
+- [x] Phase 4:
+  - [x] Show Mode (`⇧⌘L`): TopBar `SHOW` lock (`Desk.amber`), blocks structural mutations (add/delete/reorder chains & slots, routing, device changes, New/Open session) + extra quit confirmation while keeping live-safe controls (`TRIM`/`MIX`/`Ø`/`BYP`/`MUTE`/`PFL`/`Snapshots`/editors/Peak Reset/Save) active.
+  - [x] Crash Recovery & Background Autosave: `AutosaveManager` with `running.lock` sentinel, debounced + 30s background atomic autosave (paused in Show Mode, captures open-editor tweaks, clears when rack is empty), and launch recovery prompt guarded against `openFile` races.
+  - [x] Packaging & CI: `scripts/package-dmg.sh` (arm64 DMG with `/Applications` symlink) and `.github/workflows/ci-release.yml` (macOS 15 CMake + CTest + `StageInsert.app` + DMG artifact & tag release).
 
-## Open Review Items (Tracked for Phase 2)
-- None (both Batch 1 and Channel Link passed independent Codex `gpt-6.1-terra` blind diff reviews with all findings fixed).
+## Open Review Items
+- None — Stage 3, Phase 2 (Buses & I/O Matrix), Phase 3 (PFL & Snapshots), and Phase 4 (Show Mode, Autosave & CI) all passed independent `gpt-6.1-terra` blind diff reviews with every Critical/Major finding fixed and verified.

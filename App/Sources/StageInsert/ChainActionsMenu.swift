@@ -86,12 +86,12 @@ struct ChainInsertsDropOverlay: NSViewRepresentable {
 
         // Pass all normal mouse events through; intercept only while an INSERTS header is being dragged.
         override func hitTest(_ point: NSPoint) -> NSView? {
-            guard ChainInsertsDragState.isDragging else { return nil }
+            guard !owner.engine.showMode, ChainInsertsDragState.isDragging else { return nil }
             return super.hitTest(point)
         }
 
         private func resolveSource(_ sender: NSDraggingInfo) -> Chain? {
-            guard let data = sender.draggingPasteboard.data(forType: Self.pasteboardType),
+            guard !owner.engine.showMode, let data = sender.draggingPasteboard.data(forType: Self.pasteboardType),
                   let payload = try? JSONDecoder().decode(ChainInsertsDragPayload.self, from: data),
                   payload.sessionUUID == owner.engine.sessionUUID,
                   payload.graphRevision == owner.engine.graphRevision,
@@ -129,7 +129,7 @@ struct ChainInsertsDropOverlay: NSViewRepresentable {
                 return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
             }
             DispatchQueue.main.async {
-                guard engine.graphRevision == revision,
+                guard !engine.showMode, engine.graphRevision == revision,
                       confirmReplacement("Replace \(existingCount) plugins on \"\(target.name)\" with inserts from \"\(source.name)\"?"),
                       engine.graphRevision == revision else { return }
                 engine.copyChainSlots(from: source, to: target, replaceExisting: true)
@@ -174,7 +174,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let start = startEvent else { return }
+            guard !owner.engine.showMode, let start = startEvent else { return }
             let count = owner.chain.slots.compactMap { $0 }.count
             guard count > 0 else { return }
             let p = start.locationInWindow, q = event.locationInWindow
@@ -223,7 +223,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
         }
 
         private func resolveSource(_ sender: NSDraggingInfo) -> Chain? {
-            guard let data = sender.draggingPasteboard.data(forType: Self.type),
+            guard !owner.engine.showMode, let data = sender.draggingPasteboard.data(forType: Self.type),
                   let payload = try? JSONDecoder().decode(ChainInsertsDragPayload.self, from: data),
                   payload.sessionUUID == owner.engine.sessionUUID,
                   payload.graphRevision == owner.engine.graphRevision,
@@ -261,7 +261,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
                 return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
             }
             DispatchQueue.main.async {
-                guard engine.graphRevision == revision,
+                guard !engine.showMode, engine.graphRevision == revision,
                       confirmReplacement("Replace \(existingCount) plugins on \"\(target.name)\" with inserts from \"\(source.name)\"?"),
                       engine.graphRevision == revision else { return }
                 engine.copyChainSlots(from: source, to: target, replaceExisting: true)
@@ -282,16 +282,16 @@ struct ChainActionsMenu: View {
         Menu {
             Button("Rename…") { renameRequest += 1 }
             Divider()
-            Button("Duplicate Channel") { engine.duplicateChain(chain) }
+            Button("Duplicate Channel") { engine.duplicateChain(chain) }.disabled(engine.showMode)
             Button("Clear Inserts…") {
-                if confirmReplacement("Remove all plugins from \"\(chain.name)\"?", action: "Clear") {
+                if !engine.showMode, confirmReplacement("Remove all plugins from \"\(chain.name)\"?", action: "Clear") {
                     engine.clearSlots(in: chain)
                 }
-            }.disabled(!hasPlugins)
+            }.disabled(engine.showMode || !hasPlugins)
             Divider()
             Button("Delete Channel…", role: .destructive) {
                 deleteChannel(chain, engine: engine)
-            }
+            }.disabled(engine.showMode)
         } label: {
             Image(systemName: "arrowtriangle.down.fill")
                 .font(.system(size: 7))
@@ -332,6 +332,7 @@ struct ChannelDeleteButton: View {
 
 @MainActor
 func deleteChannel(_ chain: Chain, engine: EngineController) {
+    guard !engine.showMode else { return }
     if chain.slots.allSatisfy({ $0 == nil }) ||
         confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
         engine.remove(chain)
@@ -340,6 +341,7 @@ func deleteChannel(_ chain: Chain, engine: EngineController) {
 
 @MainActor
 func deleteSelectedChannels(engine: EngineController) {
+    guard !engine.showMode else { return }
     let targets = engine.selectedChainsOrdered
     guard let first = targets.first else { return }
     if targets.contains(where: { $0.slots.contains { $0 != nil } }) {

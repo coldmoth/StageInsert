@@ -162,7 +162,13 @@ final class EngineController: ObservableObject {
     private var activeLoadTokens: [SlotAddress: UUID] = [:]
     private var pendingLoadContexts: [UUID: UnsafeMutableRawPointer] = [:]
     @Published var sessionURL: URL?
-    @Published var isDirty = false
+    @Published var showMode = false
+    @Published var isDirty = false {
+        didSet {
+            if !isDirty { autosave.clear() }
+        }
+    }
+    let autosave = AutosaveManager()
     @Published var recentSessionURLs: [URL] = []
     var isLoadingSession = false
     var savedSessionUI = SessionUI.current
@@ -172,7 +178,9 @@ final class EngineController: ObservableObject {
     }
 
     func markDirty() {
-        if !isLoadingSession && !isDirty { isDirty = true }
+        guard !isLoadingSession else { return }
+        if !isDirty { isDirty = true }
+        autosave.markDirty()
     }
 
     @Published var error: String?
@@ -185,6 +193,7 @@ final class EngineController: ObservableObject {
 
     func start() {
         guard handle == nil else { return }
+        autosave.start(engine: self)
         guard let engine = si_engine_create() else {
             error = "Could not initialize the audio engine."
             return
@@ -235,6 +244,7 @@ final class EngineController: ObservableObject {
             Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
         }
         pendingLoadContexts.removeAll()
+        autosave.shutdown()
     }
 
     private func poll() {
@@ -301,6 +311,7 @@ final class EngineController: ObservableObject {
     }
 
     func selectDevice(input: String?, output: String?, rate: Double, buffer: Int32) -> Bool {
+        guard !showMode else { return false }
         guard let handle else { return false }
         let selected = optionalCString(input) { inputName in
             optionalCString(output) { outputName in
@@ -337,6 +348,7 @@ final class EngineController: ObservableObject {
     @discardableResult
     func addChain(named name: String? = nil, stereo: Bool = false,
                   routing: (input: Int32, output: Int32)? = nil) -> Chain? {
+        guard !showMode else { return nil }
         guard let handle else { return nil }
         let title: String
         if let name {
@@ -406,6 +418,7 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func duplicateChain(_ source: Chain) -> Chain? {
+        guard !showMode else { return nil }
         guard let handle else { return nil }
         let (input, freeOutput) = source.isBus ? (0, source.output) : freeRouting(stereo: source.stereo)
         let usesFreeOutput = !source.isBus && source.outputBusID == 0
@@ -446,6 +459,7 @@ final class EngineController: ObservableObject {
     }
 
     func remove(_ chain: Chain) {
+        guard !showMode else { return }
         guard let handle else { return }
         windows.close(chain: chain.id)
         guard si_engine_remove_chain(handle, chain.id) else { error = "Could not delete the chain."; return }
@@ -499,6 +513,7 @@ final class EngineController: ObservableObject {
     }
 
     func moveChain(sourceID: Int32, targetID: Int32, insertAfter: Bool) -> Bool {
+        guard !showMode else { return false }
         guard sourceID != targetID,
               let sourceIndex = chains.firstIndex(where: { $0.id == sourceID }),
               let targetIndex = chains.firstIndex(where: { $0.id == targetID }),
@@ -534,6 +549,7 @@ final class EngineController: ObservableObject {
     }
 
     func route(_ chain: Chain, stereo: Bool, input: Int32, output: Int32) {
+        guard !showMode else { return }
         if applyRouting(chain, stereo: stereo, input: input, output: output) { markDirty() }
     }
 
@@ -585,6 +601,7 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func reorderSlot(from: SlotAddress, to: SlotAddress) -> Bool {
+        guard !showMode else { return false }
         let affectedIndices = min(from.index, to.index)...max(from.index, to.index)
         guard let handle, from.chain == to.chain, let chain = chains.first(where: { $0.id == from.chain }),
               !loadingSlots.keys.contains(where: { $0.chain == from.chain && affectedIndices.contains($0.index) }),
@@ -597,6 +614,7 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func copySlot(from: SlotAddress, to: SlotAddress, allowOverwrite: Bool) -> Bool {
+        guard !showMode else { return false }
         guard let handle, from != to, loadingSlots[from] == nil, loadingSlots[to] == nil,
               let chain = chains.first(where: { $0.id == to.chain }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
@@ -619,6 +637,7 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func copyChainSlots(from: Chain, to: Chain, replaceExisting: Bool) -> Bool {
+        guard !showMode else { return false }
         guard let handle, from !== to,
               !loadingSlots.keys.contains(where: { $0.chain == from.id || $0.chain == to.id }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
@@ -646,6 +665,7 @@ final class EngineController: ObservableObject {
     }
 
     func load(_ plugin: Plugin, into address: SlotAddress) -> Bool {
+        guard !showMode else { return false }
         guard let handle, let chain = chains.first(where: { $0.id == address.chain }) else { return false }
         var message = [CChar](repeating: 0, count: 512)
         guard chain.slots.indices.contains(Int(address.index)) else { return false }
@@ -665,6 +685,7 @@ final class EngineController: ObservableObject {
 
     func loadAsync(_ plugin: Plugin, into address: SlotAddress, openEditor: Bool = true,
                    propagateLink: Bool = true) {
+        guard !showMode else { return }
         guard let handle, loadingSlots[address] == nil,
               let chain = chains.first(where: { $0.id == address.chain }),
               chain.slots.indices.contains(Int(address.index)) else { return }
@@ -743,6 +764,7 @@ final class EngineController: ObservableObject {
     }
 
     func moveSlot(from: SlotAddress, to: SlotAddress) -> Bool {
+        guard !showMode else { return false }
         guard from != to, let handle, loadingSlots[from] == nil, loadingSlots[to] == nil,
               let source = chains.first(where: { $0.id == from.chain }),
               let destination = chains.first(where: { $0.id == to.chain }),
@@ -761,6 +783,7 @@ final class EngineController: ObservableObject {
     }
 
     func unload(_ address: SlotAddress, chain: Chain, propagateLink: Bool = true) {
+        guard !showMode else { return }
         let index = Int(address.index)
         guard let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index) else { return }
         let removed = chain.slots[index]
@@ -779,6 +802,7 @@ final class EngineController: ObservableObject {
     }
 
     func clearSlots(in chain: Chain) {
+        guard !showMode else { return }
         guard let handle, !loadingSlots.keys.contains(where: { $0.chain == chain.id }) else { return }
         windows.close(chain: chain.id)
         for index in chain.slots.indices where chain.slots[index] != nil {
@@ -793,6 +817,7 @@ final class EngineController: ObservableObject {
     }
 
     func openPluginManager() {
+        guard !showMode else { return }
         if picking == nil { showingPluginManager = true }
     }
 
@@ -849,6 +874,7 @@ final class EngineController: ObservableObject {
     }
 
     func scan(rescanAll: Bool = false) {
+        guard !showMode else { return }
         guard let handle, !scanning else { return }
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/StageInsertScanner")
         guard FileManager.default.isExecutableFile(atPath: helper.path) else {

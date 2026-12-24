@@ -22,9 +22,12 @@ struct TopBarView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            toolbar(compact: proxy.size.width < 1180)
+            toolbar(compact: proxy.size.width < 1180, narrow: proxy.size.width < 1080)
         }
         .frame(height: 48)
+        .onChange(of: engine.showMode) { _, locked in
+            if locked { showDevice = false }
+        }
         .onChange(of: prefs.previews) { _, enabled in
             // The rack already captures open editors when previews are enabled.
             if enabled { previews.recheckScreenCapturePermission() }
@@ -47,17 +50,20 @@ struct TopBarView: View {
         return "Toggle static plugin slot previews"
     }
 
-    private func toolbar(compact: Bool) -> some View {
+    private func toolbar(compact: Bool, narrow: Bool) -> some View {
         let dropouts = engine.audio.dropout_count
         let dropoutTitle = compact && dropouts > 99_999 ? "XRUN 99999+" : "XRUN \(dropouts)"
         return HStack(spacing: compact ? 5 : 8) {
-            Button("Audio Device") {
+            Button(narrow ? "Device" : "Audio Device") {
                 engine.refreshDevices()
                 showDevice.toggle()
             }
             .buttonStyle(DeskButton())
+            .fixedSize()
+            .accessibilityLabel("Audio Device")
+            .disabled(engine.showMode)
             .popover(isPresented: $showDevice, arrowEdge: .bottom) {
-                AudioDeviceView(engine: engine)
+                AudioDeviceView(engine: engine).disabled(engine.showMode)
             }
             Text(engine.audio.is_running
                  ? "\(Desk.rate(engine.audio.sample_rate)) · \(Desk.samples(engine.audio.buffer_size))"
@@ -72,14 +78,15 @@ struct TopBarView: View {
                 .accessibilityLabel("Audio dropouts (XRUN): \(dropouts)")
                 .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
             Spacer(minLength: 4)
-            Picker("Layout", selection: prefs.$layout) {
-                ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            if !narrow {
+                layoutPicker
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
             if compact {
                 Menu("View") {
+                    if narrow { layoutPicker }
                     WidthCommands(shortcuts: false)
                     Toggle("Show Plugin Previews", isOn: prefs.$previews)
                     PreviewCommands(engine: engine)
@@ -115,10 +122,20 @@ struct TopBarView: View {
                 .accessibilityLabel("I/O Matrix")
                 .help("Open I/O Routing Matrix (⌘M)")
             pluginTools(compact: compact)
-                .frame(width: compact ? 136 : 176, alignment: .leading)
+                .frame(width: compact && !engine.scanning ? nil : (narrow ? 112 : compact ? 136 : 176),
+                       alignment: .leading)
             linkControl
             PFLTopBarControl(engine: engine)
             SnapshotsTopBarControl(engine: engine, compact: compact)
+            Button { engine.toggleShowMode() } label: {
+                Label("SHOW", systemImage: engine.showMode ? "lock.fill" : "lock.open")
+            }
+            .buttonStyle(DeskButton(signal: engine.showMode ? Desk.amber : nil))
+            .fixedSize()
+            .disabled(!engine.showMode && !engine.loadingSlots.isEmpty)
+            .accessibilityLabel("Show Mode")
+            .accessibilityValue(engine.showMode ? "Locked" : "Unlocked")
+            .help("Toggle Show Mode (⇧⌘L)")
             Button("BYPASS ALL") { engine.toggleBypass() }
                 .buttonStyle(DeskButton(signal: engine.bypassed ? Desk.amber : nil))
                 .fixedSize()
@@ -128,6 +145,12 @@ struct TopBarView: View {
         .frame(height: 48)
         .background(Desk.surface)
         .overlay(alignment: .bottom) { Rectangle().fill(Desk.border).frame(height: Desk.hairline) }
+    }
+
+    private var layoutPicker: some View {
+        Picker("Layout", selection: prefs.$layout) {
+            ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
     }
 
     private var linkControl: some View {
@@ -177,6 +200,7 @@ struct TopBarView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .disabled(engine.showMode)
                 .accessibilityLabel("Scanning plugins: \(progress)")
                 .onHover { scanningHovered = $0 }
                 .onDisappear { scanningHovered = false }
@@ -201,6 +225,7 @@ struct TopBarView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .disabled(engine.showMode)
             .fixedSize()
             .onHover { pluginsHovered = $0 }
             .onDisappear { pluginsHovered = false }
