@@ -47,4 +47,7 @@
 - [ ] **Polish Stage 2 — Concert Stability & Ultra-Low Latency:**
   - macOS App Nap / idle sleep prevention (`ProcessInfo.beginActivity` while engine active).
   - Output Safety Clamp (+NaN/Inf guard), USB audio device hot-unplug detection & auto-reconnect, honest CoreAudio Round-Trip Latency (RTL) + Peak DSP load in TopBar, CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain DSP, and C++ RT stress/soak tests.
+- [ ] **UX Backlog (deferred from Polish Stage 1):**
+  - Full-size semi-transparent channel drag ghost (1:1 live snapshot of the actual strip/row anchored at cursor grab point, ~75–80% opacity, replacing the compact stylized ghost).
+  - Unified single `Audio Device` picker by default (sets both Input & Output on duplex interfaces to avoid CoreAudio aggregate drift/latency), with opt-in `Separate Input / Output` toggle for split setups (e.g. MacBook built-in mic/speakers or PFL-to-headphones).
 - *Explicitly deferred/skipped by user:* MIDI Snapshot/Bypass control.
