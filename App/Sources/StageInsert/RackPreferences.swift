@@ -8,6 +8,7 @@ struct RackPreferences: DynamicProperty {
     @AppStorage("rack.layout") var layout = RackLayout.strips
     @AppStorage("rack.showPreviews") var previews = true
     @AppStorage("rack.allowScreenCapturePreviews") var enhanced = false
+    @AppStorage(AppPreferenceKeys.showCueSidebar) var showCueSidebar = false
     var listRowHeight: Double { min(184, max(84, listHeight)) }
     var stripWidth: Double { min(384, max(168, width)) }
 }
@@ -139,6 +140,11 @@ struct RackCommands: Commands {
             Toggle("Show Plugin Previews", isOn: prefs.$previews)
                 .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
             PreviewCommands(engine: engine)
+            Toggle("Show Cue Sidebar", isOn: prefs.$showCueSidebar)
+                .keyboardShortcut("k", modifiers: [.command, .option])
+            Button("Close All Plugin Windows") { engine.windows.closeAllInteractive() }
+                .keyboardShortcut("w", modifiers: [.command, .option])
+                .disabled(!routingCommandsEnabled)
             Divider()
             Button("Reset All Peaks") { engine.resetAllPeaks() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])

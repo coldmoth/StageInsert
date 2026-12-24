@@ -346,10 +346,13 @@ struct ChannelDeleteButton: View {
 @MainActor
 func deleteChannel(_ chain: Chain, engine: EngineController) {
     guard !engine.showMode else { return }
-    if (chain.slots.allSatisfy({ $0 == nil }) && chain.missingSlots.isEmpty) ||
-        confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
-        engine.remove(chain)
+    let revision = engine.graphRevision
+    if AppPreferences.confirmOnDelete,
+       chain.slots.contains(where: { $0 != nil }) || !chain.missingSlots.isEmpty {
+        guard confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") else { return }
     }
+    guard !engine.showMode, engine.graphRevision == revision else { return }
+    engine.remove(chain)
 }
 
 @MainActor
@@ -357,12 +360,14 @@ func deleteSelectedChannels(engine: EngineController) {
     guard !engine.showMode else { return }
     let targets = engine.selectedChainsOrdered
     guard let first = targets.first else { return }
-    if targets.contains(where: { $0.slots.contains { $0 != nil } || !$0.missingSlots.isEmpty }) {
-        let revision = engine.graphRevision
+    let revision = engine.graphRevision
+    if AppPreferences.confirmOnDelete,
+       targets.contains(where: { $0.slots.contains { $0 != nil } || !$0.missingSlots.isEmpty }) {
         let message = targets.count == 1
             ? "Delete channel \"\(first.name)\" and its plugins?"
             : "Delete \(targets.count) channels and their plugins?"
-        guard confirmReplacement(message, action: "Delete"), engine.graphRevision == revision else { return }
+        guard confirmReplacement(message, action: "Delete") else { return }
     }
+    guard !engine.showMode, engine.graphRevision == revision else { return }
     for chain in targets { engine.remove(chain) }
 }

@@ -272,6 +272,14 @@ extension EngineController {
         markDirty()
     }
 
+    func updateSnapshotNotes(id: UUID, notes: String) {
+        guard !showMode else { return }
+        guard let index = snapshots.firstIndex(where: { $0.id == id }),
+              snapshots[index].notes != notes else { return }
+        snapshots[index].notes = notes
+        markDirty()
+    }
+
     func duplicateSnapshot(_ id: UUID) {
         guard !showMode else { return }
         guard let index = snapshots.firstIndex(where: { $0.id == id }) else { return }
@@ -329,7 +337,11 @@ struct SnapshotsTopBarControl: View {
             .buttonStyle(DeskButton(signal: active == nil ? nil : Desk.blue))
             .help(engine.snapshotRecallWarning ?? (active == nil ? "Global Snapshots" : title))
             .popover(isPresented: $showSnapshots, arrowEdge: .bottom) {
-                SnapshotsPopover(engine: engine)
+                SnapshotCueBoard(engine: engine, docked: false) {
+                    UserDefaults.standard.set(true, forKey: "StageInsert.showCueSidebar")
+                    showSnapshots = false
+                }
+                .frame(width: 380, height: 420)
             }
             if !compact && engine.snapshots.count >= 2 { navigationButton(">", delta: 1) }
         }
@@ -343,150 +355,5 @@ struct SnapshotsTopBarControl: View {
             .disabled(!engine.canRecallAdjacentSnapshot(delta: delta))
             .accessibilityLabel(title)
             .help(title)
-    }
-}
-
-private struct SnapshotsPopover: View {
-    @ObservedObject var engine: EngineController
-    @FocusState private var focusedRename: UUID?
-    @State private var renamedID: UUID?
-    @State private var draft = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Global Snapshots").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                if engine.showMode {
-                    Text("Show Mode")
-                        .font(Desk.label)
-                        .foregroundStyle(Desk.amber)
-                } else {
-                    Button("+ Capture") { engine.captureSnapshot() }
-                        .buttonStyle(DeskButton(signal: Desk.blue))
-                        .disabled(engine.handle == nil)
-                }
-            }
-            if let warning = engine.snapshotRecallWarning {
-                HStack(spacing: 6) {
-                    Text(warning)
-                        .foregroundStyle(Desk.amber)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    action("×", help: "Dismiss recall warning") { engine.snapshotRecallWarning = nil }
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Desk.canvas)
-            }
-            HStack(spacing: 4) {
-                scopeButton("Params", binding: $engine.snapshotRecallScope.chainParams)
-                scopeButton("Slot Byp", binding: $engine.snapshotRecallScope.slotBypass)
-                scopeButton("Plugin State", binding: $engine.snapshotRecallScope.pluginStates)
-                scopeButton("Global Byp", binding: $engine.snapshotRecallScope.globalBypass)
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Recall Scope")
-            DeskDivider()
-            if engine.snapshots.isEmpty {
-                Text("No snapshots").foregroundStyle(Desk.secondary)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(Array(engine.snapshots.enumerated()), id: \.element.id) { index, snapshot in
-                            row(snapshot, index: index)
-                        }
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .font(.system(size: 11, weight: .medium).monospacedDigit())
-        .foregroundStyle(Desk.text)
-        .padding(12)
-        .frame(width: 380, height: 420)
-        .background(Desk.surface)
-        .onChange(of: engine.showMode) { _, locked in
-            if locked {
-                renamedID = nil
-                focusedRename = nil
-            }
-        }
-    }
-
-    private func scopeButton(_ label: String, binding: Binding<Bool>) -> some View {
-        Button(label) { binding.wrappedValue.toggle() }
-            .buttonStyle(DeskButton(signal: binding.wrappedValue ? Desk.blue : nil))
-            .accessibilityValue(binding.wrappedValue ? "On" : "Off")
-            .help("Recall Scope: \(label)")
-    }
-
-    private func row(_ snapshot: GlobalSnapshot, index: Int) -> some View {
-        let active = engine.activeSnapshotID == snapshot.id
-        return HStack(spacing: 3) {
-            Text("\(index + 1)")
-                .font(Desk.number.monospacedDigit())
-                .foregroundStyle(active ? Desk.blue : Desk.secondary)
-                .frame(width: 24)
-            if !engine.showMode && renamedID == snapshot.id {
-                TextField("Snapshot name", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focusedRename, equals: snapshot.id)
-                    .onAppear { focusedRename = snapshot.id }
-                    .onSubmit { finishRename(snapshot.id) }
-                    .onExitCommand { renamedID = nil }
-                action("✓", help: "Save snapshot name") { finishRename(snapshot.id) }
-            } else {
-                Button {
-                    engine.recallSnapshot(snapshot.id)
-                } label: {
-                    Text(snapshot.name)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(active ? Desk.blue : Desk.text)
-                .accessibilityLabel("Recall \(snapshot.name)")
-                .help(snapshot.notes.isEmpty ? snapshot.name : "\(snapshot.name)\n\(snapshot.notes)")
-                if !engine.showMode {
-                    action("Name", help: "Rename snapshot") {
-                        draft = snapshot.name
-                        renamedID = snapshot.id
-                    }
-                }
-            }
-            if !engine.showMode {
-                action("Upd", help: "Update from current rack") { engine.updateSnapshot(snapshot.id) }
-                action("↑", help: "Move snapshot up") { engine.moveSnapshot(snapshot.id, delta: -1) }
-                    .disabled(index == 0)
-                action("↓", help: "Move snapshot down") { engine.moveSnapshot(snapshot.id, delta: 1) }
-                    .disabled(index == engine.snapshots.count - 1)
-                action("Dup", help: "Duplicate snapshot") { engine.duplicateSnapshot(snapshot.id) }
-                action("×", help: "Delete snapshot") {
-                    if renamedID == snapshot.id { renamedID = nil }
-                    engine.deleteSnapshot(snapshot.id)
-                }
-            }
-        }
-        .padding(3)
-        .background(active ? Desk.blue.opacity(0.10) : Desk.canvas)
-        .overlay {
-            Rectangle().strokeBorder(active ? Desk.blue : Desk.border, lineWidth: Desk.hairline)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func action(_ label: String, help: String, perform: @escaping () -> Void) -> some View {
-        Button(label, action: perform)
-            .buttonStyle(DeskButton())
-            .fixedSize()
-            .accessibilityLabel(help)
-            .help(help)
-    }
-
-    private func finishRename(_ id: UUID) {
-        engine.renameSnapshot(id, name: draft)
-        renamedID = nil
     }
 }

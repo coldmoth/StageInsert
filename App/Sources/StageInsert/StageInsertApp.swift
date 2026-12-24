@@ -13,9 +13,14 @@ struct StageInsertApp: App {
                 .frame(minWidth: 960, minHeight: 620)
                 .preferredColorScheme(.dark)
         }
-        .defaultSize(width: 1120, height: 680)
+        .defaultSize(width: 1240, height: 740)
         .commands { RackCommands(focus: focus, engine: delegate.engine) }
         .windowResizability(.contentMinSize)
+
+        Settings {
+            SettingsView(engine: delegate.engine)
+                .preferredColorScheme(.dark)
+        }
     }
 }
 
@@ -30,7 +35,7 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
-        engine.start()
+        engine.start(openingSession: pendingOpenURL != nil)
         if let url = pendingOpenURL {
             pendingOpenURL = nil
             engine.openSession(from: url, confirmDirty: false)
@@ -138,7 +143,16 @@ private struct RackView: View {
             DispatchQueue.main.async { focus.update() }
         }
         .onChange(of: prefs.previews) { _, enabled in
-            if enabled { engine.captureOpenPreviews() }
+            if enabled {
+                engine.previews.recheckScreenCapturePermission()
+                engine.captureOpenPreviews()
+            }
+        }
+        .onChange(of: prefs.enhanced) { _, enabled in
+            guard enabled else { return }
+            engine.previews.resetGPURecommendation()
+            if !CGPreflightScreenCaptureAccess() { engine.previews.requestScreenCapturePermission() }
+            engine.captureOpenPreviews()
         }
         .engineAlert(engine, when: !isModalSheetPresented)
     }
@@ -168,25 +182,33 @@ private struct RackView: View {
     private var rackContent: some View {
         VStack(spacing: 0) {
             TopBarView(engine: engine)
-            GeometryReader { proxy in
-                ScrollViewReader { reader in
-                    Group {
-                        if prefs.layout == .strips {
-                            strips(viewport: proxy.size)
-                                .onChange(of: prefs.stripWidth) { _, _ in
-                                    if let anchor { reader.scrollTo(anchor, anchor: .leading) }
-                                }
-                        } else {
-                            rows(viewport: proxy.size)
+            HStack(spacing: 0) {
+                GeometryReader { proxy in
+                    ScrollViewReader { reader in
+                        Group {
+                            if prefs.layout == .strips {
+                                strips(viewport: proxy.size)
+                                    .onChange(of: prefs.stripWidth) { _, _ in
+                                        if let anchor { reader.scrollTo(anchor, anchor: .leading) }
+                                    }
+                            } else {
+                                rows(viewport: proxy.size)
+                            }
                         }
-                    }
-                    .onChange(of: engine.chains.map(\.id)) { old, ids in
-                        if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
-                            DispatchQueue.main.async { reader.scrollTo(id) }
+                        .onChange(of: engine.chains.map(\.id)) { old, ids in
+                            if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
+                                DispatchQueue.main.async { reader.scrollTo(id) }
+                            }
                         }
                     }
                 }
+                if prefs.showCueSidebar {
+                    Rectangle().fill(Desk.border).frame(width: Desk.hairline)
+                    SnapshotSidebarView(engine: engine, onClose: { prefs.showCueSidebar = false })
+                        .frame(width: 264)
+                }
             }
+            StatusBarView(engine: engine)
         }
     }
 

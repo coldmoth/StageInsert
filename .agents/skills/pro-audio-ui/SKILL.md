@@ -37,7 +37,7 @@ StageInsert is a live sound engineering tool. Every pixel must earn its place on
 ## Typography and density
 - Use SF Pro medium labels at 11–13 pt, uppercase control labels at 10 pt, and semibold 15 pt List names. Keep inline rename height fixed, truncate long names and expose full names in tooltips.
 - Use monospaced digits for every numeric value. List peak and level values use 12 pt. Use 24×24 pt minimum for channel switches and 28 pt hit height for level sliders.
-- Keep the 48 pt toolbar usable at 960 pt. Below 1180 pt move width and previews into View, scan into utilities, and keep global bypass pinned right.
+- Keep the 48 pt toolbar calm and usable at 960 pt (compact below 1040 pt, narrow below 940 pt); keep `Strips`/`List`, `WIDTH`/`HEIGHT`, rack telemetry, autosave status, and `Cues` toggle in the 26 pt bottom status bar, and `Previews`/GPU settings in `Settings -> Interface` and `View` menu. Keep global bypass pinned right.
 - Strips range from 168 to 384 pt, default 252. Compact ends at 207, Standard at 287, Wide at 351, XL at 384. Preserve the leading channel when zooming. Change density immediately.
 - List rows are 84 pt or 116 pt with previews. Keep Channel (176), Input (184), Inserts (464 minimum), Output (184), Controls (150) aligned. Below 1206 pt scroll only the inserts horizontally. Center both 18 pt meters at y=24 and both level controls at y=59. Keep eight equal slots with 3 pt gaps and a 44 pt add row.
 

@@ -51,23 +51,22 @@
 **Goal:** Transform scattered controls into a clean, calm, pro-grade macOS interface.
 *(Read `.agents/skills/pro-audio-ui/SKILL.md` first.)*
 
-- [ ] **Native macOS `Settings` window (`⌘,`):** Add a SwiftUI `Settings` scene (`StageInsertApp.swift`) with 5 clean tabs:
-  - *Audio & Engine:* default device behavior, auto-reconnect, Multicore DSP (`Audio Workgroups`), default mono/stereo for new chains.
-  - *Plugins:* AU/VST3 format toggles, custom VST3 search paths, Blacklist management, plugin load timeout.
-  - *Interface:* default layout, Plugin Previews & opt-in GPU Capture (with Screen Recording status), Single Plugin Window Mode, confirm-on-delete toggle.
-  - *Safety & Backup:* autosave interval, Show Mode confirmation behavior.
-  - *Updates:* automatic check toggle, manual Check Now (wired in Stage R5).
-- [ ] **Declutter `TopBarView` + add slim bottom Status Bar (26pt):**
-  - Move `Previews` button / GPU capture warning out of TopBar into `Settings -> Interface` and `View` menu.
-  - Move `Strips/List` switcher and strip-width / row-height slider into a slim bottom Status Bar (alongside channel/plugin count & autosave status); fix label to `HEIGHT` in List mode and add accessibility/keyboard support to `ProFlatSlider`.
-  - Remove fixed `176pt` reserved width on `pluginTools` when idle; bump default window size to `>= 1220×720` so first launch opens in full layout rather than compact mode.
-- [ ] **Safe Snapshots UI (`SnapshotsManager.swift`):**
-  - Separate **Live Recall mode** (clean clickable cue rows, Prev/Next, visible Notes) from **Edit mode** (`Edit` toggle / context menu for Rename, Update, Reorder, Duplicate, Delete + confirmation dialogs on Update & Delete + editable Notes field).
-  - Add optional docked **Cue Sidebar** toggle so FOH engineers can keep Snapshots visible during a show.
-- [ ] **Plugin window ergonomics (`PluginWindowManager.swift`):**
-  - Remember last window origin per slot/instance ID; cascade newly opened panels instead of stacking on `panel.center()`.
-  - Add `Close All Plugin Windows (⌥⌘W)` and opt-in **Single Plugin Window Mode**.
-- [ ] **Sticky `IOMatrixView` labels:** Keep left channel-name column pinned during horizontal scrolling + add subtle row/column hover crosshair highlight (`IOMatrixView.swift:97`).
+- [x] **Native macOS `Settings` window (`⌘,`):** Add a SwiftUI `Settings` scene (`StageInsertApp.swift`) with 4 working tabs (strictly `App/`-only, no placeholder tabs; `Updates` tab deferred to Stage R5; custom VST3 paths / runtime AUv3 timeout deferred to a future Engine ABI pass):
+  - *Audio & Engine:* startup device behavior (`System Default` vs `Remember Last Used`), Multicore DSP (`Audio Workgroups`), default mono/stereo for new chains, live engine readout.
+  - *Plugins:* AU/VST3 format toggles, Scanner Watchdog timeout profile, Blacklist inspection (`plugin_blacklist.txt`), `Clear Blacklist` & `Reveal File`.
+  - *Interface:* default layout, Plugin Previews & opt-in GPU Capture (with Screen Recording status), Single Plugin Window Mode (respecting Pinned windows), confirm-on-delete toggle.
+  - *Safety & Backup:* autosave interval (`Off`, `15s`–`5m`, clearing stale recovery when switched Off), Show Mode quit & unlock confirmation toggles.
+- [x] **Declutter `TopBarView` + add slim bottom Status Bar (26pt):**
+  - Move `Previews` button / GPU capture warning out of TopBar into `Settings -> Interface` and `View` menu (with subtle permission indicator in Status Bar when enabled and missing).
+  - Move `Strips/List` switcher and strip-width / row-height slider into a slim bottom Status Bar (alongside channel/bus/plugin count, autosave status & `Cues` sidebar toggle); fix label to `HEIGHT` in List mode and add accessibility/keyboard support to `ProFlatSlider`.
+  - Remove fixed `176pt` reserved width on `pluginTools` when idle; adjust compact/narrow breakpoints (`1040`/`940`); bump default window size to `1240×740`.
+- [x] **Safe Snapshots UI (`SnapshotsManager.swift`, `SnapshotSidebarView.swift`):**
+  - Separate **Live Recall mode** (clean clickable cue rows, Prev/Next, visible Notes) from **Edit mode** (`Edit` toggle / context menu for Rename, Update, Reorder, Duplicate, Delete + `NSAlert` confirmation dialogs on Update & Delete + editable Notes field + `onDisappear`/Show Mode draft safety).
+  - Add optional right-docked **Cue Sidebar** (`264 pt`, `⌥⌘K`, persisted in `UserDefaults`) so FOH engineers can keep Snapshots visible during a show.
+- [x] **Plugin window ergonomics (`PluginWindowManager.swift`):**
+  - Remember last window origin per `instanceID` (clamped to screen `visibleFrame`); cascade newly opened panels instead of stacking on `panel.center()`.
+  - Add `Close All Plugin Windows (⌥⌘W)` and opt-in **Single Plugin Window Mode** (closing unpinned windows while keeping pinned windows open).
+- [x] **Sticky `IOMatrixView` labels:** Keep left channel-name column pinned during horizontal scrolling and top headers pinned during vertical scrolling + subtle row/column hover crosshair highlight (`IOMatrixView.swift`).
 
 **Verify:** `./scripts/build.sh` + live visual check at `960×620`, `1280×800`, and `1512×982`.
 

@@ -3,6 +3,9 @@ import AppKit
 extension EngineController {
     func toggleShowMode() {
         guard showMode || loadingSlots.isEmpty else { return }
+        if showMode && AppPreferences.confirmShowModeUnlock {
+            guard confirmShowModeUnlock(), showMode else { return }
+        }
         showMode.toggle()
         if showMode {
             picking = nil
@@ -24,6 +27,7 @@ extension EngineController {
 
 @MainActor
 func confirmShowModeQuit() -> Bool {
+    guard AppPreferences.confirmShowModeQuit else { return true }
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.messageText = "Show Mode is Active"
@@ -32,5 +36,16 @@ func confirmShowModeQuit() -> Bool {
     let quit = alert.addButton(withTitle: "Quit")
     quit.hasDestructiveAction = true
     quit.keyEquivalent = ""
+    return alert.runModal() == .alertSecondButtonReturn
+}
+
+@MainActor
+func confirmShowModeUnlock() -> Bool {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "Unlock Show Mode?"
+    alert.informativeText = "Device, routing and plugin changes will be available."
+    alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+    alert.addButton(withTitle: "Unlock").keyEquivalent = ""
     return alert.runModal() == .alertSecondButtonReturn
 }

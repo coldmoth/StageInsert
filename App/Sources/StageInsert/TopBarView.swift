@@ -7,47 +7,20 @@ enum RackLayout: String, CaseIterable {
 
 struct TopBarView: View {
     @ObservedObject var engine: EngineController
-    @ObservedObject private var previews: PluginPreviewStore
-    private var prefs = RackPreferences()
     @State private var showDevice = false
     @State private var showLinkSettings = false
     @State private var linkTab = 0
     @State private var scanningHovered = false
     @State private var pluginsHovered = false
 
-    init(engine: EngineController) {
-        self.engine = engine
-        previews = engine.previews
-    }
-
     var body: some View {
         GeometryReader { proxy in
-            toolbar(compact: proxy.size.width < 1180, narrow: proxy.size.width < 1080)
+            toolbar(compact: proxy.size.width < 1040, narrow: proxy.size.width < 940)
         }
         .frame(height: 48)
         .onChange(of: engine.showMode) { _, locked in
             if locked { showDevice = false }
         }
-        .onChange(of: prefs.previews) { _, enabled in
-            // The rack already captures open editors when previews are enabled.
-            if enabled { previews.recheckScreenCapturePermission() }
-        }
-        .onChange(of: prefs.enhanced) { _, enhanced in
-            guard enhanced else { return }
-            previews.resetGPURecommendation()
-            if !CGPreflightScreenCaptureAccess() { previews.requestScreenCapturePermission() }
-            engine.captureOpenPreviews()
-        }
-    }
-
-    private var previewHelp: String {
-        if prefs.previews && previews.screenCapturePermissionMissing {
-            return "GPU and OpenGL plugin previews need macOS Screen Recording permission. Right-click for permission settings."
-        }
-        if previews.gpuCaptureRecommended && !prefs.enhanced {
-            return "Toggle static plugin slot previews. Right-click for GPU snapshots."
-        }
-        return "Toggle static plugin slot previews"
     }
 
     private func toolbar(compact: Bool, narrow: Bool) -> some View {
@@ -91,52 +64,13 @@ struct TopBarView: View {
                 .help("Output safety clamp / NaN guard triggered \(clamps) block(s) — click to clear")
             }
             Spacer(minLength: 4)
-            if !narrow {
-                layoutPicker
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                    .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.control))
-            }
-            if compact {
-                Menu("View") {
-                    if narrow { layoutPicker }
-                    WidthCommands(shortcuts: false)
-                    Toggle("Show Plugin Previews", isOn: prefs.$previews)
-                    PreviewCommands(engine: engine)
-                    Divider()
-                    Button("Reset All Peaks") { engine.resetAllPeaks() }
-                }.fixedSize()
-            } else {
-                let list = prefs.layout == .list
-                HStack(spacing: 5) {
-                    Text("WIDTH")
-                        .font(Desk.label)
-                        .foregroundStyle(Desk.secondary)
-                    ProFlatSlider(value: list ? prefs.$listHeight : prefs.$width,
-                                  range: list ? 84...184 : 168...384,
-                                  step: list ? 4 : 2, defaultValue: list ? 116 : 252)
-                        .frame(width: 96, height: 22)
-                        .help(list ? "Channel row height — double-click or Option-click to reset" :
-                                     "Channel strip width — double-click or Option-click to reset")
-                }
-                Button("Previews") { prefs.previews.toggle() }
-                    .buttonStyle(DeskButton(signal: prefs.previews
-                                           ? (previews.screenCapturePermissionMissing ? Desk.amber : Desk.blue)
-                                           : nil))
-                    .fixedSize()
-                    .contextMenu {
-                        PreviewCommands(engine: engine)
-                    }
-                    .help(previewHelp)
-            }
             Button("I/O") { engine.showingIOMatrix = true }
                 .buttonStyle(DeskButton())
                 .fixedSize()
                 .accessibilityLabel("I/O Matrix")
                 .help("Open I/O Routing Matrix (⌘M)")
             pluginTools(compact: compact)
-                .frame(width: compact && !engine.scanning ? nil : (narrow ? 112 : compact ? 136 : 176),
+                .frame(width: engine.scanning ? (compact ? 112 : 176) : nil,
                        alignment: .leading)
             linkControl
             PFLTopBarControl(engine: engine)
@@ -220,12 +154,6 @@ struct TopBarView: View {
         .help(String(format: "DSP Load: current %.1f%% · 2s Peak: %.1f%% — click to reset peak", current, peak))
     }
 
-    private var layoutPicker: some View {
-        Picker("Layout", selection: prefs.$layout) {
-            ForEach(RackLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }
-    }
-
     private var linkControl: some View {
         let selectedCount = engine.selectedChainIDs.count
         let active = engine.linkGroups.filter(\.isActive)
@@ -265,7 +193,7 @@ struct TopBarView: View {
                 Button { engine.openPluginManager() } label: {
                     PluginToolLabel(signal: Desk.blue, hovered: scanningHovered) {
                         HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
+                            ProgressView().controlSize(.mini).accessibilityLabel("Scanning plugins")
                             Text(compact ? progress : "Scanning \(progress)")
                                 .font(Desk.number.monospacedDigit())
                                 .lineLimit(1)
@@ -327,66 +255,6 @@ private struct PluginToolLabel<Content: View>: View {
                 }
             }
             .contentShape(Rectangle())
-    }
-}
-
-struct ProFlatSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let step: Double
-    let defaultValue: Double
-    @State private var hovered = false
-    @State private var dragging = false
-
-    private var normalized: Double {
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return 0 }
-        return min(1, max(0, (value - range.lowerBound) / span))
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let width = max(1, proxy.size.width)
-            let thumbW: CGFloat = 8
-            let trackW = max(1, width - thumbW)
-            let thumbX = CGFloat(normalized) * trackW
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Desk.bay)
-                    .frame(height: 4)
-
-                Capsule()
-                    .fill(dragging || hovered ? Desk.blue : Desk.blue.opacity(0.65))
-                    .frame(width: thumbX + thumbW / 2, height: 4)
-
-                RoundedRectangle(cornerRadius: Desk.Radius.control)
-                    .fill(dragging ? Desk.blue : hovered ? Desk.text : Desk.secondary)
-                    .frame(width: thumbW, height: 14)
-                    .offset(x: thumbX)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        if NSEvent.modifierFlags.intersection([.option, .command]).isEmpty == false {
-                            value = defaultValue
-                            return
-                        }
-                        dragging = true
-                        let frac = min(1, max(0, (gesture.location.x - thumbW / 2) / trackW))
-                        let raw = range.lowerBound + Double(frac) * (range.upperBound - range.lowerBound)
-                        let snapped = step > 0 ? (raw / step).rounded() * step : raw
-                        value = min(range.upperBound, max(range.lowerBound, snapped))
-                    }
-                    .onEnded { _ in dragging = false }
-            )
-            .simultaneousGesture(
-                TapGesture(count: 2).onEnded { value = defaultValue }
-            )
-            .onHover { hovered = $0 }
-        }
     }
 }
 

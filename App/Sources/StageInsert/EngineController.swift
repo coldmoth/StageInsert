@@ -195,7 +195,12 @@ final class EngineController: ObservableObject {
             if !isDirty { autosave.clear() }
         }
     }
+    @Published private(set) var lastAutosaveDate: Date?
+    @Published private(set) var autosaveIntervalSeconds = AppPreferences.autosaveIntervalSeconds
     let autosave = AutosaveManager()
+
+    func setLastAutosaveDate(_ date: Date?) { lastAutosaveDate = date }
+    func setAutosaveIntervalSeconds(_ seconds: Int) { autosaveIntervalSeconds = seconds }
     let dirtyTracker = PluginDirtyTracker()
     @Published var recentSessionURLs: [URL] = []
     var isLoadingSession = false {
@@ -249,7 +254,7 @@ final class EngineController: ObservableObject {
         return Double(samples) * 1_000 / audio.sample_rate
     }
 
-    func start() {
+    func start(openingSession: Bool = false) {
         guard handle == nil else { return }
         autosave.start(engine: self)
         guard let engine = si_engine_create() else {
@@ -267,7 +272,12 @@ final class EngineController: ObservableObject {
         refreshPlugins()
         blacklistedCount = max(0, si_engine_get_blacklist_count(engine))
         refreshDevices()
-        if !si_engine_start_default_device(engine) {
+        var restoredDevice = false
+        if !openingSession, AppPreferences.startupDeviceBehavior == .rememberLastDevice,
+           let saved = AppPreferences.lastDevice {
+            restoredDevice = si_engine_select_device(engine, saved.input, saved.output, saved.rate, saved.buffer)
+        }
+        if !restoredDevice && !si_engine_start_default_device(engine) {
             error = "Could not start the default audio device."
         }
         poll()
@@ -386,8 +396,13 @@ final class EngineController: ObservableObject {
         }
         poll()
         for chain in chains { refreshSlots(chain) }
-        if selected { markDirty() }
-        else { error = "Could not apply the requested device settings." }
+        if selected {
+            AppPreferences.rememberDevice(input: inputDevice, output: outputDevice,
+                                          rate: audio.sample_rate, buffer: audio.buffer_size)
+            markDirty()
+        } else {
+            error = "Could not apply the requested device settings."
+        }
         return selected
     }
 
@@ -434,7 +449,7 @@ final class EngineController: ObservableObject {
     }
 
     @discardableResult
-    func addChain(named name: String? = nil, stereo: Bool = false,
+    func addChain(named name: String? = nil, stereo: Bool? = nil,
                   routing: (input: Int32, output: Int32)? = nil, persistentID: UUID = UUID()) -> Chain? {
         guard !showMode else { return nil }
         guard let handle else { return nil }
@@ -447,11 +462,12 @@ final class EngineController: ObservableObject {
             while names.contains("Insert \(number)") { number += 1 }
             title = "Insert \(number)"
         }
-        let (input, output) = routing ?? freeRouting(stereo: stereo)
-        let id = si_engine_add_chain(handle, title, stereo, input, output)
+        let isStereo = stereo ?? AppPreferences.defaultNewChainStereo
+        let (input, output) = routing ?? freeRouting(stereo: isStereo)
+        let id = si_engine_add_chain(handle, title, isStereo, input, output)
         guard id > 0 else { error = "Could not add the chain."; return nil }
         let chain = Chain(id: id, name: title, persistentID: persistentID)
-        chain.stereo = stereo
+        chain.stereo = isStereo
         chain.input = input
         chain.output = output
         append(chain)
@@ -1058,20 +1074,31 @@ final class EngineController: ObservableObject {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    @discardableResult
+    func clearPluginBlacklist() -> Bool {
+        guard !showMode, !scanning, let handle else { return false }
+        guard si_engine_clear_plugin_blacklist(handle) else { return false }
+        blacklistedCount = max(0, si_engine_get_blacklist_count(handle))
+        return true
+    }
+
     func scan(rescanAll: Bool = false) {
         guard !showMode else { return }
         guard let handle, !scanning else { return }
+        let includeAU = AppPreferences.scanIncludeAU
+        let includeVST3 = AppPreferences.scanIncludeVST3
+        guard includeAU || includeVST3 else {
+            finishScan(error: "Enable AudioUnit (AU) or VST3 in Settings before scanning.")
+            return
+        }
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/StageInsertScanner")
         guard FileManager.default.isExecutableFile(atPath: helper.path) else {
             finishScan(error: "The StageInsertScanner helper is missing or not executable.")
             return
         }
-        if rescanAll {
-            guard si_engine_clear_plugin_blacklist(handle) else {
-                finishScan(error: "Could not clear the plugin blacklist.")
-                return
-            }
-            blacklistedCount = max(0, si_engine_get_blacklist_count(handle))
+        if rescanAll && !clearPluginBlacklist() {
+            finishScan(error: "Could not clear the plugin blacklist.")
+            return
         }
 
         let directory = FileManager.default.temporaryDirectory
@@ -1080,7 +1107,7 @@ final class EngineController: ObservableObject {
         let manifest = directory.appendingPathComponent("manifest.txt")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            let count = si_engine_write_scan_manifest(handle, true, true, rescanAll, manifest.path)
+            let count = si_engine_write_scan_manifest(handle, includeAU, includeVST3, rescanAll, manifest.path)
             guard count >= 0 else {
                 finishScan(error: "Could not create the plugin scan manifest.")
                 return
@@ -1203,14 +1230,15 @@ final class EngineController: ObservableObject {
     }
 
     private func scanWatchdogTimeout(for index: Int) -> TimeInterval {
-        guard scanCandidates.indices.contains(index) else { return 25 }
+        let timeouts = AppPreferences.scanTimeoutProfile.timeouts
+        guard scanCandidates.indices.contains(index) else { return timeouts.au }
         let candidate = scanCandidates[index]
-        guard candidate.format == "VST3" else { return 25 }
+        guard candidate.format == "VST3" else { return timeouts.au }
         if candidate.identifier.localizedCaseInsensitiveContains("waveshell")
             || candidate.identifier.localizedCaseInsensitiveContains("shell") {
-            return 180
+            return max(180, timeouts.vst3)
         }
-        return 45
+        return timeouts.vst3
     }
 
     private func armScanWatchdog(for process: Process) {

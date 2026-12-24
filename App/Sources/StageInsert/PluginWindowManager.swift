@@ -34,6 +34,11 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
 
     private unowned let engine: EngineController
     private var editors: [UInt64: Editor] = [:]
+    private var lastOrigins: [UInt64: CGPoint] = [:]
+    private var cascadeStep = 0
+
+    var hasOpenWindows: Bool { !editors.isEmpty }
+
     private weak var rackWindow: NSWindow?
     private var modalSheetPresented = false
     private let barHeight: CGFloat = 32
@@ -100,6 +105,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         if let editor = editors[id] {
             guard editor.state != .closing, !editor.pendingClose else { return false }
             engine.dirtyTracker.recordEditorOpened(instanceID: id, slotAddress: address, engine: engine)
+            closeOtherUnpinnedEditorsIfNeeded(keeping: editor)
             if hideForModal { hideForSheet(id, editor) } else { show(editor) }
             return true
         }
@@ -143,10 +149,10 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         editors[id] = editor
         guard synchronize(id) else { editors[id] = nil; si_engine_close_editor_by_instance(handle, id); return false }
         engine.dirtyTracker.recordEditorOpened(instanceID: id, slotAddress: address, engine: engine)
-        reconcile()
+        position(panel, for: id)
         panel.delegate = self
-        panel.center()
-        fit(editor, width, height, centerOnly: true)
+        closeOtherUnpinnedEditorsIfNeeded(keeping: editor)
+        reconcile()
         if hideForModal {
             hideForSheet(id, editor)
         } else {
@@ -154,6 +160,16 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             scheduleInitialCapture(for: id)
         }
         return true
+    }
+
+    private func closeOtherUnpinnedEditorsIfNeeded(keeping editor: Editor) {
+        guard UserDefaults.standard.bool(forKey: "StageInsert.singlePluginWindowMode") else { return }
+        let otherEditors = editors.values.filter { $0 !== editor && !$0.pinned && $0.state != .closing }
+        guard !otherEditors.isEmpty else { return }
+        for other in otherEditors {
+            other.panel.close()
+        }
+        reconcile()
     }
 
     func captureVisibleEditors() {
@@ -218,10 +234,10 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         panel.standardWindowButton(.zoomButton)?.isHidden = true
     }
 
-    private func fit(_ editor: Editor, _ width: Int32, _ height: Int32, centerOnly: Bool = false) {
+    private func fit(_ editor: Editor, _ width: Int32, _ height: Int32) {
         let panel = editor.panel
         let old = panel.frame
-        let size = centerOnly ? old.size : panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize(width, height))).size
+        let size = panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize(width, height))).size
         var x = old.minX
         var top = old.maxY
         if let screen = panel.screen?.visibleFrame {
@@ -231,6 +247,37 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
         if frame != old { panel.setFrame(frame, display: true) }
         panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private func position(_ panel: NSPanel, for id: UInt64) {
+        let activeScreen = NSApp.keyWindow?.screen ?? rackWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        guard let activeScreen else { return }
+        let size = panel.frame.size
+        let visibleFrame: CGRect
+        let origin: CGPoint
+        if let saved = lastOrigins[id] {
+            let savedFrame = CGRect(origin: saved, size: size)
+            let savedScreen = NSScreen.screens.first { $0.frame.contains(saved) }
+                ?? NSScreen.screens.first { $0.visibleFrame.intersects(savedFrame) }
+            visibleFrame = (savedScreen ?? activeScreen).visibleFrame
+            origin = saved
+        } else {
+            visibleFrame = activeScreen.visibleFrame
+            let stride: CGFloat = 28
+            let inset: CGFloat = 24
+            let available = min(visibleFrame.width - size.width, visibleFrame.height - size.height)
+            let lastStep = Int(max(0, available - inset) / stride)
+            if cascadeStep > lastStep { cascadeStep = 0 }
+            let displacement = inset + CGFloat(cascadeStep) * stride
+            origin = CGPoint(x: visibleFrame.minX + displacement, y: visibleFrame.maxY - size.height - displacement)
+            cascadeStep += 1
+        }
+        let maxX = max(visibleFrame.minX, visibleFrame.maxX - size.width)
+        let topAlignedY = visibleFrame.maxY - size.height
+        // Oversized editors keep their top bar visible without changing plugin geometry.
+        let minY = min(visibleFrame.minY, topAlignedY)
+        panel.setFrameOrigin(CGPoint(x: min(maxX, max(visibleFrame.minX, origin.x)),
+                                     y: min(topAlignedY, max(minY, origin.y))))
     }
 
     func reconcile() {
@@ -266,9 +313,24 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
 
     func close(_ address: SlotAddress) { editors.values.first { $0.address == address }?.panel.close() }
     func close(chain: Int32) { editors.values.filter { $0.address.chain == chain }.forEach { $0.panel.close() } }
+    func closeAllInteractive() {
+        for editor in Array(editors.values) where editor.state != .closing && !editor.pendingClose {
+            if windowShouldClose(editor.panel) { editor.panel.close() }
+        }
+    }
+
     func closeAll() {
         if let handle = engine.handle { si_engine_set_editor_bounds_callback(handle, nil, nil) }
-        Array(editors.values).forEach { $0.panel.close() }
+        for editor in Array(editors.values) where editor.state != .closing { editor.panel.close() }
+        lastOrigins.removeAll()
+        cascadeStep = 0
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSWindow,
+              let (id, editor) = editors.first(where: { $0.value.panel === panel }),
+              editor.state != .closing else { return }
+        lastOrigins[id] = panel.frame.origin
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -304,8 +366,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let panel = notification.object as? NSWindow,
               let (id, editor) = editors.first(where: { $0.value.panel === panel }), editor.state != .closing else { return }
+        lastOrigins[id] = panel.frame.origin
         editor.state = .closing
-        panel.parent?.removeChildWindow(panel)
         editor.closeFailsafe?.cancel()
         editor.closeFailsafe = nil
         if let handle = engine.handle {
@@ -313,6 +375,8 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             if !editor.pendingClose, editor.isCapturable { engine.previews.capture(id, host: editor.host) }
             si_engine_close_editor_by_instance(handle, id)
         }
+        panel.parent?.removeChildWindow(panel)
+        editor.hiddenForSheet = false
         editors[id] = nil
         reconcile()
     }

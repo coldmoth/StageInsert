@@ -11,6 +11,7 @@ final class AutosaveManager {
     nonisolated private static let log = Logger(subsystem: "org.stageinsert.StageInsert", category: "Recovery")
     private let writer = DispatchQueue(label: "org.stageinsert.recovery")
     private let directory: URL
+    var recoveryFolderURL: URL { directory }
     private var sentinel: URL { directory.appendingPathComponent("running.lock") }
     private var session: URL { directory.appendingPathComponent("autosave.stageinsert") }
     private var metadata: URL { directory.appendingPathComponent("autosave.meta.json") }
@@ -19,6 +20,7 @@ final class AutosaveManager {
     private var debounce: Timer?
     private var autosaveRevision: UInt64 = 0
     private var savedRevision: UInt64?
+    private var recoveryGeneration: UInt64 = 0
     private var writing = false
     private var restoring = false
     private var hadUncleanExit = false
@@ -31,7 +33,7 @@ final class AutosaveManager {
     }
 
     func start(engine: EngineController) {
-        guard timer == nil else { return }
+        guard self.engine == nil else { return }
         self.engine = engine
         let files = FileManager.default
         hadUncleanExit = files.fileExists(atPath: sentinel.path)
@@ -41,7 +43,22 @@ final class AutosaveManager {
         } catch {
             Self.log.error("Could not start recovery: \(error.localizedDescription)")
         }
-        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+        reloadPreferences(clearIfDisabled: false)
+    }
+
+    func reloadPreferences(clearIfDisabled: Bool = true) {
+        timer?.invalidate()
+        timer = nil
+        debounce?.invalidate()
+        debounce = nil
+        let interval = AppPreferences.autosaveIntervalSeconds
+        engine?.setAutosaveIntervalSeconds(interval)
+        guard engine != nil else { return }
+        guard interval > 0 else {
+            if clearIfDisabled { clear() }
+            return
+        }
+        let timer = Timer(timeInterval: TimeInterval(interval), repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.autosaveIfNeeded(periodic: true) }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -51,11 +68,7 @@ final class AutosaveManager {
     func markDirty() {
         autosaveRevision &+= 1
         debounce?.invalidate()
-        let timer = Timer(timeInterval: 3, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.autosaveIfNeeded() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        debounce = timer
+        debounce = nil
     }
 
     func clear() {
@@ -64,6 +77,8 @@ final class AutosaveManager {
         debounce = nil
         autosaveRevision &+= 1
         savedRevision = nil
+        recoveryGeneration &+= 1
+        if engine?.lastAutosaveDate != nil { engine?.setLastAutosaveDate(nil) }
         let (session, metadata) = (session, metadata)
         writer.sync {
             Self.remove(session)
@@ -72,10 +87,11 @@ final class AutosaveManager {
     }
 
     func shutdown() {
-        guard timer != nil else { return }
+        guard engine != nil else { return }
         timer?.invalidate()
         timer = nil
         clear()
+        engine = nil
         Self.remove(sentinel)
     }
 
@@ -118,7 +134,8 @@ final class AutosaveManager {
     }
 
     private func autosaveIfNeeded(periodic: Bool = false) {
-        guard let engine, !engine.showMode, !engine.isLoadingSession, engine.loadingSlots.isEmpty, !writing else {
+        guard let engine, engine.autosaveIntervalSeconds > 0,
+              !engine.showMode, !engine.isLoadingSession, engine.loadingSlots.isEmpty, !writing else {
             return
         }
         let captureOpenEditors = periodic && !engine.openEditors.isEmpty
@@ -129,6 +146,7 @@ final class AutosaveManager {
         }
         guard engine.isDirty, captureOpenEditors || savedRevision != autosaveRevision else { return }
         let revision = autosaveRevision
+        let generation = recoveryGeneration
         // Capture engine-owned plugin state on the main actor. Encode and write on the serial queue.
         let (snapshot, failedSlots) = engine.buildSessionSnapshot()
         guard failedSlots.isEmpty else {
@@ -152,7 +170,9 @@ final class AutosaveManager {
             DispatchQueue.main.async { [weak self, saved] in
                 guard let self else { return }
                 self.writing = false
-                if saved && revision == self.autosaveRevision { self.savedRevision = revision }
+                guard saved, generation == self.recoveryGeneration else { return }
+                self.engine?.setLastAutosaveDate(info.savedAt)
+                if revision == self.autosaveRevision { self.savedRevision = revision }
             }
         }
     }
