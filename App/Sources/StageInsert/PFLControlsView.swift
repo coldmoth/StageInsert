@@ -7,6 +7,7 @@ extension EngineController {
 
     @discardableResult
     func configurePFLBus(outputChannel: Int32, trimDB: Float) -> Bool {
+        guard !showMode || isLoadingSession || outputChannel == pflOutputChannel else { return false }
         guard let handle, trimDB.isFinite else { return false }
         let trim = min(12, max(-48, trimDB))
         guard si_engine_set_pfl_bus(handle, outputChannel, trim) else { return false }
@@ -158,7 +159,11 @@ private struct PFLSettingsPopover: View {
                     Text("Out \(Int(engine.pflOutputChannel) + 1) (Unavailable)").tag(engine.pflOutputChannel)
                 }
             }
+            .disabled(engine.showMode)
             .fixedSize(horizontal: false, vertical: true)
+            if engine.showMode {
+                Text("Output routing locked in Show Mode").foregroundStyle(Desk.amber)
+            }
             HStack(spacing: 8) {
                 Text("Trim")
                 ProFlatSlider(value: Binding(

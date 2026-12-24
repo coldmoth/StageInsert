@@ -99,6 +99,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             || engine.showingPluginManager || engine.showingIOMatrix
         if let editor = editors[id] {
             guard editor.state != .closing, !editor.pendingClose else { return false }
+            engine.dirtyTracker.recordEditorOpened(instanceID: id, slotAddress: address, engine: engine)
             if hideForModal { hideForSheet(id, editor) } else { show(editor) }
             return true
         }
@@ -141,6 +142,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         let editor = Editor(address, panel, host, bar)
         editors[id] = editor
         guard synchronize(id) else { editors[id] = nil; si_engine_close_editor_by_instance(handle, id); return false }
+        engine.dirtyTracker.recordEditorOpened(instanceID: id, slotAddress: address, engine: engine)
         reconcile()
         panel.delegate = self
         panel.center()
@@ -272,7 +274,9 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         guard let panel = notification.object as? NSWindow,
               let (id, editor) = editors.first(where: { $0.value.panel === panel }),
-              editor.state == .idle, !editor.pendingClose, editor.isCapturable else { return }
+              editor.state != .closing else { return }
+        engine.dirtyTracker.checkInstance(id, in: engine)
+        guard editor.state == .idle, !editor.pendingClose, editor.isCapturable else { return }
         engine.previews.capture(id, host: editor.host)
     }
 
@@ -305,6 +309,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         editor.closeFailsafe?.cancel()
         editor.closeFailsafe = nil
         if let handle = engine.handle {
+            engine.dirtyTracker.checkInstance(id, in: engine)
             if !editor.pendingClose, editor.isCapturable { engine.previews.capture(id, host: editor.host) }
             si_engine_close_editor_by_instance(handle, id)
         }

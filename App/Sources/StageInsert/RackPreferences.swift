@@ -146,12 +146,12 @@ struct RackCommands: Commands {
             Divider()
             Button("Link / Unlink Selected Channels") { engine.quickLinkSelection() }
                 .keyboardShortcut("l", modifiers: .command)
-                .disabled(!focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
+                .disabled(engine.showMode || !focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
         }
         CommandMenu("Snapshots") {
             Button("Capture Snapshot") { engine.captureSnapshot() }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
-                .disabled(engine.handle == nil || !focus.acceptsCommands)
+                .disabled(engine.showMode || engine.handle == nil || !focus.acceptsCommands)
             Button("Previous Snapshot") { engine.recallAdjacentSnapshot(delta: -1) }
                 .keyboardShortcut("[", modifiers: [.command, .option])
                 .disabled(!engine.canRecallAdjacentSnapshot(delta: -1) || !focus.acceptsCommands)

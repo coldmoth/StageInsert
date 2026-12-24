@@ -34,6 +34,7 @@ struct ChannelLinkButton: View {
             .contentShape(RoundedRectangle(cornerRadius: 4))
         }
         .buttonStyle(.plain)
+        .disabled(engine.showMode)
         .onHover { hovered = $0 }
         .accessibilityLabel(linkGroup.map { "Link group \($0.label)" } ?? "Channel Link")
         .help(linkGroup.map { "Linked to \($0.label)" } ?? "Channel Link")
@@ -43,6 +44,7 @@ struct ChannelLinkButton: View {
                     Button("Link Selected to \(group.label)") {
                         engine.setLinkGroup(group.index, members: engine.selectedChainIDs)
                     }
+                    .disabled(engine.showMode)
                 } else if linkGroup?.index == group.index {
                     Button("Linked to \(group.label)", systemImage: "checkmark") {}
                         .disabled(true)
@@ -51,6 +53,7 @@ struct ChannelLinkButton: View {
                         let members = engine.linkGroups[group.index].memberIDs
                         engine.setLinkGroup(group.index, members: members.union([chain.id]))
                     }
+                    .disabled(engine.showMode)
                 }
             }
             if let group = linkGroup {
@@ -61,7 +64,9 @@ struct ChannelLinkButton: View {
                         engine.setLinkGroup(current.index, members: current.memberIDs.subtracting([chain.id]))
                     }
                 }
+                .disabled(engine.showMode)
                 Button("Clear Group \(group.label)") { engine.setLinkGroup(group.index, members: []) }
+                    .disabled(engine.showMode)
             }
             Divider()
             Button("Link Settings…", action: openSettings)
@@ -87,6 +92,11 @@ struct LinkSettingsPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if engine.showMode {
+                Text("Show Mode — Read Only")
+                    .font(Desk.label)
+                    .foregroundStyle(Desk.amber)
+            }
             HStack(spacing: 4) {
                 ForEach(engine.linkGroups) { candidate in
                     Button {
@@ -113,14 +123,14 @@ struct LinkSettingsPopover: View {
                 Button("Link Selected (\(selectedCount))") {
                     engine.setLinkGroup(selectedTab, members: engine.selectedChainIDs)
                 }
-                .disabled(selectedCount < 2)
+                .disabled(engine.showMode || selectedCount < 2)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 Spacer(minLength: 0)
                 Button("Select") { engine.selectLinkGroup(selectedTab) }
                     .disabled(!group.hasMembers)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                 Button("Clear") { engine.setLinkGroup(selectedTab, members: []) }
-                    .disabled(!group.hasMembers)
+                    .disabled(engine.showMode || !group.hasMembers)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(DeskButton())
@@ -136,6 +146,7 @@ struct LinkSettingsPopover: View {
                 scopeToggle("Inserts", \.inserts)
                 scopeToggle("Plugin Params", \.pluginParams)
             }
+            .disabled(engine.showMode)
             .controlSize(.small)
             .font(.system(size: 11))
             .tint(group.color)

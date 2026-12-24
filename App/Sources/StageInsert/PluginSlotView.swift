@@ -40,6 +40,7 @@ struct PluginSlotView: View {
 
     var body: some View {
         let loadingName = engine.loadingSlots[address]
+        let missing = slot == nil && loadingName == nil ? chain.missingSlots[index] : nil
         let frame = image
         GeometryReader { proxy in
             ZStack {
@@ -48,27 +49,40 @@ struct PluginSlotView: View {
                 } else {
                     if let slot {
                         content(slot, frame, proxy.size.width)
+                    } else if let missing {
+                        missingContent(missing)
                     } else if !engine.showMode {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(Desk.muted)
                     }
-                    if slot != nil || !engine.showMode {
+                    if slot != nil || missing != nil || !engine.showMode {
                         PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list,
                                               previewImage: frame, cue: $cue)
                             .frame(width: proxy.size.width, height: proxy.size.height)
-                            .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
-                            .help(slotTooltip(slot))
+                            .accessibilityLabel(missing.map { "\($0.pluginName), missing" } ?? slot?.name ?? "Add plugin to slot \(index + 1)")
+                            .help(missing.map { "\($0.pluginName) is unavailable. Its saved plugin state is preserved when you save the session." } ?? slotTooltip(slot))
                     }
                     if let slot { controls(slot, hasPreview: frame != nil) }
+                    if missing != nil, hovered, !engine.showMode {
+                        DeskRemoveButton(size: 22, title: "Remove missing plugin") {
+                            engine.clearMissingSlot(chain, index: index)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: list ? .topTrailing : .trailing)
+                    }
                     if let cue, !engine.showMode { feedback(cue).allowsHitTesting(false) }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(open || hovered ? Desk.active : slot != nil || loadingName != nil ? Desk.control : Desk.bay)
+            .background(missing != nil ? Desk.bay : open || hovered ? Desk.active : slot != nil || loadingName != nil ? Desk.control : Desk.bay)
             .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.slot))
             .overlay {
-                if loadingName != nil || open || hovered || slot != nil {
+                if missing != nil {
+                    RoundedRectangle(cornerRadius: Desk.Radius.slot)
+                        .strokeBorder(Desk.amber.opacity(0.55), lineWidth: 1)
+                        .allowsHitTesting(false)
+                } else if loadingName != nil || open || hovered || slot != nil {
                     RoundedRectangle(cornerRadius: Desk.Radius.slot)
                         .strokeBorder(loadingName != nil || open ? Desk.blue : hovered ? Desk.secondary.opacity(0.6) : Desk.border,
                                       lineWidth: Desk.hairline)
@@ -86,6 +100,24 @@ struct PluginSlotView: View {
             if locked { cue = nil }
         }
         .onHover { hovered = $0 }
+    }
+
+    private func missingContent(_ missing: SessionSlot) -> some View {
+        let layout = list ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 5))
+        return layout {
+            Text(missing.pluginName)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Desk.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: list ? .center : .leading)
+            Text("MISSING")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(Desk.amber)
+                .fixedSize()
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, list || engine.showMode ? 5 : 22)
+        .allowsHitTesting(false)
     }
 
     private func loadingIndicator(_ name: String) -> some View {

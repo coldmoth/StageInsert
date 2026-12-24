@@ -31,7 +31,7 @@ struct ChainInsertsHeader: View {
     @Binding var isDropTarget: Bool
     var showsBypass = true
 
-    private var occupiedCount: Int { chain.slots.compactMap { $0 }.count }
+    private var occupiedCount: Int { chain.slots.compactMap { $0 }.count + chain.missingSlots.count }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -121,7 +121,7 @@ struct ChainInsertsDropOverlay: NSViewRepresentable {
                   payload.graphRevision == owner.engine.graphRevision,
                   payload.sourceChainID != owner.chain.id,
                   let source = owner.engine.chains.first(where: { $0.id == payload.sourceChainID }),
-                  source.slots.contains(where: { $0 != nil })
+                  source.slots.contains(where: { $0 != nil }) || !source.missingSlots.isEmpty
             else { return nil }
             return source
         }
@@ -148,7 +148,7 @@ struct ChainInsertsDropOverlay: NSViewRepresentable {
             let target = owner.chain
             let engine = owner.engine
             let revision = engine.graphRevision
-            let existingCount = target.slots.compactMap { $0 }.count
+            let existingCount = target.slots.compactMap { $0 }.count + target.missingSlots.count
             if existingCount == 0 {
                 return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
             }
@@ -184,7 +184,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
         required init?(coder: NSCoder) { nil }
 
         override func resetCursorRects() {
-            if owner.chain.slots.contains(where: { $0 != nil }) {
+            if owner.chain.slots.contains(where: { $0 != nil }) || !owner.chain.missingSlots.isEmpty {
                 addCursorRect(bounds, cursor: .openHand)
             }
         }
@@ -199,7 +199,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
 
         override func mouseDragged(with event: NSEvent) {
             guard !owner.engine.showMode, let start = startEvent else { return }
-            let count = owner.chain.slots.compactMap { $0 }.count
+            let count = owner.chain.slots.compactMap { $0 }.count + owner.chain.missingSlots.count
             guard count > 0 else { return }
             let p = start.locationInWindow, q = event.locationInWindow
             guard hypot(p.x - q.x, p.y - q.y) >= 4 else { return }
@@ -253,7 +253,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
                   payload.graphRevision == owner.engine.graphRevision,
                   payload.sourceChainID != owner.chain.id,
                   let source = owner.engine.chains.first(where: { $0.id == payload.sourceChainID }),
-                  source.slots.contains(where: { $0 != nil })
+                  source.slots.contains(where: { $0 != nil }) || !source.missingSlots.isEmpty
             else { return nil }
             return source
         }
@@ -280,7 +280,7 @@ private struct ChainInsertsDragSurface: NSViewRepresentable {
             let target = owner.chain
             let engine = owner.engine
             let revision = engine.graphRevision
-            let existingCount = target.slots.compactMap { $0 }.count
+            let existingCount = target.slots.compactMap { $0 }.count + target.missingSlots.count
             if existingCount == 0 {
                 return engine.copyChainSlots(from: source, to: target, replaceExisting: false)
             }
@@ -302,7 +302,7 @@ struct ChainActionsMenu: View {
     @State private var hovered = false
 
     var body: some View {
-        let hasPlugins = chain.slots.contains { $0 != nil }
+        let hasPlugins = chain.slots.contains { $0 != nil } || !chain.missingSlots.isEmpty
         Menu {
             Button("Rename…") { renameRequest += 1 }
             Divider()
@@ -346,7 +346,7 @@ struct ChannelDeleteButton: View {
 @MainActor
 func deleteChannel(_ chain: Chain, engine: EngineController) {
     guard !engine.showMode else { return }
-    if chain.slots.allSatisfy({ $0 == nil }) ||
+    if (chain.slots.allSatisfy({ $0 == nil }) && chain.missingSlots.isEmpty) ||
         confirmReplacement("Delete channel \"\(chain.name)\" and its plugins?", action: "Delete") {
         engine.remove(chain)
     }
@@ -357,7 +357,7 @@ func deleteSelectedChannels(engine: EngineController) {
     guard !engine.showMode else { return }
     let targets = engine.selectedChainsOrdered
     guard let first = targets.first else { return }
-    if targets.contains(where: { $0.slots.contains { $0 != nil } }) {
+    if targets.contains(where: { $0.slots.contains { $0 != nil } || !$0.missingSlots.isEmpty }) {
         let revision = engine.graphRevision
         let message = targets.count == 1
             ? "Delete channel \"\(first.name)\" and its plugins?"

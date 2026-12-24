@@ -62,6 +62,7 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if engine.showMode && !confirmShowModeQuit() { return .terminateCancel }
+        engine.refreshPluginDirtyState()
         guard engine.isDirty else { return .terminateNow }
         let ok = SessionStore.confirmDiscardIfNeeded(sessionName: engine.sessionTitle) {
             self.engine.saveSession()

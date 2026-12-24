@@ -76,6 +76,7 @@ struct Slot {
 @MainActor
 final class Chain: ObservableObject, Identifiable {
     let id: Int32
+    let persistentID: UUID
     let isBus: Bool
     @Published var outputBusID: Int32
     @Published var name: String
@@ -89,6 +90,7 @@ final class Chain: ObservableObject, Identifiable {
     @Published var muted = false
     @Published var pfl = false
     @Published var slots = Array<Slot?>(repeating: nil, count: Int(SI_MAX_SLOTS_PER_CHAIN))
+    @Published var missingSlots: [Int: SessionSlot] = [:]
     @Published var latencySamples: Int32 = 0
     @Published var latencyMS: Float = 0
     @Published var colorIndex = 0
@@ -99,8 +101,9 @@ final class Chain: ObservableObject, Identifiable {
     let inputMeter = MeterState()
     let outputMeter = MeterState()
 
-    init(id: Int32, name: String, isBus: Bool = false, outputBusID: Int32 = 0) {
+    init(id: Int32, name: String, isBus: Bool = false, outputBusID: Int32 = 0, persistentID: UUID = UUID()) {
         self.id = id
+        self.persistentID = persistentID
         self.name = name
         self.isBus = isBus
         self.outputBusID = outputBusID
@@ -166,6 +169,7 @@ final class EngineController: ObservableObject {
     @Published var snapshots: [GlobalSnapshot] = []
     @Published var activeSnapshotID: UUID?
     @Published var snapshotRecallScope = SnapshotRecallScope()
+    @Published var snapshotRecallWarning: String?
     @Published private(set) var scanning = false
     @Published private(set) var scanCompleted = 0
     @Published private(set) var scanTotal = 0
@@ -192,8 +196,13 @@ final class EngineController: ObservableObject {
         }
     }
     let autosave = AutosaveManager()
+    let dirtyTracker = PluginDirtyTracker()
     @Published var recentSessionURLs: [URL] = []
-    var isLoadingSession = false
+    var isLoadingSession = false {
+        didSet {
+            if isLoadingSession { snapshotRecallWarning = nil }
+        }
+    }
     var savedSessionUI = SessionUI.current
 
     var sessionTitle: String {
@@ -204,6 +213,10 @@ final class EngineController: ObservableObject {
         guard !isLoadingSession else { return }
         if !isDirty { isDirty = true }
         autosave.markDirty()
+    }
+
+    func refreshPluginDirtyState() {
+        dirtyTracker.refresh(in: self)
     }
 
     @Published var error: String?
@@ -422,7 +435,7 @@ final class EngineController: ObservableObject {
 
     @discardableResult
     func addChain(named name: String? = nil, stereo: Bool = false,
-                  routing: (input: Int32, output: Int32)? = nil) -> Chain? {
+                  routing: (input: Int32, output: Int32)? = nil, persistentID: UUID = UUID()) -> Chain? {
         guard !showMode else { return nil }
         guard let handle else { return nil }
         let title: String
@@ -437,12 +450,29 @@ final class EngineController: ObservableObject {
         let (input, output) = routing ?? freeRouting(stereo: stereo)
         let id = si_engine_add_chain(handle, title, stereo, input, output)
         guard id > 0 else { error = "Could not add the chain."; return nil }
-        let chain = Chain(id: id, name: title)
+        let chain = Chain(id: id, name: title, persistentID: persistentID)
         chain.stereo = stereo
         chain.input = input
         chain.output = output
         append(chain)
         return chain
+    }
+
+    @discardableResult
+    func addBus(name: String? = nil, stereo: Bool = true, output: Int32? = nil, persistentID: UUID) -> Chain? {
+        guard !showMode, let handle else { return nil }
+        let title = name ?? "Bus \(busChains.count + 1)"
+        let channel = output ?? 0
+        let id = si_engine_add_bus(handle, title, stereo, channel)
+        guard id > 0 else {
+            error = "Could not add the bus."
+            return nil
+        }
+        let bus = Chain(id: id, name: title, isBus: true, persistentID: persistentID)
+        bus.stereo = stereo
+        bus.output = channel
+        append(bus)
+        return bus
     }
 
     func append(_ chain: Chain) {
@@ -528,6 +558,7 @@ final class EngineController: ObservableObject {
         chain.bypassed = source.bypassed
         chain.muted = true
         refreshSlots(chain)
+        chain.missingSlots = source.missingSlots.filter { chain.slots[$0.key] == nil }
         copyPreviews(source, chain)
         append(chain)
         return chain
@@ -687,6 +718,7 @@ final class EngineController: ObservableObject {
             return false
         }
         guard si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
+        reorderMissingSlots(in: chain, from: Int(from.index), to: Int(to.index))
         refreshSlots(chain)
         let synced = syncLinkedSlotOrder(from: from, to: to, chain: chain, reorder: true)
         windows.reconcile()
@@ -737,12 +769,17 @@ final class EngineController: ObservableObject {
         guard !showMode else { return false }
         guard let handle, from !== to,
               !loadingSlots.keys.contains(where: { $0.chain == from.id || $0.chain == to.id }) else { return false }
+        guard replaceExisting || to.missingSlots.isEmpty else {
+            error = "Target channel contains missing plugin placeholders."
+            return false
+        }
         var message = [CChar](repeating: 0, count: 512)
         if replaceExisting { windows.close(chain: to.id) }
         guard si_engine_copy_chain_slots(handle, from.id, to.id, replaceExisting, &message, 512) == 0
         else { error = String(cString: message); return false }
         to.slots.compactMap { $0?.instanceID }.forEach(previews.invalidate)
         refreshSlots(to)
+        to.missingSlots = from.missingSlots.filter { to.slots[$0.key] == nil }
         copyPreviews(from, to)
         markDirty()
         return true
@@ -758,7 +795,17 @@ final class EngineController: ObservableObject {
                         bypassed: info.bypassed, deactivated: info.deactivated, instanceID: si_engine_get_slot_instance_id(handle, chain.id, Int32(index)),
                         latencySamples: info.latency_samples, latencyMs: info.latency_ms, hasEditor: info.has_editor)
         }
+        if !chain.missingSlots.isEmpty {
+            let missing = chain.missingSlots.filter { chain.slots[$0.key] == nil }
+            if missing.count != chain.missingSlots.count { chain.missingSlots = missing }
+        }
         if previous != chain.slots.map({ $0?.instanceID }) { graphRevision &+= 1 }
+    }
+
+    func clearMissingSlot(_ chain: Chain, index: Int) {
+        guard !showMode, chain.missingSlots[index] != nil else { return }
+        chain.missingSlots.removeValue(forKey: index)
+        markDirty()
     }
 
     func load(_ plugin: Plugin, into address: SlotAddress) -> Bool {
@@ -838,8 +885,9 @@ final class EngineController: ObservableObject {
             for peer in linkedPeers(of: chain, when: \.inserts) {
                 guard peer.slots.indices.contains(slotIndex) else { continue }
                 let peerSlot = peer.slots[slotIndex]
-                // Never overwrite an unrelated occupied plugin on a linked peer without confirmation.
-                let canPropagate = peerSlot == nil || (box.oldPluginIdentifier != nil && peerSlot?.pluginIdentifier == box.oldPluginIdentifier)
+                // Preserve missing placeholders and unrelated plugins on linked peers.
+                let canPropagate = peer.missingSlots[slotIndex] == nil
+                    && (peerSlot == nil || (box.oldPluginIdentifier != nil && peerSlot?.pluginIdentifier == box.oldPluginIdentifier))
                 if canPropagate {
                     loadAsync(plugin, into: SlotAddress(chain: peer.id, index: box.address.index),
                               openEditor: false, propagateLink: false)
@@ -879,6 +927,7 @@ final class EngineController: ObservableObject {
             error = "Could not move the plugin."
             return false
         }
+        swapMissingSlots(from: source, fromIndex: Int(from.index), to: destination, toIndex: Int(to.index))
         refreshSlots(source)
         let synced: Bool
         if source === destination {
@@ -898,6 +947,10 @@ final class EngineController: ObservableObject {
         let index = Int(address.index)
         guard let handle, loadingSlots[address] == nil, chain.slots.indices.contains(index) else { return }
         let removed = chain.slots[index]
+        if removed == nil, chain.missingSlots[index] != nil {
+            clearMissingSlot(chain, index: index)
+            return
+        }
         windows.close(address)
         if si_engine_unload_plugin(handle, address.chain, address.index) {
             if let removed { previews.invalidate(removed.instanceID) }
@@ -919,6 +972,10 @@ final class EngineController: ObservableObject {
         for index in chain.slots.indices where chain.slots[index] != nil {
             if let old = chain.slots[index] { previews.invalidate(old.instanceID) }
             if si_engine_unload_plugin(handle, chain.id, Int32(index)) { markDirty() }
+        }
+        if !chain.missingSlots.isEmpty {
+            chain.missingSlots.removeAll()
+            markDirty()
         }
         refreshSlots(chain)
     }

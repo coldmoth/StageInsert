@@ -41,6 +41,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
         private var engine: EngineController { owner.engine }
         private var chain: Chain { owner.chain }
         private var slot: Slot? { chain.slots[owner.index] }
+        private var isMissing: Bool { slot == nil && chain.missingSlots[owner.index] != nil }
         private var address: SlotAddress { SlotAddress(chain: chain.id, index: Int32(owner.index)) }
         override var isFlipped: Bool { true }
 
@@ -66,10 +67,11 @@ struct PluginDragCoordinator: NSViewRepresentable {
                 start = nil
                 return
             }
-            guard let start, let slot else { return }
+            guard let start else { return }
             let p = start.locationInWindow, q = event.locationInWindow
             guard hypot(p.x - q.x, p.y - q.y) >= 4 else { return }
             self.start = nil
+            guard let slot, slot.instanceID != 0 else { return }
             let payload = SlotDrag(sessionUUID: engine.sessionUUID, slotInstanceID: slot.instanceID,
                                    sourceChainID: chain.id, sourceIndex: address.index, graphRevision: engine.graphRevision)
             let item = NSPasteboardItem()
@@ -148,8 +150,9 @@ struct PluginDragCoordinator: NSViewRepresentable {
                   drag.sessionUUID == engine.sessionUUID, drag.graphRevision == engine.graphRevision,
                   source.address == drag.address, drag.address != address,
                   let original = source.slot, original.instanceID == drag.slotInstanceID else { return nil }
+            let occupied = slot != nil || isMissing
             if NSEvent.modifierFlags.contains(.option) {
-                return (drag, slot == nil ? .copy : .replace, original.name)
+                return (drag, occupied ? .replace : .copy, original.name)
             }
             if drag.sourceChainID == chain.id {
                 let p = convert(sender.draggingLocation, from: nil)
@@ -160,7 +163,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
                     return (drag, .insert(after: offset > extent / 2), original.name)
                 }
             }
-            return (drag, slot == nil ? .move : .swap, original.name)
+            return (drag, occupied ? .swap : .move, original.name)
         }
 
         override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
@@ -233,6 +236,9 @@ struct PluginDragCoordinator: NSViewRepresentable {
                     menu.addItem(.separator())
                     _ = add("Remove", #selector(removeSlot))
                 }
+            } else if isMissing {
+                add("Replace Plugin…", #selector(addPlugin)).isEnabled = !engine.showMode
+                add("Remove Missing Plugin", #selector(removeMissingSlot)).isEnabled = !engine.showMode
             } else if !engine.showMode {
                 _ = add("Add Plugin…", #selector(addPlugin))
             } else {
@@ -241,6 +247,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
             return menu
         }
         @objc private func addPlugin() { if !engine.showMode { engine.picking = address } }
+        @objc private func removeMissingSlot() { engine.clearMissingSlot(chain, index: owner.index) }
         @objc private func toggleEditor() { engine.toggleEditor(address, chain: chain) }
         @objc private func removeSlot() { engine.unload(address, chain: chain) }
         @objc private func bypass() {
@@ -254,8 +261,8 @@ struct PluginDragCoordinator: NSViewRepresentable {
             let count = chain.slots.count
             for offset in 1..<count {
                 let index = (owner.index + offset) % count
-                if chain.slots[index] == nil {
-                    let target = SlotAddress(chain: chain.id, index: Int32(index))
+                let target = SlotAddress(chain: chain.id, index: Int32(index))
+                if chain.slots[index] == nil && chain.missingSlots[index] == nil && engine.loadingSlots[target] == nil {
                     copyWithConfirmation(from: address, to: target, name: slot.name, revision: engine.graphRevision)
                     return
                 }

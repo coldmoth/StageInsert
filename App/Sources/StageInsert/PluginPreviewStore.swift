@@ -22,7 +22,7 @@ final class PluginPreviewStore: ObservableObject {
     private var enhanced: Bool { UserDefaults.standard.bool(forKey: "rack.allowScreenCapturePreviews") }
 
     func recheckScreenCapturePermission() {
-        if !CGPreflightScreenCaptureAccess() { screenCapturePermissionMissing = true }
+        screenCapturePermissionMissing = !CGPreflightScreenCaptureAccess()
     }
 
     @MainActor

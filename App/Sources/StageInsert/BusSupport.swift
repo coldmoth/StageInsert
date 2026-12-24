@@ -26,7 +26,7 @@ extension EngineController {
     }
 
     @discardableResult
-    func setOutputBus(_ chain: Chain, busID: Int32) -> Bool {
+    func setOutputBus(_ chain: Chain, busID: Int32, markSessionDirty: Bool = true) -> Bool {
         guard !showMode, let handle, !chain.isBus else { return false }
         guard chain.outputBusID != busID else { return true }
         guard si_engine_set_chain_output_bus(handle, chain.id, busID) else {
@@ -34,7 +34,7 @@ extension EngineController {
             return false
         }
         chain.outputBusID = busID
-        markDirty()
+        if markSessionDirty { markDirty() }
         return true
     }
 
@@ -58,14 +58,37 @@ extension EngineController {
             error = "Auto 1:1 requires \(required) hardware inputs and outputs."
             return
         }
-        var channel: Int32 = 0
-        for chain in insertChains {
-            if chain.input != channel || chain.output != channel {
-                guard applyRouting(chain, stereo: chain.stereo, input: channel, output: channel) else { return }
-                markDirty()
-            }
-            guard setOutputBus(chain, busID: 0) else { return }
-            channel += chain.stereo ? 2 : 1
+        let previous = insertChains.map {
+            (chain: $0, stereo: $0.stereo, input: $0.input, output: $0.output, busID: $0.outputBusID)
         }
+        var channel: Int32 = 0
+        var changed = false
+        for (index, saved) in previous.enumerated() {
+            let chain = saved.chain
+            let needsRouting = saved.input != channel || saved.output != channel
+            let routed = !needsRouting || applyRouting(chain, stereo: saved.stereo, input: channel, output: channel)
+            guard routed, setOutputBus(chain, busID: 0, markSessionDirty: false) else {
+                var rollbackFailures: [String] = []
+                for original in previous.prefix(index + 1).reversed() {
+                    let touched = original.chain
+                    let busRestored = setOutputBus(touched, busID: original.busID, markSessionDirty: false)
+                    let needsRestore = touched.stereo != original.stereo
+                        || touched.input != original.input || touched.output != original.output
+                    let routingRestored = !needsRestore || applyRouting(touched, stereo: original.stereo,
+                                                                       input: original.input, output: original.output)
+                    if !busRestored || !routingRestored { rollbackFailures.append(touched.name) }
+                }
+                var message = "Could not apply Auto 1:1 routing on \(chain.name)."
+                if !rollbackFailures.isEmpty {
+                    markDirty()
+                    message += " Could not restore routing on \(rollbackFailures.joined(separator: ", "))."
+                }
+                error = message
+                return
+            }
+            if needsRouting || saved.busID != 0 { changed = true }
+            channel += saved.stereo ? 2 : 1
+        }
+        if changed { markDirty() }
     }
 }

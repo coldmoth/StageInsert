@@ -73,6 +73,7 @@ struct SessionChain: Codable {
     let isBus: Bool?
     let outputBusIndex: Int?
     let pfl: Bool?
+    var persistentID: UUID? = nil
 }
 
 struct SessionSlot: Codable {
@@ -104,6 +105,12 @@ struct SessionSlot: Codable {
         deactivated = try container.decodeIfPresent(Bool.self, forKey: .deactivated) ?? false
         stateBase64 = try container.decodeIfPresent(String.self, forKey: .stateBase64)
     }
+}
+
+enum SlotStateReadError: Error {
+    case engineUnavailable
+    case readFailed
+    case invalidSize(Int32)
 }
 
 enum SessionError: LocalizedError {
@@ -236,7 +243,7 @@ extension EngineController {
         addChain(named: "Insert 2")
     }
 
-    func buildSessionSnapshot() -> StageInsertSession {
+    func buildSessionSnapshot() -> (session: StageInsertSession, failedSlots: [String]) {
         let appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let audioSnapshot = SessionAudio(
             inputDevice: inputDevice,
@@ -244,10 +251,14 @@ extension EngineController {
             sampleRate: audio.sample_rate,
             bufferSize: audio.buffer_size
         )
+        var failedSlots: [String] = []
         let sessionChains = chains.map { chain in
             let slots: [SessionSlot] = chain.slots.enumerated().compactMap { index, slot in
-                guard let slot else { return nil }
-                let stateData = readSlotState(chainId: chain.id, slotIndex: Int32(index))
+                guard let slot else { return chain.missingSlots[index] }
+                guard case let .success(stateData) = readSlotStateResult(chainId: chain.id, slotIndex: Int32(index)) else {
+                    failedSlots.append("\(chain.name) [Slot \(index + 1)] (\(slot.name))")
+                    return nil
+                }
                 return SessionSlot(
                     index: Int32(index),
                     pluginIdentifier: slot.pluginIdentifier,
@@ -255,7 +266,7 @@ extension EngineController {
                     format: slot.format,
                     bypassed: slot.bypassed,
                     deactivated: slot.deactivated,
-                    stateBase64: stateData?.isEmpty == false ? stateData?.base64EncodedString() : nil
+                    stateBase64: stateData.isEmpty ? nil : stateData.base64EncodedString()
                 )
             }
             return SessionChain(
@@ -272,10 +283,11 @@ extension EngineController {
                 slots: slots,
                 isBus: chain.isBus ? true : nil,
                 outputBusIndex: chains.firstIndex { $0.isBus && $0.id == chain.outputBusID },
-                pfl: chain.pfl ? true : nil
+                pfl: chain.pfl ? true : nil,
+                persistentID: chain.persistentID
             )
         }
-        return StageInsertSession(
+        let session = StageInsertSession(
             schemaVersion: SessionStore.currentSchemaVersion,
             appVersion: appVersion,
             globalBypass: bypassed,
@@ -293,10 +305,12 @@ extension EngineController {
             snapshots: snapshots,
             activeSnapshotID: activeSnapshotID
         )
+        return (session, failedSlots)
     }
 
     func newSession(confirmDirty: Bool = true) {
         guard handle != nil else { return }
+        refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
                 return
@@ -313,6 +327,7 @@ extension EngineController {
         addDefaultSessionChains()
         sessionURL = nil
         isDirty = false
+        dirtyTracker.resetBaseline(for: self)
         savedSessionUI = .current
     }
 
@@ -337,11 +352,16 @@ extension EngineController {
 
     @discardableResult
     private func saveSession(to url: URL) -> Bool {
-        let snapshot = buildSessionSnapshot()
+        let (snapshot, failedSlots) = buildSessionSnapshot()
+        guard failedSlots.isEmpty else {
+            self.error = "Could not save session: failed to read plugin state for \(failedSlots.joined(separator: ", "))."
+            return false
+        }
         do {
             try SessionStore.write(snapshot, to: url)
             sessionURL = url
             isDirty = false
+            dirtyTracker.resetBaseline(for: self)
             savedSessionUI = snapshot.ui ?? .current
             recentSessionURLs = SessionStore.recordRecent(url)
             return true
@@ -352,6 +372,7 @@ extension EngineController {
     }
 
     func openSessionPanel() {
+        refreshPluginDirtyState()
         if isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
                 return
@@ -363,6 +384,7 @@ extension EngineController {
 
     func openSession(from url: URL, confirmDirty: Bool = true) {
         guard let handle else { return }
+        refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
                 return
@@ -433,18 +455,17 @@ extension EngineController {
             let isBus = savedChain.isBus == true
             let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (isBus ? "Bus" : "Insert") : savedChain.name
+            let persistentID = savedChain.persistentID ?? UUID()
             let restored = isBus
-                ? addBus(name: title, stereo: savedChain.stereo, output: safeOutput)
-                : addChain(named: title, stereo: savedChain.stereo, routing: (safeInput, safeOutput))
+                ? addBus(name: title, stereo: savedChain.stereo, output: safeOutput, persistentID: persistentID)
+                : addChain(named: title, stereo: savedChain.stereo, routing: (safeInput, safeOutput), persistentID: persistentID)
             guard let chain = restored else {
                 warnings.append("Could not recreate channel \"\(title)\".")
                 continue
             }
             let chainId = chain.id
-            let clampedColor = Desk.channelColors.indices.contains(savedChain.colorIndex)
-                ? savedChain.colorIndex
-                : (abs(savedChain.colorIndex) % Desk.channelColors.count)
-            chain.colorIndex = clampedColor
+            let count = Desk.channelColors.count
+            chain.colorIndex = ((savedChain.colorIndex % count) + count) % count
 
             let safeTrim = savedChain.trim.isFinite ? min(12, max(-24, savedChain.trim)) : 0
             let safeMix = savedChain.mix.isFinite ? min(1, max(0, savedChain.mix)) : 1
@@ -466,6 +487,7 @@ extension EngineController {
                 let loadStatus = si_engine_load_plugin(handle, chainId, savedSlot.index,
                                                        savedSlot.pluginIdentifier, &errBuf, Int32(errBuf.count))
                 guard loadStatus == 0 else {
+                    chain.missingSlots[Int(savedSlot.index)] = savedSlot
                     warnings.append("\(title) [Slot \(savedSlot.index + 1)]: missing or failed plugin \"\(savedSlot.pluginName)\".")
                     continue
                 }
@@ -527,6 +549,7 @@ extension EngineController {
         nextColorIndex = max(chains.count, (chains.map(\.colorIndex).max() ?? -1) + 1)
         sessionURL = url
         isDirty = false
+        dirtyTracker.resetBaseline(for: self)
         recentSessionURLs = SessionStore.recordRecent(url)
 
         if !warnings.isEmpty {
@@ -554,26 +577,37 @@ extension EngineController {
     }
 
     func readSlotState(chainId: Int32, slotIndex: Int32) -> Data? {
-        guard let handle else { return nil }
-        var requiredSize: Int32 = 0
-        _ = si_engine_get_slot_state(handle, chainId, slotIndex, nil, 0, &requiredSize)
-        if requiredSize == 0 { return Data() }
-        guard requiredSize > 0 else { return nil }
+        try? readSlotStateResult(chainId: chainId, slotIndex: slotIndex).get()
+    }
+
+    func readSlotStateResult(chainId: Int32, slotIndex: Int32) -> Result<Data, SlotStateReadError> {
+        guard let handle else { return .failure(.engineUnavailable) }
+        let maxStateSize: Int32 = 64 * 1024 * 1024
+        var requiredSize: Int32 = -1
+        var probe: UInt8 = 0
+        // A non-null buffer with zero capacity succeeds only for valid empty state.
+        let empty = si_engine_get_slot_state(handle, chainId, slotIndex, &probe, 0, &requiredSize)
+        if empty {
+            return requiredSize == 0 ? .success(Data()) : .failure(.invalidSize(requiredSize))
+        }
+        // The ABI returns false with a positive required size when the buffer is too small.
+        guard requiredSize > 0 else { return .failure(.readFailed) }
         for _ in 0..<2 {
+            guard requiredSize <= maxStateSize else { return .failure(.invalidSize(requiredSize)) }
             var buffer = Data(count: Int(requiredSize))
             let bufferSize = Int32(buffer.count)
-            var writtenSize: Int32 = 0
+            var writtenSize: Int32 = -1
             let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
                 let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
                 return si_engine_get_slot_state(handle, chainId, slotIndex, ptr, bufferSize, &writtenSize)
             }
             if ok {
-                let count = max(0, min(buffer.count, Int(writtenSize)))
-                return count == buffer.count ? buffer : buffer.prefix(count)
+                guard writtenSize >= 0, writtenSize <= bufferSize else { return .failure(.invalidSize(writtenSize)) }
+                return .success(writtenSize == bufferSize ? buffer : buffer.prefix(Int(writtenSize)))
             }
-            guard writtenSize > requiredSize else { return nil }
+            guard writtenSize > requiredSize else { return .failure(.readFailed) }
             requiredSize = writtenSize
         }
-        return nil
+        return .failure(.readFailed)
     }
 }

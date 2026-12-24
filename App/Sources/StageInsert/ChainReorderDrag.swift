@@ -351,7 +351,7 @@ private struct ChainDragGhost {
         for index in 0..<count {
             let frame = rect(10, top: 48 + CGFloat(index) * (slotHeight + 4), width: width, height: slotHeight)
             let slot = index < chain.slots.count ? chain.slots[index] : nil
-            drawSlot(slot, in: frame)
+            drawSlot(slot, missing: chain.missingSlots[index], in: frame)
         }
 
         let bay = rect(10, top: size.height - 33, width: width, height: 24)
@@ -374,7 +374,7 @@ private struct ChainDragGhost {
             let frame = rect(start + CGFloat(index) * (width + gap), top: (size.height - 25) / 2,
                              width: width, height: 25)
             let slot = index < chain.slots.count ? chain.slots[index] : nil
-            drawSlot(slot, in: frame)
+            drawSlot(slot, missing: chain.missingSlots[index], in: frame)
         }
     }
 
@@ -404,9 +404,13 @@ private struct ChainDragGhost {
         }
     }
 
-    private func drawSlot(_ slot: Slot?, in frame: CGRect) {
+    private func drawSlot(_ slot: Slot?, missing: SessionSlot?, in frame: CGRect) {
         fill(frame, color: slot == nil ? Desk.bay : Desk.control, radius: Desk.Radius.slot)
         guard let slot else {
+            if let missing {
+                drawText(missing.pluginName, in: frame.insetBy(dx: 5, dy: 0), size: 10, color: Desk.amber)
+                return
+            }
             fill(CGRect(x: frame.minX + 7, y: frame.midY - 1, width: min(24, frame.width - 14), height: 2),
                  color: Desk.border, radius: 1)
             return

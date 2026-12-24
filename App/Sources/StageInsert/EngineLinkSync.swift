@@ -7,9 +7,35 @@ extension EngineController {
         let index = Int(to.index)
         let destinations = from.chain == to.chain ? [chain] + linkedPeers(of: chain, when: \.inserts) : [chain]
         return destinations.compactMap { destination in
-            guard destination.slots.indices.contains(index), let slot = destination.slots[index] else { return nil }
-            return (destination.name, slot.name)
+            guard destination.slots.indices.contains(index) else { return nil }
+            if let slot = destination.slots[index] { return (destination.name, slot.name) }
+            if let missing = destination.missingSlots[index] {
+                return (destination.name, "\(missing.pluginName) (missing)")
+            }
+            return nil
         }
+    }
+
+    func swapMissingSlots(from source: Chain, fromIndex: Int, to destination: Chain, toIndex: Int) {
+        let sourceSlot = source.missingSlots[fromIndex]
+        let destinationSlot = destination.missingSlots[toIndex]
+        if sourceSlot == nil && destinationSlot == nil { return }
+        source.missingSlots[fromIndex] = destinationSlot?.atIndex(fromIndex)
+        destination.missingSlots[toIndex] = sourceSlot?.atIndex(toIndex)
+    }
+
+    func reorderMissingSlots(in chain: Chain, from: Int, to: Int) {
+        guard from != to else { return }
+        let range = min(from, to)...max(from, to)
+        let affected = chain.missingSlots.filter { range.contains($0.key) }
+        guard !affected.isEmpty else { return }
+        var reordered = chain.missingSlots.filter { !range.contains($0.key) }
+        let shift = from < to ? -1 : 1
+        for (index, slot) in affected {
+            let newIndex = index == from ? to : index + shift
+            reordered[newIndex] = slot.atIndex(newIndex)
+        }
+        chain.missingSlots = reordered
     }
 
     func linkedOrderBlockedPeers(from: SlotAddress, to: SlotAddress, chain: Chain, reorder: Bool) -> [String] {
@@ -27,6 +53,26 @@ extension EngineController {
     }
 
     private func applySlotOrder(_ chain: Chain, from: Int32, to: Int32, reorder: Bool) -> SlotOrderResult {
+        let result = applyLiveSlotOrder(chain, from: from, to: to, reorder: reorder)
+        guard from != to, result == .applied || result == .unchanged else { return result }
+        let fromIndex = Int(from)
+        let toIndex = Int(to)
+        if reorder {
+            let range = min(fromIndex, toIndex)...max(fromIndex, toIndex)
+            guard result == .applied || chain.missingSlots.keys.contains(where: range.contains) else {
+                return .unchanged
+            }
+            reorderMissingSlots(in: chain, from: fromIndex, to: toIndex)
+        } else {
+            guard result == .applied || chain.missingSlots[fromIndex] != nil || chain.missingSlots[toIndex] != nil else {
+                return .unchanged
+            }
+            swapMissingSlots(from: chain, fromIndex: fromIndex, to: chain, toIndex: toIndex)
+        }
+        return .applied
+    }
+
+    private func applyLiveSlotOrder(_ chain: Chain, from: Int32, to: Int32, reorder: Bool) -> SlotOrderResult {
         guard let handle, chain.slots.indices.contains(Int(from)), chain.slots.indices.contains(Int(to)) else {
             return .failed
         }
@@ -95,6 +141,7 @@ extension EngineController {
                 }
                 var message = "Could not sync plugin order on \(peer.name)."
                 if !rollbackFailures.isEmpty {
+                    markDirty()
                     message += " Could not restore plugin order on \(rollbackFailures.joined(separator: ", "))."
                 }
                 error = message
@@ -132,5 +179,12 @@ extension EngineController {
         if !failed.isEmpty {
             error = "Could not sync plugin copies on \(failed.joined(separator: ", "))."
         }
+    }
+}
+
+private extension SessionSlot {
+    func atIndex(_ index: Int) -> SessionSlot {
+        SessionSlot(index: Int32(index), pluginIdentifier: pluginIdentifier, pluginName: pluginName,
+                    format: format, bypassed: bypassed, deactivated: deactivated, stateBase64: stateBase64)
     }
 }

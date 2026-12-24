@@ -33,6 +33,7 @@ struct SnapshotSlotState: Codable, Equatable, Identifiable {
 struct SnapshotChainState: Codable, Equatable, Identifiable {
     var id: Int { chainIndex }
     let chainIndex: Int
+    let chainID: UUID?
     let chainName: String
     let isBus: Bool
     let trim: Float
@@ -60,7 +61,8 @@ struct SnapshotRecallScope: Codable, Equatable {
 
 extension EngineController {
     @discardableResult
-    func captureSnapshot(name: String? = nil) -> GlobalSnapshot {
+    func captureSnapshot(name: String? = nil) -> GlobalSnapshot? {
+        guard !showMode else { return nil }
         let title = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let snapshot = snapshotOfCurrentState(id: UUID(),
                                               name: title.isEmpty ? "Snapshot \(snapshots.count + 1)" : title,
@@ -72,6 +74,7 @@ extension EngineController {
     }
 
     func updateSnapshot(_ id: UUID) {
+        guard !showMode else { return }
         guard let index = snapshots.firstIndex(where: { $0.id == id }) else { return }
         let current = snapshots[index]
         snapshots[index] = snapshotOfCurrentState(id: id, name: current.name, notes: current.notes)
@@ -92,7 +95,8 @@ extension EngineController {
                                          pluginName: slot.name, bypassed: slot.bypassed, deactivated: slot.deactivated,
                                          stateBase64: state?.base64EncodedString())
             }
-            return SnapshotChainState(chainIndex: chainIndex, chainName: chain.name, isBus: chain.isBus,
+            return SnapshotChainState(chainIndex: chainIndex, chainID: chain.persistentID,
+                                      chainName: chain.name, isBus: chain.isBus,
                                       trim: chain.trim, mix: chain.mix, inverted: chain.inverted,
                                       bypassed: chain.bypassed, muted: chain.muted, slots: slots)
         }
@@ -107,66 +111,100 @@ extension EngineController {
         guard let handle, let snapshot = snapshots.first(where: { $0.id == id }) else { return }
         let scope = snapshotRecallScope
         let matches = matchSnapshotChains(snapshot.chains)
+        let missingChains = snapshot.chains.count - matches.count
 
         // Plugin state setters can generate linked parameter events during recall.
         let restoringPluginStates = Set(matches.compactMap { saved, chain in
             saved.slots.contains { $0.stateBase64 != nil } ? chain.id : nil
         })
-        let pausedLinks = scope.pluginStates ? linkGroups.filter {
+        let linksToPause = scope.pluginStates ? linkGroups.filter {
             $0.isActive && $0.scope.pluginParams && !$0.memberIDs.isDisjoint(with: restoringPluginStates)
         } : []
-        for group in pausedLinks {
+        var pausedLinks: [ChannelLinkGroup] = []
+        var blockedStateRecall = Set<Int32>()
+        var failedLinks = 0
+        for group in linksToPause {
             var pausedScope = group.scope
             pausedScope.pluginParams = false
-            setLinkGroup(group.index, members: group.memberIDs, scope: pausedScope, markSessionDirty: false)
-        }
-        defer {
-            for group in pausedLinks {
-                setLinkGroup(group.index, members: group.memberIDs, scope: group.scope, markSessionDirty: false)
+            if setLinkGroup(group.index, members: group.memberIDs, scope: pausedScope,
+                            markSessionDirty: false, allowInShowMode: true) {
+                pausedLinks.append(group)
+            } else {
+                blockedStateRecall.formUnion(group.memberIDs)
+                failedLinks += 1
             }
         }
 
         if scope.globalBypass { setGlobalBypass(snapshot.globalBypass) }
-        var failedSlots: [String] = []
+        var failedChains = 0
+        var skippedSlots = 0
+        var failedSlots = 0
         for (saved, chain) in matches {
             if scope.chainParams {
-                setParams(chain, trim: saved.trim, mix: saved.mix, inverted: saved.inverted,
-                          bypassed: saved.bypassed, muted: saved.muted, propagateLink: false)
+                if si_engine_set_chain_params(handle, chain.id, saved.trim, saved.inverted,
+                                              saved.muted, saved.bypassed, saved.mix) {
+                    chain.trim = saved.trim
+                    chain.mix = saved.mix
+                    chain.inverted = saved.inverted
+                    chain.bypassed = saved.bypassed
+                    chain.muted = saved.muted
+                } else {
+                    failedChains += 1
+                }
             }
+            guard scope.slotBypass || scope.pluginStates else { continue }
             var refresh = false
             for slot in saved.slots {
                 let index = Int(slot.index)
                 let address = SlotAddress(chain: chain.id, index: slot.index)
-                guard chain.slots.indices.contains(index), loadingSlots[address] == nil,
-                      let liveSlot = chain.slots[index], liveSlot.pluginIdentifier == slot.pluginIdentifier else { continue }
+                guard chain.slots.indices.contains(index), loadingSlots[address] == nil, chain.missingSlots[index] == nil,
+                      let liveSlot = chain.slots[index], liveSlot.pluginIdentifier == slot.pluginIdentifier else {
+                    skippedSlots += 1
+                    continue
+                }
+                var failed = false
                 if scope.slotBypass, liveSlot.bypassed != slot.bypassed {
                     if si_engine_set_slot_bypass(handle, chain.id, slot.index, slot.bypassed) {
                         refresh = true
                     } else {
-                        failedSlots.append("\(chain.name) / \(slot.pluginName) bypass")
+                        failed = true
                     }
                 }
                 if scope.slotBypass, !showMode, liveSlot.deactivated != slot.deactivated {
                     if si_engine_set_slot_deactivated(handle, chain.id, slot.index, slot.deactivated) {
                         refresh = true
                     } else {
-                        failedSlots.append("\(chain.name) / \(slot.pluginName) power")
+                        failed = true
                     }
                 }
                 if scope.pluginStates, let encoded = slot.stateBase64 {
-                    if let state = Data(base64Encoded: encoded),
+                    if !blockedStateRecall.contains(chain.id), let state = Data(base64Encoded: encoded),
                        restoreSlotState(state, chainId: chain.id, slotIndex: slot.index) == nil {
                         refresh = true
                     } else {
-                        failedSlots.append("\(chain.name) / \(slot.pluginName) state")
+                        failed = true
                     }
                 }
+                if failed { failedSlots += 1 }
             }
             if refresh { refreshSlots(chain) }
         }
-        if let first = failedSlots.first {
-            error = "Could not recall \(first)" + (failedSlots.count == 1 ? "." : " and \(failedSlots.count - 1) more.")
+        for group in pausedLinks.reversed() {
+            if !setLinkGroup(group.index, members: group.memberIDs, scope: group.scope,
+                             markSessionDirty: false, allowInShowMode: true) {
+                failedLinks += 1
+            }
         }
+        let warnings = [
+            (missingChains, "missing channel", "missing channels"),
+            (failedChains, "channel failed", "channels failed"),
+            (skippedSlots, "slot skipped", "slots skipped"),
+            (failedSlots, "slot failed", "slots failed"),
+            (failedLinks, "link group failed", "link groups failed")
+        ].compactMap { count, singular, plural in
+            count > 0 ? "\(count) \(count == 1 ? singular : plural)" : nil
+        }
+        snapshotRecallWarning = warnings.isEmpty ? nil : "Recall: \(warnings.joined(separator: ", "))."
         activeSnapshotID = id
         markDirty()
     }
@@ -175,10 +213,15 @@ extension EngineController {
         var matches: [Int: Chain] = [:]
         var used = Set<Int32>()
 
-        // Resolve exact (index + name) first, then (type + name); never fall back to position-only
-        // so deleting a channel never causes a snapshot to overwrite a different channel.
+        // Reserve UUID matches before resolving legacy entries by index and name.
+        for (position, saved) in savedChains.enumerated() {
+            guard let chainID = saved.chainID,
+                  let candidate = chains.first(where: { $0.persistentID == chainID && $0.isBus == saved.isBus }),
+                  used.insert(candidate.id).inserted else { continue }
+            matches[position] = candidate
+        }
         for priority in 0..<2 {
-            for (position, saved) in savedChains.enumerated() where matches[position] == nil {
+            for (position, saved) in savedChains.enumerated() where saved.chainID == nil && matches[position] == nil {
                 let indexed = chains.indices.contains(saved.chainIndex) ? chains[saved.chainIndex] : nil
                 let candidate: Chain?
                 if priority == 0 {
@@ -221,6 +264,7 @@ extension EngineController {
     }
 
     func renameSnapshot(_ id: UUID, name: String) {
+        guard !showMode else { return }
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, let index = snapshots.firstIndex(where: { $0.id == id }),
               snapshots[index].name != title else { return }
@@ -229,6 +273,7 @@ extension EngineController {
     }
 
     func duplicateSnapshot(_ id: UUID) {
+        guard !showMode else { return }
         guard let index = snapshots.firstIndex(where: { $0.id == id }) else { return }
         let source = snapshots[index]
         snapshots.insert(GlobalSnapshot(id: UUID(), name: "\(source.name) Copy", notes: source.notes,
@@ -237,6 +282,7 @@ extension EngineController {
     }
 
     func deleteSnapshot(_ id: UUID) {
+        guard !showMode else { return }
         guard let index = snapshots.firstIndex(where: { $0.id == id }) else { return }
         snapshots.remove(at: index)
         if activeSnapshotID == id { activeSnapshotID = nil }
@@ -244,6 +290,7 @@ extension EngineController {
     }
 
     func moveSnapshot(_ id: UUID, delta: Int) {
+        guard !showMode else { return }
         guard delta != 0, let index = snapshots.firstIndex(where: { $0.id == id }) else { return }
         let (destination, overflow) = index.addingReportingOverflow(delta)
         guard !overflow, snapshots.indices.contains(destination) else { return }
@@ -264,14 +311,23 @@ struct SnapshotsTopBarControl: View {
         HStack(spacing: 3) {
             if !compact && engine.snapshots.count >= 2 { navigationButton("<", delta: -1) }
             Button { showSnapshots.toggle() } label: {
-                Text(title)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: compact ? 76 : 96)
+                HStack(spacing: 4) {
+                    Text(title)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if engine.snapshotRecallWarning != nil {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(Desk.label)
+                            .foregroundStyle(Desk.amber)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(maxWidth: compact ? 76 : 96)
             }
             .fixedSize(horizontal: true, vertical: false)
             .buttonStyle(DeskButton(signal: active == nil ? nil : Desk.blue))
-            .help(active == nil ? "Global Snapshots" : title)
+            .help(engine.snapshotRecallWarning ?? (active == nil ? "Global Snapshots" : title))
             .popover(isPresented: $showSnapshots, arrowEdge: .bottom) {
                 SnapshotsPopover(engine: engine)
             }
@@ -301,9 +357,27 @@ private struct SnapshotsPopover: View {
             HStack {
                 Text("Global Snapshots").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Button("+ Capture") { engine.captureSnapshot() }
-                    .buttonStyle(DeskButton(signal: Desk.blue))
-                    .disabled(engine.handle == nil)
+                if engine.showMode {
+                    Text("Show Mode")
+                        .font(Desk.label)
+                        .foregroundStyle(Desk.amber)
+                } else {
+                    Button("+ Capture") { engine.captureSnapshot() }
+                        .buttonStyle(DeskButton(signal: Desk.blue))
+                        .disabled(engine.handle == nil)
+                }
+            }
+            if let warning = engine.snapshotRecallWarning {
+                HStack(spacing: 6) {
+                    Text(warning)
+                        .foregroundStyle(Desk.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    action("×", help: "Dismiss recall warning") { engine.snapshotRecallWarning = nil }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Desk.canvas)
             }
             HStack(spacing: 4) {
                 scopeButton("Params", binding: $engine.snapshotRecallScope.chainParams)
@@ -332,6 +406,12 @@ private struct SnapshotsPopover: View {
         .padding(12)
         .frame(width: 380, height: 420)
         .background(Desk.surface)
+        .onChange(of: engine.showMode) { _, locked in
+            if locked {
+                renamedID = nil
+                focusedRename = nil
+            }
+        }
     }
 
     private func scopeButton(_ label: String, binding: Binding<Bool>) -> some View {
@@ -348,7 +428,7 @@ private struct SnapshotsPopover: View {
                 .font(Desk.number.monospacedDigit())
                 .foregroundStyle(active ? Desk.blue : Desk.secondary)
                 .frame(width: 24)
-            if renamedID == snapshot.id {
+            if !engine.showMode && renamedID == snapshot.id {
                 TextField("Snapshot name", text: $draft)
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedRename, equals: snapshot.id)
@@ -369,20 +449,24 @@ private struct SnapshotsPopover: View {
                 .foregroundStyle(active ? Desk.blue : Desk.text)
                 .accessibilityLabel("Recall \(snapshot.name)")
                 .help(snapshot.notes.isEmpty ? snapshot.name : "\(snapshot.name)\n\(snapshot.notes)")
-                action("Name", help: "Rename snapshot") {
-                    draft = snapshot.name
-                    renamedID = snapshot.id
+                if !engine.showMode {
+                    action("Name", help: "Rename snapshot") {
+                        draft = snapshot.name
+                        renamedID = snapshot.id
+                    }
                 }
             }
-            action("Upd", help: "Update from current rack") { engine.updateSnapshot(snapshot.id) }
-            action("↑", help: "Move snapshot up") { engine.moveSnapshot(snapshot.id, delta: -1) }
-                .disabled(index == 0)
-            action("↓", help: "Move snapshot down") { engine.moveSnapshot(snapshot.id, delta: 1) }
-                .disabled(index == engine.snapshots.count - 1)
-            action("Dup", help: "Duplicate snapshot") { engine.duplicateSnapshot(snapshot.id) }
-            action("×", help: "Delete snapshot") {
-                if renamedID == snapshot.id { renamedID = nil }
-                engine.deleteSnapshot(snapshot.id)
+            if !engine.showMode {
+                action("Upd", help: "Update from current rack") { engine.updateSnapshot(snapshot.id) }
+                action("↑", help: "Move snapshot up") { engine.moveSnapshot(snapshot.id, delta: -1) }
+                    .disabled(index == 0)
+                action("↓", help: "Move snapshot down") { engine.moveSnapshot(snapshot.id, delta: 1) }
+                    .disabled(index == engine.snapshots.count - 1)
+                action("Dup", help: "Duplicate snapshot") { engine.duplicateSnapshot(snapshot.id) }
+                action("×", help: "Delete snapshot") {
+                    if renamedID == snapshot.id { renamedID = nil }
+                    engine.deleteSnapshot(snapshot.id)
+                }
             }
         }
         .padding(3)

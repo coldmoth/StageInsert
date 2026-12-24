@@ -121,16 +121,21 @@ final class AutosaveManager {
         guard let engine, !engine.showMode, !engine.isLoadingSession, engine.loadingSlots.isEmpty, !writing else {
             return
         }
+        let captureOpenEditors = periodic && !engine.openEditors.isEmpty
+        if captureOpenEditors { engine.refreshPluginDirtyState() }
         if engine.chains.isEmpty {
-            if FileManager.default.fileExists(atPath: session.path) { clear() }
+            if !engine.isDirty && FileManager.default.fileExists(atPath: session.path) { clear() }
             return
         }
-        let captureOpenEditors = periodic && !engine.openEditors.isEmpty
-        guard captureOpenEditors || (engine.isDirty && savedRevision != autosaveRevision) else { return }
+        guard engine.isDirty, captureOpenEditors || savedRevision != autosaveRevision else { return }
         let revision = autosaveRevision
-        writing = true
         // Capture engine-owned plugin state on the main actor. Encode and write on the serial queue.
-        let snapshot = engine.buildSessionSnapshot()
+        let (snapshot, failedSlots) = engine.buildSessionSnapshot()
+        guard failedSlots.isEmpty else {
+            Self.log.error("Could not autosave session: failed to read plugin state for \(failedSlots.joined(separator: ", ")).")
+            return
+        }
+        writing = true
         let info = Metadata(originalPath: engine.sessionURL?.path, savedAt: Date())
         let (directory, session, metadata) = (directory, session, metadata)
         writer.async { [weak self] in

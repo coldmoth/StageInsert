@@ -8,19 +8,19 @@
 ## Stage R1 — Critical Data Safety & Show Mode Hardening (`App/`)
 **Goal:** Eliminate silent data loss, Show Mode bypasses, and UI/engine state desyncs before any public release.
 
-- [ ] **Dirty tracking for native plugin edits:** Track plugin parameter edits / editor interactions (or compare plugin state hashes on editor close / periodic tick / quit) so tweaking a plugin UI marks the session dirty and `⌘Q` prompts to save instead of silently deleting autosave (`PluginWindowManager.swift:300`, `StageInsertApp.swift:63`, `AutosaveManager.swift:74`).
-- [ ] **Protect `.stageinsert` on partial loads & failed state reads:**
+- [x] **Dirty tracking for native plugin edits:** Track plugin parameter edits / editor interactions (or compare plugin state hashes on editor close / periodic tick / quit) so tweaking a plugin UI marks the session dirty and `⌘Q` prompts to save instead of silently deleting autosave (`PluginWindowManager.swift:300`, `StageInsertApp.swift:63`, `AutosaveManager.swift:74`).
+- [x] **Protect `.stageinsert` on partial loads & failed state reads:**
   - When a session opens with missing plugins, preserve missing-slot placeholders (or detach `sessionURL` / require explicit Save As confirmation) so `⌘S` never silently destroys unloaded plugins (`SessionStore.swift:248,468,528`).
   - If `si_engine_get_slot_state` fails during Save, surface an error and do NOT clear `isDirty` or delete recovery (`SessionStore.swift:250,339`, `EngineController.swift:189`).
-- [ ] **Session & Autosave edge fixes:**
+- [x] **Session & Autosave edge fixes:**
   - Guard `colorIndex == Int.min` before `abs(...)` in `SessionStore.swift:380`.
   - Don't delete recovery autosave when the user intentionally deletes the last channel (`AutosaveManager.swift:120`).
-- [ ] **Close all Show Mode (`showMode == true`) holes:**
+- [x] **Close all Show Mode (`showMode == true`) holes:**
   - Block Listen/PFL hardware output repatching in `PFLControlsView.swift:148`.
   - Block Link group membership & scope edits in `TopBarView.swift:250` and `ChannelLinkModel.swift:41`.
   - Block Snapshot capture, update/overwrite, rename, reorder, duplicate, and delete in `SnapshotsManager.swift:304,377`.
-- [ ] **Stable Snapshot channel identity & recall warnings:** Persist a stable `UUID` per chain in `.stageinsert` and `GlobalSnapshot` (with backward-compatible fallback to legacy name/index matching) and show a non-blocking warning badge/toast when recall skips missing channels or mismatched slots (`SnapshotsManager.swift:137,167,174`).
-- [ ] **Fix partial rollback & UI desync bugs:**
+- [x] **Stable Snapshot channel identity & recall warnings:** Persist a stable `UUID` per chain in `.stageinsert` and `GlobalSnapshot` (with backward-compatible fallback to legacy name/index matching) and show a non-blocking warning badge/toast when recall skips missing channels or mismatched slots (`SnapshotsManager.swift:137,167,174`).
+- [x] **Fix partial rollback & UI desync bugs:**
   - Atomic/rollback-safe Link group membership transitions (`ChannelLinkModel.swift:54,121`) and `markDirty()` when linked move/reorder partially mutates state (`EngineLinkSync.swift:86`, `EngineController.swift:689,882`).
   - Snapshot-and-rollback `Auto 1:1` in `IOMatrixView.swift:62` / `BusSupport.swift:54` on mid-patch engine error.
   - Clear `screenCapturePermissionMissing` when permission is granted on recheck (`PluginPreviewStore.swift:24`).

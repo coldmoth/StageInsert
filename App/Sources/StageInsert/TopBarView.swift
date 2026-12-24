@@ -249,9 +249,9 @@ struct TopBarView: View {
         .accessibilityValue(active.map(\.label).joined(separator: ", "))
         .contextMenu {
             Button("Link Selected (\(selectedCount))") { engine.quickLinkSelection() }
-                .disabled(selectedCount < 2)
+                .disabled(engine.showMode || selectedCount < 2)
             Button("Clear All Links") { engine.clearAllLinkGroups() }
-                .disabled(active.isEmpty)
+                .disabled(engine.showMode || active.isEmpty)
         }
         .popover(isPresented: $showLinkSettings, arrowEdge: .bottom) {
             LinkSettingsPopover(engine: engine, selectedTab: $linkTab)
