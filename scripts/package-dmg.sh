@@ -60,11 +60,34 @@ fi
 
 staging="$(mktemp -d "${TMPDIR:-/tmp}/stageinsert-dmg.XXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
-ditto "$bundle" "$staging/StageInsert.app"
-ln -s /Applications "$staging/Applications"
+
+bg_args=("$staging")
+if [[ -n "${STAGEINSERT_CODESIGN_IDENTITY:-}" ]]; then
+    bg_args+=(--signed)
+fi
+swift scripts/generate-dmg-background.swift "${bg_args[@]}"
+
+if command -v dmgbuild >/dev/null 2>&1; then
+    dmgbuild_cmd=(dmgbuild)
+elif python3 -c 'import dmgbuild' >/dev/null 2>&1; then
+    dmgbuild_cmd=(python3 -m dmgbuild)
+elif command -v uvx >/dev/null 2>&1; then
+    dmgbuild_cmd=(uvx --from dmgbuild dmgbuild)
+else
+    echo "dmgbuild is required to package StageInsert.dmg. Install it with 'pip install dmgbuild' or 'brew install uv'." >&2
+    exit 1
+fi
 
 artifact="build/StageInsert-${version}-arm64"
-hdiutil create -volname "StageInsert" -srcfolder "$staging" -ov -format UDZO "$artifact.dmg"
+rm -f -- "$artifact.dmg"
+"${dmgbuild_cmd[@]}" \
+    -s scripts/dmgbuild-settings.py \
+    -D "app=$PWD/$bundle" \
+    -D "background=$staging/dmg-background.png" \
+    -D "volume_icon=$PWD/App/Resources/StageInsert.icns" \
+    "StageInsert" \
+    "$artifact.dmg"
+hdiutil verify "$artifact.dmg" >/dev/null
 
 if [[ "$make_zip" == true ]]; then
     archive_dir="$(mktemp -d "$PWD/build/stageinsert-zip.XXXXXX")"
