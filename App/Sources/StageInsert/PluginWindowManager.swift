@@ -36,7 +36,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
     private var editors: [UInt64: Editor] = [:]
     private weak var rackWindow: NSWindow?
     private var modalSheetPresented = false
-    private let barHeight: CGFloat = 28
+    private let barHeight: CGFloat = 32
 
     init(engine: EngineController) {
         self.engine = engine
@@ -95,16 +95,20 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         guard let handle = engine.handle, let slot = chain.slots[Int(address.index)], slot.hasEditor else { return false }
         let id = si_engine_get_slot_instance_id(handle, address.chain, address.index)
         guard id != 0, id == slot.instanceID else { return false }
-        let hideForModal = modalSheetPresented || engine.picking != nil || engine.showingPluginManager
+        let hideForModal = modalSheetPresented || engine.picking != nil
+            || engine.showingPluginManager || engine.showingIOMatrix
         if let editor = editors[id] {
             guard editor.state != .closing, !editor.pendingClose else { return false }
             if hideForModal { hideForSheet(id, editor) } else { show(editor) }
             return true
         }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
-                            styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                             backing: .buffered, defer: false)
         panel.title = slot.name
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        hideStandardButtons(on: panel)
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
@@ -114,6 +118,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         let host = NSView()
         let bar = NSHostingView(rootView: editorBar(for: address, chain: chain, id: id))
         bar.sizingOptions = []
+        bar.safeAreaRegions = []
         for view in [host, bar] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
@@ -191,7 +196,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             if g.resizable { panel.styleMask.insert(.resizable) }
             else { panel.styleMask.remove(.resizable) }
         }
-        panel.standardWindowButton(.zoomButton)?.isEnabled = g.resizable
+        hideStandardButtons(on: panel)
         panel.contentMinSize = .zero
         panel.contentMaxSize = NSSize(width: CGFloat(Int32.max), height: CGFloat(Int32.max) + barHeight)
         fit(editor, g.width, g.height)
@@ -205,6 +210,12 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         NSSize(width: CGFloat(width), height: CGFloat(height) + barHeight)
     }
 
+    private func hideStandardButtons(on panel: NSPanel) {
+        panel.standardWindowButton(.closeButton)?.isHidden = true
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+    }
+
     private func fit(_ editor: Editor, _ width: Int32, _ height: Int32, centerOnly: Bool = false) {
         let panel = editor.panel
         let old = panel.frame
@@ -212,7 +223,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         var x = old.minX
         var top = old.maxY
         if let screen = panel.screen?.visibleFrame {
-            top = max(screen.minY + 28, min(top, screen.maxY))
+            top = max(screen.minY + barHeight, min(top, screen.maxY))
             x = max(screen.minX, min(x, screen.maxX - min(size.width, 120)))
         }
         let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
@@ -241,6 +252,7 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
                 editor.pinned = pinned
                 if !editor.hiddenForSheet { self.show(editor) }
             },
+            closeWindow: { [weak self] in self?.editors[id]?.panel.performClose(nil) },
             pinned: editors[id]?.pinned ?? false)
     }
 
@@ -351,27 +363,97 @@ private struct PluginEditorBar: View {
     let index: Int
     let setBypass: (Bool) -> Void
     let setPinned: (Bool) -> Void
+    let closeWindow: () -> Void
     @State var pinned: Bool
+    @State private var closeHovered = false
+    @State private var buttonFrames: [CGRect] = []
+    @Namespace private var headerSpace
 
     var body: some View {
         HStack(spacing: 5) {
-            Text(chain.name).foregroundStyle(Desk.secondary).lineLimit(1)
-            if let slot = chain.slots[index] {
-                Text(slot.name).lineLimit(1)
+            let slot = chain.slots[index]
+            HStack(spacing: 5) {
+                if let slot { Text(slot.name).lineLimit(1).layoutPriority(1) }
+                Text(chain.name).foregroundStyle(Desk.secondary).lineLimit(1)
                 Spacer(minLength: 0)
-                Text(Desk.ms(slot.latency)).font(Desk.number.monospacedDigit())
-                    .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                if let slot {
+                    Text(Desk.ms(slot.latency)).font(Desk.number.monospacedDigit())
+                        .foregroundStyle(slot.latency >= 5 ? Desk.amber : Desk.secondary)
+                }
+            }
+            .allowsHitTesting(false)
+            if let slot {
                 Button("BYP") { setBypass(!slot.bypassed) }.buttonStyle(DeskButton(signal: slot.bypassed ? Desk.amber : nil))
+                    .background(buttonFrame)
             }
             Button("PIN") {
                 pinned.toggle()
                 setPinned(pinned)
             }.buttonStyle(DeskButton(signal: pinned ? Desk.blue : nil)).help("Keep visible over other apps")
+                .background(buttonFrame)
+            Button(action: closeWindow) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(closeHovered ? Desk.red : Desk.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(closeHovered ? Desk.red.opacity(0.20) : .clear,
+                                in: RoundedRectangle(cornerRadius: 4))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { closeHovered = $0 }
+            .accessibilityLabel("Close Plugin Editor")
+            .help("Close Plugin Editor")
+            .background(buttonFrame)
         }
         .padding(.horizontal, 5)
         .font(Desk.label)
         .foregroundStyle(Desk.text)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(PluginEditorDragSurface(buttonFrames: buttonFrames))
         .background(Desk.surface)
+        .coordinateSpace(name: headerSpace)
+        .onPreferenceChange(PluginEditorButtonFrames.self) { buttonFrames = $0 }
+    }
+
+    private var buttonFrame: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(key: PluginEditorButtonFrames.self, value: [proxy.frame(in: .named(headerSpace))])
+        }
+    }
+}
+
+private struct PluginEditorButtonFrames: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private struct PluginEditorDragSurface: NSViewRepresentable {
+    let buttonFrames: [CGRect]
+
+    func makeNSView(context: Context) -> DragView { DragView() }
+
+    func updateNSView(_ nsView: DragView, context: Context) {
+        nsView.buttonFrames = buttonFrames
+    }
+
+    final class DragView: NSView {
+        var buttonFrames: [CGRect] = []
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let localPoint = convert(point, from: superview)
+            // Return control hits to SwiftUI even when AppKit tests this background first.
+            guard !buttonFrames.contains(where: { $0.contains(localPoint) }) else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }

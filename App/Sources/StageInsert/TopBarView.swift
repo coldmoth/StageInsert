@@ -83,6 +83,7 @@ struct TopBarView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .fixedSize()
+                    .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.control))
             }
             if compact {
                 Menu("View") {
@@ -190,7 +191,7 @@ struct TopBarView: View {
             let progress = "\(engine.scanCompleted)/\(engine.scanTotal)"
             HStack(spacing: 4) {
                 Button { engine.openPluginManager() } label: {
-                    PluginToolLabel(border: Desk.blue, hovered: scanningHovered) {
+                    PluginToolLabel(signal: Desk.blue, hovered: scanningHovered) {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini).accessibilityLabel("Scanning AU and VST3")
                             Text(compact ? progress : "Scanning \(progress)")
@@ -218,7 +219,7 @@ struct TopBarView: View {
                 Divider()
                 Button("Plugins & Scanner… (\(engine.plugins.count))") { engine.openPluginManager() }
             } label: {
-                PluginToolLabel(border: Desk.border, hovered: pluginsHovered) {
+                PluginToolLabel(hovered: pluginsHovered) {
                     Text(compact ? "Plugins" : "Plugins (\(engine.plugins.count))")
                         .font(Desk.label.monospacedDigit())
                 }
@@ -235,7 +236,7 @@ struct TopBarView: View {
 }
 
 private struct PluginToolLabel<Content: View>: View {
-    let border: Color
+    var signal: Color? = nil
     let hovered: Bool
     @ViewBuilder let content: Content
 
@@ -244,8 +245,15 @@ private struct PluginToolLabel<Content: View>: View {
             .foregroundStyle(Desk.text)
             .padding(.horizontal, 7)
             .frame(minHeight: 24)
-            .background(hovered ? Desk.active : Desk.control)
-            .overlay(Rectangle().strokeBorder(hovered ? Desk.secondary : border, lineWidth: Desk.hairline))
+            .background(hovered ? Desk.active : Desk.control,
+                        in: RoundedRectangle(cornerRadius: Desk.Radius.control))
+            .overlay {
+                if let signal {
+                    RoundedRectangle(cornerRadius: Desk.Radius.control)
+                        .strokeBorder(signal.opacity(0.65), lineWidth: Desk.hairline)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
     }
 }
@@ -272,19 +280,17 @@ struct ProFlatSlider: View {
             let thumbX = CGFloat(normalized) * trackW
 
             ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(Desk.canvas)
+                Capsule()
+                    .fill(Desk.bay)
                     .frame(height: 4)
-                    .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
 
-                Rectangle()
+                Capsule()
                     .fill(dragging || hovered ? Desk.blue : Desk.blue.opacity(0.65))
                     .frame(width: thumbX + thumbW / 2, height: 4)
 
-                Rectangle()
+                RoundedRectangle(cornerRadius: Desk.Radius.control)
                     .fill(dragging ? Desk.blue : hovered ? Desk.text : Desk.secondary)
                     .frame(width: thumbW, height: 14)
-                    .overlay(Rectangle().strokeBorder(Desk.canvas, lineWidth: Desk.hairline))
                     .offset(x: thumbX)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

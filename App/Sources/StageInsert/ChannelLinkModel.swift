@@ -18,6 +18,7 @@ struct ChannelLinkGroup: Equatable, Identifiable {
     var scope = LinkScope()
     var label: String { "L\(index + 1)" }
     var isActive: Bool { memberIDs.count >= 2 }
+    var hasMembers: Bool { !memberIDs.isEmpty }
 
     var color: Color {
         switch index {
@@ -34,20 +35,19 @@ extension EngineController {
     var anyParamLinkActive: Bool { linkGroups.contains { $0.isActive && $0.scope.pluginParams } }
 
     func linkGroup(for chainID: Int32) -> ChannelLinkGroup? {
-        linkGroups.first { $0.isActive && $0.memberIDs.contains(chainID) }
+        linkGroups.first { $0.memberIDs.contains(chainID) }
     }
 
     func setLinkGroup(_ groupIndex: Int, members: Set<Int32>, scope: LinkScope? = nil,
                       markSessionDirty: Bool = true) {
         guard let handle, linkGroups.indices.contains(groupIndex) else { return }
+        if markSessionDirty { lastUsedLinkGroupIndex = groupIndex }
         var updated = linkGroups
         let valid = members.intersection(chains.map(\.id))
-        let assigned = valid.count >= 2 ? valid : []
-        updated[groupIndex].memberIDs = assigned
+        updated[groupIndex].memberIDs = valid
         if let scope { updated[groupIndex].scope = scope }
         for index in updated.indices where index != groupIndex {
-            updated[index].memberIDs.subtract(assigned)
-            if !updated[index].isActive { updated[index].memberIDs.removeAll() }
+            updated[index].memberIDs.subtract(valid)
         }
         guard updated != linkGroups else { return }
 
@@ -56,7 +56,7 @@ extension EngineController {
         for index in order where updated[index].memberIDs != linkGroups[index].memberIDs
             || updated[index].scope.pluginParams != linkGroups[index].scope.pluginParams {
             let group = updated[index]
-            let ordered = chains.map(\.id).filter { group.memberIDs.contains($0) }
+            let ordered = group.isActive ? chains.map(\.id).filter { group.memberIDs.contains($0) } : []
             let applied = ordered.withUnsafeBufferPointer {
                 si_engine_set_link_group(handle, Int32(index), $0.baseAddress, Int32($0.count), group.scope.pluginParams)
             }
@@ -77,8 +77,8 @@ extension EngineController {
     }
 
     func clearAllLinkGroups(markSessionDirty: Bool = true) {
-        guard anyActiveLinkGroup else { return }
-        for group in linkGroups where group.isActive {
+        guard linkGroups.contains(where: \.hasMembers) else { return }
+        for group in linkGroups where group.hasMembers {
             setLinkGroup(group.index, members: [], markSessionDirty: false)
         }
         if markSessionDirty { markDirty() }
@@ -93,7 +93,7 @@ extension EngineController {
             let anchor = selectionAnchorID.flatMap { selectedChainIDs.contains($0) ? $0 : nil }
                 ?? selectedChainsOrdered.first?.id
             let preferred = preferredGroup.flatMap { linkGroups.indices.contains($0) ? $0 : nil }
-            let index = preferred ?? linkGroups.first(where: { !$0.isActive })?.index
+            let index = preferred ?? linkGroups.first(where: { !$0.hasMembers })?.index
                 ?? anchor.flatMap { linkGroup(for: $0)?.index } ?? 0
             setLinkGroup(index, members: selectedChainIDs)
         } else if let id = selectedChainIDs.first, let group = linkGroup(for: id) {
@@ -103,19 +103,23 @@ extension EngineController {
 
     func toggleChannelLink(for chain: Chain) {
         if selectedChainIDs.count >= 2 && selectedChainIDs.contains(chain.id) {
-            quickLinkSelection()
+            quickLinkSelection(preferredGroup: lastUsedLinkGroupIndex)
         } else if let group = linkGroup(for: chain.id) {
             setLinkGroup(group.index, members: group.memberIDs.subtracting([chain.id]))
+        } else if linkGroups.indices.contains(lastUsedLinkGroupIndex) {
+            let group = linkGroups[lastUsedLinkGroupIndex]
+            setLinkGroup(group.index, members: group.memberIDs.union([chain.id]))
         }
     }
 
     func selectLinkGroup(_ groupIndex: Int) {
-        guard linkGroups.indices.contains(groupIndex), linkGroups[groupIndex].isActive else { return }
+        guard linkGroups.indices.contains(groupIndex), linkGroups[groupIndex].hasMembers else { return }
+        lastUsedLinkGroupIndex = groupIndex
         selectChains(linkGroups[groupIndex].memberIDs)
     }
 
     func linkedPeers(of chain: Chain, when check: (LinkScope) -> Bool) -> [Chain] {
-        guard let group = linkGroup(for: chain.id), check(group.scope) else { return [] }
+        guard let group = linkGroup(for: chain.id), group.isActive, check(group.scope) else { return [] }
         return chains.filter { $0.id != chain.id && group.memberIDs.contains($0.id) }
     }
 

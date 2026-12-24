@@ -3,6 +3,7 @@ import SwiftUI
 struct PluginPickerSheet: View {
     @ObservedObject var engine: EngineController
     let address: SlotAddress?
+    var onDismiss: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @FocusState private var searchFocused: Bool
     @State private var search = ""
@@ -67,12 +68,13 @@ struct PluginPickerSheet: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .fixedSize()
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
-                if showsLoadLog {
-                    Button("Close") { dismiss() }
-                        .buttonStyle(DeskButton())
-                        .keyboardShortcut(.cancelAction)
-                }
+                Button("Close", action: close)
+                    .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .keyboardShortcut(.cancelAction)
+                    .help(engine.scanning ? "Close window — scanning continues in the background" : "Close window")
             }
             if showsLoadLog {
                 PluginLoadDiagnosticsView(engine: engine)
@@ -100,12 +102,28 @@ struct PluginPickerSheet: View {
     private var pluginContent: some View {
         HStack {
             TextField("Search plugins (typo-tolerant)…", text: $search)
+                .textFieldStyle(.plain)
                 .focused($searchFocused)
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(Desk.control, in: RoundedRectangle(cornerRadius: 4))
+                .overlay {
+                    if searchFocused {
+                        RoundedRectangle(cornerRadius: 4)
+                            .strokeBorder(Desk.blue, lineWidth: Desk.hairline)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onKeyPress(.escape) {
+                    close()
+                    return .handled
+                }
                 .onSubmit { if address != nil { addSelection() } }
             Picker("Format", selection: $format) {
                 ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
             }
             .labelsHidden().pickerStyle(.segmented).fixedSize()
+            .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         Table(matches, selection: $selection) {
             TableColumn("Plugin") { (plugin: Plugin) in
@@ -121,7 +139,7 @@ struct PluginPickerSheet: View {
         }
         .scrollContentBackground(.hidden)
         .background(Desk.canvas)
-        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+        .clipShape(RoundedRectangle(cornerRadius: 5))
         .overlay {
             if matches.isEmpty {
                 Text(engine.scanning ? "Scanning plugins…" : "No matching plugins")
@@ -153,13 +171,16 @@ struct PluginPickerSheet: View {
             if engine.scanning {
                 Button("Stop Scan") { engine.stopScan() }
                     .buttonStyle(DeskButton(signal: Desk.red))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .help("Stop scanning now — already scanned plugins are kept")
             } else {
                 Button("Scan New") { engine.scan(rescanAll: false) }
                     .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .help("Resume / scan only new plugins not yet cached")
                 Button("Full Rescan") { engine.scan(rescanAll: true) }
                     .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .help("Clear blacklist and rescan all AU and VST3 plugins from scratch")
                 if !engine.scanStatus.isEmpty {
                     Text(engine.scanStatus)
@@ -170,13 +191,10 @@ struct PluginPickerSheet: View {
                 }
             }
             Spacer()
-            Button(engine.scanning ? "Hide" : "Close") { dismiss() }
-                .buttonStyle(DeskButton())
-                .keyboardShortcut(.cancelAction)
-                .help(engine.scanning ? "Hide window — scanning continues in the background" : "Close window")
             if address != nil {
                 Button("Add") { addSelection() }
                     .buttonStyle(DeskButton(signal: Desk.blue))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .keyboardShortcut(.defaultAction)
                     .disabled(!matches.contains { $0.id == selection })
             }
@@ -206,7 +224,11 @@ struct PluginPickerSheet: View {
     private func add(_ plugin: Plugin) {
         guard let address else { return }
         engine.loadAsync(plugin, into: address, openEditor: true)
-        dismiss()
+        close()
+    }
+
+    private func close() {
+        if let onDismiss { onDismiss() } else { dismiss() }
     }
 }
 

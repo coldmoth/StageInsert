@@ -539,6 +539,147 @@ void routing()
     near(signal.outputs[3][0], 0.0f, "Previously used output must be cleared");
 }
 
+void expectHardwareOutputs(const Signal& signal, const std::array<float, 4>& expected, const char* message)
+{
+    for (size_t c = 0; c < expected.size(); ++c)
+        for (const auto sample : signal.outputs[c])
+            near(sample, expected[c], message);
+}
+
+void unassignedInsertRouting(bool stereo)
+{
+    SIEngine engine;
+    auto* e = &engine;
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    signal.inputs[1].fill(-0.5f);
+    signal.inputs[2].fill(0.125f);
+    signal.inputs[3].fill(-0.25f);
+    const auto id = si_engine_add_chain(e, "Insert", stereo, SI_CHANNEL_UNASSIGNED, 0);
+    require(id > 0, "Create insert with unassigned input");
+    const std::array<float, 4> hardware{0.25f, stereo ? -0.5f : 0.0f};
+    signal.process(engine.core);
+    expectHardwareOutputs(signal, {}, "Unassigned input supplies silence");
+    require(si_engine_set_chain_routing(e, id, stereo, 0, 0), "Assign insert input");
+    signal.process(engine.core);
+    expectHardwareOutputs(signal, hardware, "Assigned insert input reaches hardware");
+    require(si_engine_set_chain_routing(e, id, stereo, SI_CHANNEL_UNASSIGNED, 0), "Unassign insert input");
+    signal.process(engine.core);
+    expectHardwareOutputs(signal, {}, "Unassigning input clears the previously used signal");
+
+    juce::String error;
+    require(engine.core.injectPlugin(id, 0, std::make_unique<ArithmeticProcessor>(false), error),
+            "Insert processor that generates signal on silence");
+    signal.process(engine.core);
+    expectHardwareOutputs(signal, {0.25f, stereo ? 0.25f : 0.0f}, "Plugin processes unassigned input");
+    require(si_engine_set_chain_routing(e, id, stereo, 0, 0), "Reassign insert input");
+    signal.process(engine.core);
+    const std::array<float, 4> processed{0.5f, stereo ? -0.25f : 0.0f};
+    expectHardwareOutputs(signal, processed, "Reassigned input reaches plugin");
+
+    require(si_engine_set_chain_routing(e, id, stereo, 0, SI_CHANNEL_UNASSIGNED), "Unassign insert output");
+    signal.process(engine.core);
+    expectHardwareOutputs(signal, {}, "Unassigned insert output leaves all hardware channels silent");
+    SIChainMeter meter{};
+    require(si_engine_poll_chain_meter(e, id, &meter), "Read unassigned insert meters");
+    near(meter.in_peak_l, 0.25f, "Unassigned insert output retains input metering");
+    near(meter.out_peak_l, 0.5f, "Unassigned insert output meters processed signal");
+    near(meter.in_peak_r, stereo ? 0.5f : 0.0f, "Unassigned insert right input meter");
+    near(meter.out_peak_r, stereo ? 0.25f : 0.0f, "Unassigned insert right output meter");
+    require(si_engine_set_pfl_bus(e, 2, 0.0f) && si_engine_set_chain_pfl(e, id, true), "Listen to unassigned insert");
+    for (int i = 0; i < 3; ++i)
+        signal.process(engine.core);
+    expectHardwareOutputs(signal, {0.0f, 0.0f, 0.5f, stereo ? -0.25f : 0.5f}, "Unassigned insert feeds PFL");
+    require(si_engine_set_chain_pfl(e, id, false)
+            && si_engine_set_chain_routing(e, id, stereo, 0, 0), "Reassign insert output");
+    for (int i = 0; i < 3; ++i)
+        signal.process(engine.core);
+    expectHardwareOutputs(signal, processed, "Reassigned insert output reaches hardware");
+}
+
+void unassignedBusRouting(bool stereo)
+{
+    SIEngine engine;
+    auto* e = &engine;
+    auto& core = engine.core;
+    const auto bus = si_engine_add_bus(e, "Bus", stereo, SI_CHANNEL_UNASSIGNED);
+    const auto first = si_engine_add_chain(e, "First", stereo, 0, SI_CHANNEL_UNASSIGNED);
+    const auto second = si_engine_add_chain(e, "Second", stereo, 2, SI_CHANNEL_UNASSIGNED);
+    require(bus > 0 && first > 0 && second > 0, "Create unassigned output routes");
+    require(si_engine_set_chain_output_bus(e, first, bus)
+            && si_engine_set_chain_output_bus(e, second, bus), "Connect feeders with unassigned physical outputs");
+    juce::String error;
+    require(core.injectPlugin(bus, 0, std::make_unique<ArithmeticProcessor>(true), error),
+            "Insert gain on unassigned bus");
+    Signal signal;
+    signal.inputs[0].fill(0.25f);
+    signal.inputs[1].fill(-0.25f);
+    signal.inputs[2].fill(0.125f);
+    signal.inputs[3].fill(-0.5f);
+    signal.process(core);
+    expectHardwareOutputs(signal, {}, "Unassigned bus output leaves all hardware channels silent");
+    SIChainMeter meter{};
+    require(si_engine_poll_chain_meter(e, bus, &meter), "Read unassigned bus meters");
+    near(meter.in_peak_l, 0.375f, "Unassigned bus input meter sees both feeders");
+    near(meter.out_peak_l, 0.75f, "Unassigned bus output meter sees processed sum");
+    near(meter.in_peak_r, stereo ? 0.75f : 0.0f, "Unassigned bus right input meter");
+    near(meter.out_peak_r, stereo ? 1.5f : 0.0f, "Unassigned bus right output meter");
+    require(si_engine_set_pfl_bus(e, 2, 0.0f) && si_engine_set_chain_pfl(e, bus, true), "Listen to unassigned bus");
+    for (int i = 0; i < 3; ++i)
+        signal.process(core);
+    expectHardwareOutputs(signal, {0.0f, 0.0f, 0.75f, stereo ? -1.5f : 0.75f}, "Unassigned bus feeds PFL");
+
+    require(si_engine_remove_chain(e, bus), "Remove unassigned bus");
+    for (const auto id : {first, second})
+    {
+        const auto* feeder = core.findChain(id);
+        require(feeder && feeder->outputBusId == 0 && feeder->targetBusState == nullptr
+                && feeder->output == SI_CHANNEL_UNASSIGNED && feeder->state->muted.load(),
+                "Bus removal disconnects and mutes unassigned feeder");
+        require(si_engine_set_chain_params(e, id, 0.0f, false, false, false, 1.0f), "Unmute disconnected feeder");
+    }
+    for (int i = 0; i < 3; ++i)
+        signal.process(core);
+    expectHardwareOutputs(signal, {}, "Disconnected feeders remain physically unassigned");
+}
+
+void unassignedRoutingValidation()
+{
+    SIEngine engine;
+    auto* e = &engine;
+    constexpr auto maxChannel = std::numeric_limits<int32_t>::max();
+    for (bool stereo : {false, true})
+    {
+        const auto limit = maxChannel - static_cast<int>(stereo);
+        const auto insert = si_engine_add_chain(e, "Insert", stereo, limit, limit);
+        const auto bus = si_engine_add_bus(e, "Bus", stereo, limit);
+        require(insert > 0 && bus > 0, "Accept the largest valid physical channel");
+        for (const auto invalid : {-2, stereo ? maxChannel : std::numeric_limits<int32_t>::min()})
+        {
+            require(si_engine_add_chain(e, "Bad input", stereo, invalid, 0) <= 0, "Reject invalid insert input");
+            require(si_engine_add_chain(e, "Bad output", stereo, 0, invalid) <= 0, "Reject invalid insert output");
+            require(si_engine_add_bus(e, "Bad bus", stereo, invalid) < 0, "Reject invalid bus output");
+            require(!si_engine_set_chain_routing(e, insert, stereo, invalid, 0), "Reject invalid insert input route");
+            require(!si_engine_set_chain_routing(e, insert, stereo, 0, invalid), "Reject invalid insert output route");
+            require(!si_engine_set_chain_routing(e, bus, stereo, 0, invalid), "Reject invalid bus output route");
+        }
+        require(engine.core.findChain(insert)->input == limit && engine.core.findChain(insert)->output == limit
+                && engine.core.findChain(bus)->output == limit, "Rejected routing preserves existing physical routes");
+        require(si_engine_set_chain_routing(e, bus, stereo, -99, SI_CHANNEL_UNASSIGNED)
+                && engine.core.findChain(bus)->input == SI_CHANNEL_UNASSIGNED, "Ignore bus input while unassigning output");
+        require(si_engine_set_chain_routing(e, bus, stereo, -99, limit), "Reassign bus output");
+        const auto insertCopy = si_engine_duplicate_chain(e, insert, "Insert copy", SI_CHANNEL_UNASSIGNED,
+                                                        SI_CHANNEL_UNASSIGNED, nullptr, 0);
+        const auto busCopy = si_engine_duplicate_chain(e, bus, "Bus copy", -99, SI_CHANNEL_UNASSIGNED, nullptr, 0);
+        for (const auto id : {insertCopy, busCopy})
+        {
+            const auto* copy = engine.core.findChain(id);
+            require(copy && copy->input == SI_CHANNEL_UNASSIGNED && copy->output == SI_CHANNEL_UNASSIGNED,
+                    "Duplicate supports unassigned physical routes");
+        }
+    }
+}
+
 void summingBusRouting()
 {
     SIEngine engine;
@@ -551,7 +692,7 @@ void summingBusRouting()
     require(bus > 0 && otherBus > 0 && core.findChain(bus)->input == -1, "Create buses");
     require(si_engine_add_bus(nullptr, "Invalid", true, 0) == -1
             && si_engine_add_bus(e, nullptr, true, 0) == -1
-            && si_engine_add_bus(e, "Invalid", true, -1) == -1, "Invalid bus creation");
+            && si_engine_add_bus(e, "Invalid", true, -2) == -1, "Invalid bus creation");
     require(si_engine_set_chain_output_bus(e, mono, bus)
             && si_engine_set_chain_output_bus(e, stereo, bus), "Route inserts to sum");
     require(!si_engine_set_chain_output_bus(e, bus, bus)
@@ -1369,6 +1510,11 @@ int main()
     test("Chain true bypass", [] { trueBypass(true); });
     test("Output safety", sanitize);
     test("Routing and summing", routing);
+    test("Unassigned mono insert routing", [] { unassignedInsertRouting(false); });
+    test("Unassigned stereo insert routing", [] { unassignedInsertRouting(true); });
+    test("Unassigned mono bus routing", [] { unassignedBusRouting(false); });
+    test("Unassigned stereo bus routing", [] { unassignedBusRouting(true); });
+    test("Unassigned routing validation", unassignedRoutingValidation);
     test("Summing bus routing", summingBusRouting);
     test("Summing bus controls", summingBusControls);
     test("PFL routing", pflRouting);

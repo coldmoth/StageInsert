@@ -85,26 +85,35 @@ private struct RackView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            TopBarView(engine: engine)
-            GeometryReader { proxy in
-                ScrollViewReader { reader in
-                    Group {
-                        if prefs.layout == .strips {
-                            strips(viewport: proxy.size)
-                                .onChange(of: prefs.stripWidth) { _, _ in
-                                    if let anchor { reader.scrollTo(anchor, anchor: .leading) }
-                                }
-                        } else {
-                            rows(viewport: proxy.size)
-                        }
+        ZStack {
+            rackContent
+                .disabled(isModalSheetPresented)
+                .allowsHitTesting(!isModalSheetPresented)
+                .accessibilityHidden(isModalSheetPresented)
+
+            if isModalSheetPresented {
+                Color.black.opacity(0.58)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: dismissActiveModal)
+                    .accessibilityHidden(true)
+
+                let shape = RoundedRectangle(cornerRadius: 6)
+                activeModal
+                    .background {
+                        Desk.surface
+                            .contentShape(Rectangle())
+                            .onTapGesture {}
                     }
-                    .onChange(of: engine.chains.map(\.id)) { old, ids in
-                        if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
-                            DispatchQueue.main.async { reader.scrollTo(id) }
-                        }
+                    .clipShape(shape)
+                    .contentShape(shape)
+                    .overlay {
+                        shape.strokeBorder(Desk.border, lineWidth: Desk.hairline)
+                            .allowsHitTesting(false)
                     }
-                }
+                    .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+                    .padding(24)
+                    .onExitCommand(perform: dismissActiveModal)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
@@ -127,13 +136,57 @@ private struct RackView: View {
             focus.update()
             DispatchQueue.main.async { focus.update() }
         }
-        .sheet(item: $engine.picking) { PluginPickerSheet(engine: engine, address: $0) }
-        .sheet(isPresented: $engine.showingPluginManager) { PluginPickerSheet(engine: engine, address: nil) }
-        .sheet(isPresented: $engine.showingIOMatrix) { IOMatrixView(engine: engine) }
         .onChange(of: prefs.previews) { _, enabled in
             if enabled { engine.captureOpenPreviews() }
         }
         .engineAlert(engine, when: !isModalSheetPresented)
+    }
+
+    @ViewBuilder
+    private var activeModal: some View {
+        if let address = engine.picking {
+            PluginPickerSheet(engine: engine, address: address, onDismiss: { engine.picking = nil })
+                .id(address)
+        } else if engine.showingPluginManager {
+            PluginPickerSheet(engine: engine, address: nil, onDismiss: { engine.showingPluginManager = false })
+        } else if engine.showingIOMatrix {
+            IOMatrixView(engine: engine, onDismiss: { engine.showingIOMatrix = false })
+        }
+    }
+
+    private func dismissActiveModal() {
+        if engine.picking != nil {
+            engine.picking = nil
+        } else if engine.showingPluginManager {
+            engine.showingPluginManager = false
+        } else {
+            engine.showingIOMatrix = false
+        }
+    }
+
+    private var rackContent: some View {
+        VStack(spacing: 0) {
+            TopBarView(engine: engine)
+            GeometryReader { proxy in
+                ScrollViewReader { reader in
+                    Group {
+                        if prefs.layout == .strips {
+                            strips(viewport: proxy.size)
+                                .onChange(of: prefs.stripWidth) { _, _ in
+                                    if let anchor { reader.scrollTo(anchor, anchor: .leading) }
+                                }
+                        } else {
+                            rows(viewport: proxy.size)
+                        }
+                    }
+                    .onChange(of: engine.chains.map(\.id)) { old, ids in
+                        if ids.count > old.count, let id = ids.last(where: { !old.contains($0) }) {
+                            DispatchQueue.main.async { reader.scrollTo(id) }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func strips(viewport: CGSize) -> some View {

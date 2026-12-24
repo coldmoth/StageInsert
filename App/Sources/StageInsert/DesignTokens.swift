@@ -2,6 +2,13 @@ import SwiftUI
 
 enum Desk {
     static let canvas = color(0x0E1013)
+    enum Radius {
+        static let control: CGFloat = 4
+        static let slot: CGFloat = 4
+        static let card: CGFloat = 5
+    }
+
+    static let bay = color(0x111418)
     static let surface = color(0x16191E)
     static let control = color(0x1F232A)
     static let active = color(0x282D36)
@@ -54,11 +61,17 @@ private struct DeskButtonBody: View {
     var body: some View {
         configuration.label
             .font(Desk.label.monospacedDigit())
-            .foregroundStyle(signal ?? (hovered ? Color.white : Desk.text))
+            .foregroundStyle(signal ?? (hovered ? Desk.text : Desk.secondary))
             .padding(.horizontal, 7)
             .frame(minHeight: 24)
-            .background(background)
-            .overlay(Rectangle().strokeBorder(signal ?? (hovered ? Desk.secondary : Desk.border), lineWidth: Desk.hairline))
+            .background(background, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
+            .overlay {
+                if let signal {
+                    RoundedRectangle(cornerRadius: Desk.Radius.control)
+                        .strokeBorder(signal.opacity(0.65), lineWidth: Desk.hairline)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
     }
@@ -67,5 +80,37 @@ private struct DeskButtonBody: View {
 struct DeskDivider: View {
     var body: some View {
         Rectangle().fill(Desk.border).frame(height: Desk.hairline)
+    }
+}
+
+struct DeskRemoveButton: View {
+    let size: CGFloat
+    let title: String
+    var backdrop: Color = .clear
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(hovered ? Desk.red : Desk.secondary)
+                .frame(width: size, height: size)
+                .background {
+                    RoundedRectangle(cornerRadius: Desk.Radius.control)
+                        .fill(backdrop)
+                        .overlay {
+                            if hovered {
+                                RoundedRectangle(cornerRadius: Desk.Radius.control)
+                                    .fill(Desk.red.opacity(0.18))
+                            }
+                        }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(title)
+        .help(title)
     }
 }

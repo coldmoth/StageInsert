@@ -34,7 +34,7 @@ extension EngineController {
     private func selectionControlTargets(_ targets: [Chain], when syncs: (LinkScope) -> Bool) -> [Chain] {
         var handledGroups = Set<Int>()
         return targets.filter {
-            guard let group = linkGroup(for: $0.id), syncs(group.scope) else { return true }
+            guard let group = linkGroup(for: $0.id), group.isActive, syncs(group.scope) else { return true }
             return handledGroups.insert(group.index).inserted
         }
     }
@@ -42,10 +42,12 @@ extension EngineController {
     func routeSelectedAscending(direction: RoutingDirection, startChannel: Int32) {
         let targets = selectedChainsOrdered
         let totalWidth = targets.reduce(Int32(0)) { $0 + routingWidth($1) }
-        guard !targets.isEmpty, startChannel >= 0, startChannel <= routingChannelCount(direction) - totalWidth else { return }
+        guard !targets.isEmpty,
+              startChannel == -1 || (startChannel >= 0 && startChannel <= routingChannelCount(direction) - totalWidth)
+        else { return }
         var cursor = startChannel
         let assignments = targets.map { chain in
-            defer { cursor += routingWidth(chain) }
+            defer { if cursor >= 0 { cursor += routingWidth(chain) } }
             return (chain, cursor)
         }
         applySelectedRouting(assignments, direction: direction)
@@ -54,7 +56,8 @@ extension EngineController {
     func routeSelectedSame(direction: RoutingDirection, channel: Int32) {
         let targets = selectedChainsOrdered
         guard let width = targets.map(routingWidth).max(),
-              channel >= 0, channel <= routingChannelCount(direction) - width else { return }
+              channel == -1 || (channel >= 0 && channel <= routingChannelCount(direction) - width)
+        else { return }
         applySelectedRouting(targets.map { ($0, channel) }, direction: direction)
     }
 
@@ -84,35 +87,52 @@ extension EngineController {
         return true
     }
 
+    func unassignOutput(for chain: Chain) {
+        applySelectedRouting([(chain, -1)], direction: .output)
+    }
+
     private func applySelectedRouting(_ assignments: [(Chain, Int32)], direction: RoutingDirection) {
-        let planned = assignments.compactMap { chain, channel -> (chain: Chain, oldInput: Int32, oldOutput: Int32, newInput: Int32, newOutput: Int32)? in
-            let input = direction == .input ? channel : chain.input
-            let output = direction == .output ? channel : chain.output
-            guard input != chain.input || output != chain.output else { return nil }
-            return (chain, chain.input, chain.output, input, output)
+        guard !showMode, let handle else { return }
+        let planned = assignments.filter { chain, channel in
+            if direction == .input { return !chain.isBus && channel != chain.input }
+            return channel != chain.output || (channel == -1 && chain.outputBusID != 0)
         }
         guard !planned.isEmpty else { return }
-        for item in planned {
-            let width = routingWidth(item.chain)
-            let inputValid = item.chain.isBus || (item.newInput >= 0 && item.newInput + width <= audio.input_channels)
-            let outputValid = item.newOutput >= 0 && item.newOutput + width <= audio.output_channels
-            guard inputValid, outputValid else {
-                error = "Could not change chain routing."
-                return
+        var applied: [(chain: Chain, input: Int32, output: Int32, bus: Int32)] = []
+        var failure: String?
+        for (chain, channel) in planned {
+            let input = direction == .input ? channel : chain.input
+            let output = direction == .output ? channel : chain.output
+            let previous = (chain, chain.input, chain.output, chain.outputBusID)
+            guard applyRouting(chain, stereo: chain.stereo, input: input, output: output) else {
+                failure = error ?? "Could not change chain routing."
+                break
+            }
+            applied.append(previous)
+            if direction == .output && channel == -1 && chain.outputBusID != 0 {
+                // Clear the stored hardware destination before disconnecting the bus.
+                guard si_engine_set_chain_output_bus(handle, chain.id, 0) else {
+                    failure = "Could not change the bus routing."
+                    break
+                }
+                chain.outputBusID = 0
             }
         }
-        var applied: [(chain: Chain, oldInput: Int32, oldOutput: Int32)] = []
-        for item in planned {
-            guard applyRouting(item.chain, stereo: item.chain.stereo, input: item.newInput, output: item.newOutput) else {
-                let failure = error
-                for previous in applied.reversed() {
-                    _ = applyRouting(previous.chain, stereo: previous.chain.stereo,
-                                     input: previous.oldInput, output: previous.oldOutput)
+        if let failure {
+            for previous in applied.reversed() {
+                if previous.chain.outputBusID != previous.bus {
+                    guard si_engine_set_chain_output_bus(handle, previous.chain.id, previous.bus) else {
+                        markDirty()
+                        continue
+                    }
+                    previous.chain.outputBusID = previous.bus
                 }
-                error = failure
-                return
+                if !applyRouting(previous.chain, stereo: previous.chain.stereo, input: previous.input, output: previous.output) {
+                    markDirty()
+                }
             }
-            applied.append((item.chain, item.oldInput, item.oldOutput))
+            error = failure
+            return
         }
         markDirty()
     }
@@ -125,5 +145,7 @@ extension EngineController {
 }
 
 func channelRoutingLabel(_ start: Int32, stereo: Bool) -> String {
-    stereo ? "\(start + 1)–\(start + 2)" : "\(start + 1)"
+    guard start >= 0 else { return "—" }
+    let first = Int(start) + 1
+    return stereo ? "\(first)–\(first + 1)" : "\(first)"
 }

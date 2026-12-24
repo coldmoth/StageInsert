@@ -40,4 +40,11 @@
   - [x] Packaging & CI: `scripts/package-dmg.sh` (arm64 DMG with `/Applications` symlink) and `.github/workflows/ci-release.yml` (macOS 15 CMake + CTest + `StageInsert.app` + DMG artifact & tag release).
 
 ## Open Review Items
-- None — Stage 3, Phase 2 (Buses & I/O Matrix), Phase 3 (PFL & Snapshots), and Phase 4 (Show Mode, Autosave & CI) all passed independent `gpt-6.1-terra` blind diff reviews with every Critical/Major finding fixed and verified.
+- None — Stage 3, Phase 2 (Buses & I/O Matrix), Phase 3 (PFL & Snapshots), Phase 4 (Show Mode, Autosave & CI), and Polish Stage 1 all passed independent `gpt-6.1-terra` blind diff reviews with every Critical/Major finding fixed and verified.
+
+## Approved Next Phases (Post-v1 Polish & Live Hardening)
+- [x] **Polish Stage 1 — UX Workflow & Pro-Audio UI Redesign:** Strips empty-space selection (incl. below slots in `ScrollView`); realistic semi-transparent slot drag ghost anchored at grab point; Studio One-style `⏻` Chain Bypass in `INSERTS` header (Strips & List), 3-button `Ø`/`MUTE`/`PFL` single row, neutral inactive `MUTE`; de-vibecode tonal hierarchy + 3–5 pt micro-radius; `.fullSizeContentView` plugin editor bar with draggable header & custom 28×28 `×` close + unified slot/channel `×`; `SI_CHANNEL_UNASSIGNED = -1` (C++ engine RT-safe, C ABI, `.stageinsert`, dropdowns, second-click unassign in I/O Matrix incl. bus outputs) + click-outside backdrop modal dismiss; Link UX upgrade (temporary 1-member groups, `lastUsedLinkGroupIndex` click-click-click L1 toggle, PKM group/settings menu, atomic in-channel Move/Swap/Reorder/Duplicate sync with overwrite confirmation & rollback).
+- [ ] **Polish Stage 2 — Concert Stability & Ultra-Low Latency:**
+  - macOS App Nap / idle sleep prevention (`ProcessInfo.beginActivity` while engine active).
+  - Output Safety Clamp (+NaN/Inf guard), USB audio device hot-unplug detection & auto-reconnect, honest CoreAudio Round-Trip Latency (RTL) + Peak DSP load in TopBar, CoreAudio Audio Workgroups (`os_workgroup_t`) multicore chain DSP, and C++ RT stress/soak tests.
+- *Explicitly deferred/skipped by user:* MIDI Snapshot/Bypass control.

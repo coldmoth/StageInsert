@@ -31,22 +31,27 @@ struct ChainRowView: View {
                 ChainRoutingView(chain: chain, engine: engine, inputs: inputs, outputs: outputs,
                                  isSelected: isSelected, selectedCount: selectedCount, compact: true)
                 ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest,
-                                   isDropTarget: $insertsDropTarget, compact: true)
+                                   isDropTarget: $insertsDropTarget, showsBypass: false)
             }.padding(.horizontal, 8).frame(width: 196)
             io(true)
-            GeometryReader { proxy in
-                if scrollInserts || visibleSlots > 8 {
-                    ScrollView(.horizontal) {
+            HStack(spacing: 3) {
+                ChainInsertsPowerButton(chain: chain, engine: engine)
+                GeometryReader { proxy in
+                    if scrollInserts || visibleSlots > 8 {
+                        ScrollView(.horizontal) {
+                            inserts(count: visibleSlots, height: slotHeight)
+                                .frame(width: max(CGFloat(visibleSlots) * 58, proxy.size.width))
+                        }
+                    } else {
                         inserts(count: visibleSlots, height: slotHeight)
-                            .frame(width: max(CGFloat(visibleSlots) * 58, proxy.size.width))
                     }
-                } else {
-                    inserts(count: visibleSlots, height: slotHeight)
                 }
-            }.frame(height: slotHeight)
+            }
+            .frame(height: slotHeight)
+            .background(Desk.bay, in: RoundedRectangle(cornerRadius: Desk.Radius.slot))
             io(false)
             VStack(spacing: 8) {
-                ChainSwitchesView(chain: chain, engine: engine, spacing: 2)
+                ChainSwitchesView(chain: chain, engine: engine)
                 HStack {
                     ChainLatencyView(chain: chain)
                     Spacer(minLength: 4)
@@ -57,38 +62,42 @@ struct ChainRowView: View {
         }
         .frame(height: rowHeight)
         .background {
-            Desk.surface
-                .overlay { Desk.blue.opacity(selected ? 0.09 : 0).allowsHitTesting(false) }
+            RoundedRectangle(cornerRadius: Desk.Radius.card)
+                .fill(Desk.surface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Desk.Radius.card)
+                        .fill(Desk.blue.opacity(selected ? 0.09 : 0))
+                        .allowsHitTesting(false)
+                }
                 .overlay {
                     ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
-                                           showHandCursor: false, onSelect: { engine.selectChain(chain, modifiers: $0) })
+                                           showHandCursor: false)
                 }
         }
         .overlay(alignment: .leading) {
             chain.accent.frame(width: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
-                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
                 }
         }
+        .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.card))
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
         .overlay {
             if insertsDropTarget && !engine.showMode {
-                Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
+                RoundedRectangle(cornerRadius: Desk.Radius.card).strokeBorder(Desk.blue, lineWidth: 2)
                     .overlay {
                         Text("Copy Inserts")
                             .font(Desk.label)
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Desk.canvas)
-                            .overlay(Rectangle().strokeBorder(Desk.blue, lineWidth: Desk.hairline))
+                            .background(Desk.bay, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
                             .foregroundStyle(Desk.blue)
                     }
                     .allowsHitTesting(false)
-            } else {
-                Rectangle().strokeBorder(selected ? Desk.blue.opacity(0.8) : Desk.border,
-                                         lineWidth: selected ? 1.5 : Desk.hairline)
+            } else if selected {
+                RoundedRectangle(cornerRadius: Desk.Radius.card)
+                    .strokeBorder(Desk.blue.opacity(0.8), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }

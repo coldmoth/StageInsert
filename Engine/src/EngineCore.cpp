@@ -19,7 +19,8 @@ auto findChainById(auto& chains, int32_t id)
 bool validRouting(bool stereo, int input, int output)
 {
     const int limit = std::numeric_limits<int>::max() - static_cast<int>(stereo);
-    return input >= 0 && output >= 0 && input <= limit && output <= limit;
+    return input >= SI_CHANNEL_UNASSIGNED && input <= limit
+        && output >= SI_CHANNEL_UNASSIGNED && output <= limit;
 }
 
 bool validSlot(int index)
@@ -431,13 +432,13 @@ int32_t EngineCore::addChain(const char* name, bool stereo, int input, int outpu
 
 int32_t EngineCore::addBus(const char* name, bool stereo, int output)
 {
-    return addChainImpl(name, stereo, -1, output, true);
+    return addChainImpl(name, stereo, SI_CHANNEL_UNASSIGNED, output, true);
 }
 
 int32_t EngineCore::addChainImpl(const char* name, bool stereo, int input, int output, bool isBus)
 {
     std::lock_guard lock(controlMutex);
-    if (!name || !validRouting(stereo, isBus ? 0 : input, output) || nextId > std::numeric_limits<int32_t>::max())
+    if (!name || !validRouting(stereo, input, output) || nextId > std::numeric_limits<int32_t>::max())
         return -1;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     const auto id = static_cast<int32_t>(nextId);
@@ -707,11 +708,15 @@ bool EngineCore::routeChain(int32_t id, bool stereo, int input, int output)
 {
     std::lock_guard lock(controlMutex);
     const auto* current = findChain(id);
-    if (!current || !validRouting(stereo, current->isBus ? 0 : input, output))
+    if (!current)
+        return false;
+    if (current->isBus)
+        input = SI_CHANNEL_UNASSIGNED;
+    if (!validRouting(stereo, input, output))
         return false;
     auto next = std::make_unique<AudioSnapshot>(graph.current());
     auto& chain = *findChainById(next->chains, id);
-    chain.input = chain.isBus ? -1 : input;
+    chain.input = input;
     chain.output = output;
     chain.width = stereo ? 2 : 1;
     publishGraph(std::move(next));
@@ -1183,7 +1188,9 @@ int EngineCore::duplicateChain(int src, const char* name, int input, int output)
     const auto* source = findChain(src);
     if (!source)
         return SI_COPY_ERR_INVALID_SOURCE;
-    if (!name || !validRouting(source->width == 2, source->isBus ? 0 : input, output)
+    if (source->isBus)
+        input = SI_CHANNEL_UNASSIGNED;
+    if (!name || !validRouting(source->width == 2, input, output)
         || nextId > std::numeric_limits<int32_t>::max())
         return SI_COPY_ERR_INVALID_DESTINATION;
     auto state = std::make_shared<ChainState>(sampleRate);
@@ -1198,7 +1205,7 @@ int EngineCore::duplicateChain(int src, const char* name, int input, int output)
     state->wetDryRamp.setCurrentAndTargetValue(state->wetDry.load());
     state->bypassRamp.setCurrentAndTargetValue(state->bypassed ? 0 : 1);
     const auto id = static_cast<int32_t>(nextId);
-    Chain duplicate{id, source->isBus ? -1 : input, output, source->width, juce::String::fromUTF8(name), state};
+    Chain duplicate{id, input, output, source->width, juce::String::fromUTF8(name), state};
     duplicate.isBus = source->isBus;
     duplicate.outputBusId = source->outputBusId;
     if (auto result = cloneSlots(*source, duplicate))

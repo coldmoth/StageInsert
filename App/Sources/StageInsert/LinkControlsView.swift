@@ -19,11 +19,7 @@ struct ChannelLinkButton: View {
 
     var body: some View {
         Button {
-            if readyToLink || linkGroup != nil {
-                engine.toggleChannelLink(for: chain)
-            } else {
-                openSettings()
-            }
+            engine.toggleChannelLink(for: chain)
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "link")
@@ -33,24 +29,32 @@ struct ChannelLinkButton: View {
             .foregroundStyle(tint)
             .padding(.horizontal, 4)
             .frame(minWidth: 24, minHeight: 24)
-            .background(hovered ? Desk.active : Desk.control)
-            .overlay(Rectangle().strokeBorder(linkGroup?.color ?? Desk.border, lineWidth: Desk.hairline))
-            .contentShape(Rectangle())
+            .background(hovered ? Desk.active : Desk.control, in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(linkGroup?.color ?? Desk.border, lineWidth: Desk.hairline))
+            .contentShape(RoundedRectangle(cornerRadius: 4))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityLabel(linkGroup.map { "Link group \($0.label)" } ?? "Channel Link")
         .help(linkGroup.map { "Linked to \($0.label)" } ?? "Channel Link")
         .contextMenu {
-            if selectedCount >= 2 {
-                ForEach(engine.linkGroups) { group in
+            ForEach(engine.linkGroups) { group in
+                if readyToLink {
                     Button("Link Selected to \(group.label)") {
                         engine.setLinkGroup(group.index, members: engine.selectedChainIDs)
+                    }
+                } else if linkGroup?.index == group.index {
+                    Button("Linked to \(group.label)", systemImage: "checkmark") {}
+                        .disabled(true)
+                } else {
+                    Button("Link This Channel to \(group.label)") {
+                        let members = engine.linkGroups[group.index].memberIDs
+                        engine.setLinkGroup(group.index, members: members.union([chain.id]))
                     }
                 }
             }
             if let group = linkGroup {
-                if selectedCount >= 2 { Divider() }
+                Divider()
                 Button("Select Group \(group.label)") { engine.selectLinkGroup(group.index) }
                 Button("Unlink This Channel") {
                     if let current = engine.linkGroup(for: chain.id) {
@@ -59,6 +63,7 @@ struct ChannelLinkButton: View {
                 }
                 Button("Clear Group \(group.label)") { engine.setLinkGroup(group.index, members: []) }
             }
+            Divider()
             Button("Link Settings…", action: openSettings)
         }
         .popover(isPresented: $showSettings, arrowEdge: .bottom) {
@@ -67,7 +72,8 @@ struct ChannelLinkButton: View {
     }
 
     private func openSettings() {
-        tab = engine.linkGroup(for: chain.id)?.index ?? 0
+        tab = engine.linkGroup(for: chain.id)?.index ?? engine.lastUsedLinkGroupIndex
+        engine.lastUsedLinkGroupIndex = tab
         showSettings = true
     }
 }
@@ -83,23 +89,22 @@ struct LinkSettingsPopover: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
                 ForEach(engine.linkGroups) { candidate in
-                    Button { selectedTab = candidate.index } label: {
+                    Button {
+                        selectedTab = candidate.index
+                        engine.lastUsedLinkGroupIndex = candidate.index
+                    } label: {
                         HStack(spacing: 4) {
                             Text(candidate.label).foregroundStyle(candidate.color)
-                            if candidate.isActive {
+                            if candidate.hasMembers {
                                 Text("\(candidate.memberIDs.count)")
                                     .padding(.horizontal, 3)
-                                    .background(Desk.canvas)
+                                    .background(Desk.canvas, in: RoundedRectangle(cornerRadius: 4))
                             }
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(DeskButton(signal: candidate.index == selectedTab ? candidate.color : nil))
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(candidate.color)
-                            .opacity(candidate.index == selectedTab || candidate.isActive ? 1 : 0.35)
-                            .frame(height: Desk.hairline)
-                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .accessibilityAddTraits(candidate.index == selectedTab ? .isSelected : [])
                 }
             }
@@ -109,9 +114,14 @@ struct LinkSettingsPopover: View {
                     engine.setLinkGroup(selectedTab, members: engine.selectedChainIDs)
                 }
                 .disabled(selectedCount < 2)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
                 Spacer(minLength: 0)
-                Button("Select") { engine.selectLinkGroup(selectedTab) }.disabled(!group.isActive)
-                Button("Clear") { engine.setLinkGroup(selectedTab, members: []) }.disabled(!group.isActive)
+                Button("Select") { engine.selectLinkGroup(selectedTab) }
+                    .disabled(!group.hasMembers)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Button("Clear") { engine.setLinkGroup(selectedTab, members: []) }
+                    .disabled(!group.hasMembers)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(DeskButton())
 

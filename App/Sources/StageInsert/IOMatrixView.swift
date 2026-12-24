@@ -7,6 +7,7 @@ struct IOMatrixView: View {
     }
 
     @ObservedObject var engine: EngineController
+    var onDismiss: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var tab = Tab.inputs
 
@@ -47,22 +48,28 @@ struct IOMatrixView: View {
                     .foregroundStyle(Desk.amber)
                     .padding(.horizontal, 6)
                     .frame(height: 24)
-                    .overlay(Rectangle().strokeBorder(Desk.amber.opacity(0.5), lineWidth: Desk.hairline))
+                    .background(Desk.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
                     .fixedSize()
             } else {
                 Button("+ Chain") { engine.addChain() }
                     .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .accessibilityLabel("Add Chain")
                 Button("+ Bus") { if !engine.showMode { engine.addBus() } }
                     .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .accessibilityLabel("Add Bus")
                 Button("Auto 1:1") { if !engine.showMode { engine.autoPatchOneToOne() } }
                     .buttonStyle(DeskButton())
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                     .disabled(required == 0)
                     .help("Patch insert chains directly to matching hardware inputs and outputs in rack order. Requires \(required) channels in each direction.")
             }
-            Button("Close") { dismiss() }
+            Button("Close") {
+                if let onDismiss { onDismiss() } else { dismiss() }
+            }
                 .buttonStyle(DeskButton())
+                .clipShape(RoundedRectangle(cornerRadius: 4))
                 .keyboardShortcut(.cancelAction)
         }
         .padding(12)
@@ -149,14 +156,13 @@ struct IOMatrixView: View {
                 Text("×\(count)")
                     .foregroundStyle(Desk.amber)
                     .padding(.horizontal, 3)
-                    .overlay(Rectangle().strokeBorder(Desk.amber, lineWidth: Desk.hairline))
+                    .background(Desk.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
                     .accessibilityLabel("\(count) sources summed")
             }
         }
         .padding(.horizontal, 3)
         .frame(width: width, height: 36)
-        .background(Desk.surface)
-        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+        .background(Desk.surface, in: RoundedRectangle(cornerRadius: 5))
         .help(title)
     }
 
@@ -171,6 +177,7 @@ struct IOMatrixView: View {
         }
         .frame(width: nameWidth, height: 28)
         .background(Desk.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 5))
         .help(chain.name)
     }
 
@@ -178,33 +185,53 @@ struct IOMatrixView: View {
                               input: Bool) -> some View {
         let start = input ? chain.input : chain.output
         let end = channelCount - (chain.stereo ? 2 : 1)
-        let current = (input || chain.outputBusID == 0) && start <= end
-        let left = current && channel == start
-        let right = current && chain.stereo && channel > 0 && channel - 1 == start
-        let active = left || right
+        let active = coversHardwareChannel(chain, channel: channel, lastStart: end, input: input)
+        let left = channel == start
         let target = channelRoutingLabel(channel, stereo: chain.stereo)
-        let help = channel <= end
-            ? "Patch \(chain.name) \(input ? "from hardware input" : "to hardware output") \(target)"
-            : "No adjacent channel for the stereo pair"
+        let help: String
+        if active {
+            help = "Unassign \(chain.name) \(input ? "input" : "output")"
+        } else if channel <= end {
+            help = "Patch \(chain.name) \(input ? "from hardware input" : "to hardware output") \(target)"
+        } else {
+            help = "No adjacent channel for the stereo pair"
+        }
         return MatrixPatchCell(width: hardwareWidth, active: active, shared: active && shared,
-                               enabled: !engine.showMode && channel <= end, label: active ? (chain.stereo ? (left ? "L" : "R") : "●") : "",
+                               enabled: !engine.showMode && (active || channel <= end),
+                               label: active ? (chain.stereo ? (left ? "L" : "R") : "●") : "",
                                help: help) {
             guard !engine.showMode else { return }
+            let clear = coversHardwareChannel(chain, channel: channel, lastStart: end, input: input)
+            guard clear || channel <= end else { return }
             if input {
-                if chain.input != channel {
-                    engine.route(chain, stereo: chain.stereo, input: channel, output: chain.output)
-                }
+                engine.route(chain, stereo: chain.stereo, input: clear ? -1 : channel, output: chain.output)
+            } else if clear {
+                engine.unassignOutput(for: chain)
             } else {
                 engine.routeToHardware(chain, output: channel)
             }
         }
     }
 
+    private func coversHardwareChannel(_ chain: Chain, channel: Int32, lastStart: Int32, input: Bool) -> Bool {
+        let start = input ? chain.input : chain.output
+        guard (input || chain.outputBusID == 0), start >= 0, start <= lastStart else { return false }
+        return channel == start || (chain.stereo && channel - start == 1)
+    }
+
     private func busCell(_ chain: Chain, bus: Chain) -> some View {
-        MatrixPatchCell(width: busWidth, active: chain.outputBusID == bus.id, shared: false,
-                        enabled: !engine.showMode && !chain.isBus, hatched: chain.isBus, label: chain.outputBusID == bus.id ? "●" : "",
-                        help: chain.isBus ? "Bus-to-bus routing disabled to prevent feedback loops" : "Route \(chain.name) to \(bus.name)") {
-            if !engine.showMode { engine.setOutputBus(chain, busID: bus.id) }
+        let active = chain.outputBusID == bus.id
+        let help = chain.isBus ? "Bus-to-bus routing disabled to prevent feedback loops"
+            : active ? "Unassign \(chain.name) output" : "Route \(chain.name) to \(bus.name)"
+        return MatrixPatchCell(width: busWidth, active: active, shared: false,
+                               enabled: !engine.showMode && !chain.isBus, hatched: chain.isBus,
+                               label: active ? "●" : "", help: help) {
+            guard !engine.showMode, !chain.isBus else { return }
+            if chain.outputBusID == bus.id {
+                engine.unassignOutput(for: chain)
+            } else {
+                engine.setOutputBus(chain, busID: bus.id)
+            }
         }
     }
 }
@@ -250,10 +277,12 @@ private struct MatrixPatchCell: View {
                             context.stroke(lines, with: .color(Desk.border), lineWidth: Desk.hairline)
                         }
                     }
-                    Rectangle().strokeBorder(shared ? Desk.amber : Desk.border,
-                                             lineWidth: shared ? 2 * Desk.hairline : Desk.hairline)
+                    if shared {
+                        RoundedRectangle(cornerRadius: 4).strokeBorder(Desk.amber, lineWidth: 2 * Desk.hairline)
+                    }
                 }
-                .contentShape(Rectangle())
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .contentShape(RoundedRectangle(cornerRadius: 4))
         }
         .buttonStyle(.plain)
         .disabled(!enabled)

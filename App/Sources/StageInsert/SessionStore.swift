@@ -262,9 +262,7 @@ extension EngineController {
             linkedChainIndices: nil,
             linkGroups: linkGroups.map { group in
                 SessionLinkGroup(index: group.index,
-                                 chainIndices: group.isActive
-                                     ? chains.indices.filter { group.memberIDs.contains(chains[$0].id) }
-                                     : [],
+                                 chainIndices: chains.indices.filter { group.memberIDs.contains(chains[$0].id) },
                                  scope: group.scope)
             },
             pflOutputChannel: pflOutputChannel,
@@ -407,8 +405,8 @@ extension EngineController {
 
         var restoredChainIDs: [Int: Int32] = [:]
         for (index, savedChain) in session.chains.enumerated() {
-            let safeInput = max(0, savedChain.input)
-            let safeOutput = max(0, savedChain.output)
+            let safeInput = max(-1, savedChain.input)
+            let safeOutput = max(-1, savedChain.output)
             let isBus = savedChain.isBus == true
             let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (isBus ? "Bus" : "Insert") : savedChain.name

@@ -11,6 +11,7 @@ extern "C" {
 typedef struct SIEngine SIEngine;
 enum { SI_MAX_SLOTS_PER_CHAIN = 16 };
 enum { SI_MAX_LINK_GROUPS = 4 };
+#define SI_CHANNEL_UNASSIGNED (-1)
 
 typedef struct {
     char name[128];
@@ -97,9 +98,11 @@ int32_t si_engine_get_blacklist_count(SIEngine* engine);
 bool si_engine_clear_plugin_blacklist(SIEngine* engine);
 int32_t si_engine_get_plugin_count(SIEngine* engine);
 bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* out_info);
-/* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor. */
+/* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor.
+   Pass SI_CHANNEL_UNASSIGNED (-1) to unassign either physical input or output. */
 int32_t si_engine_add_chain(SIEngine* engine, const char* name, bool is_stereo, int32_t input_channel, int32_t output_channel);
-/* Creates a hardware-output summing bus. Returns its positive chain ID, or -1 on error. */
+/* Creates a summing bus. Pass SI_CHANNEL_UNASSIGNED (-1) to unassign its physical output.
+   Returns its positive chain ID, or -1 on error. */
 int32_t si_engine_add_bus(SIEngine* engine, const char* name, bool is_stereo, int32_t output_channel);
 /* Routes an insert chain to a bus. Pass 0 to restore the chain's hardware output. */
 bool si_engine_set_chain_output_bus(SIEngine* engine, int32_t chain_id, int32_t bus_id);
@@ -113,6 +116,7 @@ bool si_engine_set_link_group(SIEngine* engine, int32_t group_index, const int32
 bool si_engine_set_linked_chains(SIEngine* engine, const int32_t* chain_ids, int32_t count);
 /* Message thread only. Mirrors queued linked plugin parameter changes to matching peer slots. */
 void si_engine_pump_link_events(SIEngine* engine);
+/* Pass SI_CHANNEL_UNASSIGNED (-1) to unassign physical input or output. Bus input is ignored. */
 bool si_engine_set_chain_routing(SIEngine* engine, int32_t chain_id, bool is_stereo, int32_t input_channel, int32_t output_channel);
 bool si_engine_set_chain_params(SIEngine* engine, int32_t chain_id, float trim_db, bool invert_phase, bool muted, bool bypassed, float wet_dry);
 /* Selects a stereo output pair starting at output_channel, or -1 to disable hardware output.

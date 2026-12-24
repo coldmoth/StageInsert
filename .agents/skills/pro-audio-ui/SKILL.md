@@ -11,7 +11,7 @@ StageInsert is a live sound engineering tool. Every pixel must earn its place on
 
 ## Visual Direction
 - **Language:** 100% English UI labels, concise pro-audio terminology (`IN`, `OUT`, `TRIM`, `Ø`, `BYP`, `PFL`, `BUS`, `PDC`, `SNAP`).
-- **Aesthetic:** Matte dark studio hardware / Apple Logic Pro / FabFilter clarity. Flat, tactile, razor-sharp 1px borders, high legibility in low-light venues.
+- **Aesthetic:** Matte dark studio hardware / Apple Logic Pro / FabFilter clarity. Flat, tactile controls, slots, and cards with subtle 3–5 pt corner radii. Use tonal contrast between recessed bays, strip surfaces, and elevated controls. Reserve hairlines for major dividers and interactive states.
 - **Zero AI-Slop Policy (Strictly Forbidden):**
   - No neon purple/cyan/magenta gradients, glowing orbs, or rainbow accents.
   - No oversized rounded dashboard cards with excessive padding or decorative shadows.
@@ -20,6 +20,7 @@ StageInsert is a live sound engineering tool. Every pixel must earn its place on
 
 ## Color Tokens
 - **Canvas Background:** `#0E1013`
+- **Recessed Bay / Empty Slot:** `#111418`
 - **Rack / Strip Surface:** `#16191E`
 - **Elevated Slot / Control:** `#1F232A`
 - **Hover / Active Surface:** `#282D36`

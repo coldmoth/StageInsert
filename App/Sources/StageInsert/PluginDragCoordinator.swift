@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum SlotCue: Equatable {
@@ -27,6 +28,7 @@ struct PluginDragCoordinator: NSViewRepresentable {
     let engine: EngineController
     let index: Int
     let list: Bool
+    let previewImage: CGImage?
     @Binding var cue: SlotCue?
 
     func makeNSView(context: Context) -> Surface { Surface(self) }
@@ -73,15 +75,65 @@ struct PluginDragCoordinator: NSViewRepresentable {
             let item = NSPasteboardItem()
             guard let data = try? JSONEncoder().encode(payload), item.setData(data, forType: Self.type) else { return }
             let drag = NSDraggingItem(pasteboardWriter: item)
-            let image = NSImage(size: NSSize(width: 128, height: 24))
-            image.lockFocus()
-            NSColor.darkGray.setFill()
-            NSRect(origin: .zero, size: image.size).fill()
-            (slot.name as NSString).draw(at: NSPoint(x: 5, y: 5), withAttributes: [.foregroundColor: NSColor.white])
-            image.unlockFocus()
-            let point = convert(q, from: nil)
-            drag.setDraggingFrame(NSRect(x: point.x + 8, y: point.y + 8, width: 128, height: 24), contents: image)
-            beginDraggingSession(with: [drag], event: event, source: self)
+            let card = dragCard(for: slot, preview: owner.previewImage)
+            drag.setDraggingFrame(bounds, contents: card)
+            beginDraggingSession(with: [drag], event: start, source: self)
+        }
+
+        private func dragCard(for slot: Slot, preview: CGImage?) -> NSImage {
+            let name = slot.name
+            let bypassed = slot.bypassed
+            let radius = Desk.Radius.slot
+            // AppKit draws this representation at the drag display's backing scale.
+            return NSImage(size: bounds.size, flipped: false) { rect in
+                guard let context = NSGraphicsContext.current?.cgContext else { return false }
+                let card = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+                context.saveGState()
+                context.setAlpha(0.88)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+
+                NSColor(Desk.color(0x1E222A)).setFill()
+                card.fill()
+                if let preview {
+                    let scale = max(rect.width / CGFloat(preview.width), rect.height / CGFloat(preview.height))
+                    let size = CGSize(width: CGFloat(preview.width) * scale, height: CGFloat(preview.height) * scale)
+                    let crop = CGRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2,
+                                      width: size.width, height: size.height)
+                    context.saveGState()
+                    card.addClip()
+                    context.interpolationQuality = .high
+                    context.draw(preview, in: crop)
+                    NSColor(Desk.canvas).withAlphaComponent(0.48).setFill()
+                    rect.fill()
+                    context.restoreGState()
+                }
+
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineBreakMode = .byTruncatingTail
+                let title = NSAttributedString(string: name, attributes: [
+                    .foregroundColor: NSColor(Desk.text),
+                    .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                    .paragraphStyle: paragraph
+                ])
+                let textHeight = ceil(title.size().height)
+                let baselineAreaY = preview == nil ? rect.midY - textHeight / 2 : rect.minY + 4
+                let titleRect = CGRect(x: rect.minX + 6, y: baselineAreaY,
+                                       width: max(0, rect.width - (bypassed ? 21 : 12)), height: textHeight)
+                title.draw(with: titleRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                if bypassed {
+                    NSColor(Desk.amber).setFill()
+                    NSBezierPath(ovalIn: CGRect(x: rect.maxX - 11, y: titleRect.midY - 2.5, width: 5, height: 5)).fill()
+                }
+
+                NSColor(Desk.blue).withAlphaComponent(0.75).setStroke()
+                let edge = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                                        xRadius: radius - 0.5, yRadius: radius - 0.5)
+                edge.lineWidth = 1
+                edge.stroke()
+                context.endTransparencyLayer()
+                context.restoreGState()
+                return true
+            }
         }
 
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -131,19 +183,33 @@ struct PluginDragCoordinator: NSViewRepresentable {
                 return index == drag.sourceIndex || engine.reorderSlot(from: drag.address, to: SlotAddress(chain: chain.id, index: index))
             case .move, .swap:
                 return engine.moveSlot(from: drag.address, to: target)
-            case .copy:
-                return engine.copySlot(from: drag.address, to: target, allowOverwrite: false)
-            case .replace:
-                guard let slot else { return false }
-                let message = "Replace \"\(slot.name)\" on \"\(chain.name)\" with a copy of \"\(name)\"?"
-                let controller = engine
-                DispatchQueue.main.async {
-                    guard !controller.showMode, controller.graphRevision == drag.graphRevision, confirmReplacement(message),
-                          controller.graphRevision == drag.graphRevision else { return }
-                    controller.copySlot(from: drag.address, to: target, allowOverwrite: true)
-                }
-                return true
+            case .copy, .replace:
+                return copyWithConfirmation(from: drag.address, to: target, name: name, revision: drag.graphRevision)
             }
+        }
+
+        @discardableResult
+        private func copyWithConfirmation(from source: SlotAddress, to target: SlotAddress, name: String, revision: UInt64) -> Bool {
+            let targets = engine.linkedCopyOverwriteTargets(from: source, to: target)
+            guard let first = targets.first else {
+                return engine.copySlot(from: source, to: target, allowOverwrite: false)
+            }
+            let message: String
+            if targets.count == 1 {
+                message = "Replace \"\(first.pluginName)\" on \"\(first.chainName)\" with a copy of \"\(name)\"?"
+            } else {
+                let channels = targets.map(\.chainName).joined(separator: ", ")
+                message = "Replace existing plugins at slot \(target.index + 1) on \(channels) with a copy of \"\(name)\"?"
+            }
+            let controller = engine
+            let linkGroup = source.chain == target.chain ? controller.linkGroup(for: target.chain) : nil
+            DispatchQueue.main.async {
+                guard !controller.showMode, controller.graphRevision == revision, confirmReplacement(message),
+                      !controller.showMode, controller.graphRevision == revision,
+                      source.chain != target.chain || controller.linkGroup(for: target.chain) == linkGroup else { return }
+                controller.copySlot(from: source, to: target, allowOverwrite: true)
+            }
+            return true
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
@@ -177,12 +243,13 @@ struct PluginDragCoordinator: NSViewRepresentable {
             if let slot { engine.setSlotBypass(address, chain: chain, bypassed: !slot.bypassed) }
         }
         @objc private func duplicateSlot() {
-            guard !engine.showMode else { return }
+            guard !engine.showMode, let slot else { return }
             let count = chain.slots.count
             for offset in 1..<count {
                 let index = (owner.index + offset) % count
                 if chain.slots[index] == nil {
-                    engine.copySlot(from: address, to: SlotAddress(chain: chain.id, index: Int32(index)), allowOverwrite: false)
+                    let target = SlotAddress(chain: chain.id, index: Int32(index))
+                    copyWithConfirmation(from: address, to: target, name: slot.name, revision: engine.graphRevision)
                     return
                 }
             }

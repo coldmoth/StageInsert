@@ -29,12 +29,15 @@ struct ChainInsertsHeader: View {
     let engine: EngineController
     @Binding var renameRequest: Int
     @Binding var isDropTarget: Bool
-    var compact = false
+    var showsBypass = true
 
     private var occupiedCount: Int { chain.slots.compactMap { $0 }.count }
 
     var body: some View {
-        ZStack {
+        HStack(spacing: 0) {
+            if showsBypass {
+                ChainInsertsPowerButton(chain: chain, engine: engine)
+            }
             HStack(spacing: 4) {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 8, weight: .semibold))
@@ -46,22 +49,43 @@ struct ChainInsertsHeader: View {
                 Spacer(minLength: 0)
             }
             .padding(.leading, 6)
-            .padding(.trailing, 22)
-
-            ChainInsertsDragSurface(chain: chain, engine: engine, isDropTarget: $isDropTarget)
-                .padding(.trailing, 20)
-                .help(occupiedCount > 0
-                      ? "Drag onto another channel to copy all inserts"
-                      : "Drop another channel's INSERTS header here to copy plugins")
-
-            HStack {
-                Spacer(minLength: 0)
-                ChainActionsMenu(chain: chain, engine: engine, renameRequest: $renameRequest)
+            .frame(height: showsBypass ? 24 : 20)
+            .overlay {
+                ChainInsertsDragSurface(chain: chain, engine: engine, isDropTarget: $isDropTarget)
+                    .help(occupiedCount > 0
+                          ? "Drag onto another channel to copy all inserts"
+                          : "Drop another channel's INSERTS header here to copy plugins")
             }
+            ChainActionsMenu(chain: chain, engine: engine, renameRequest: $renameRequest)
         }
-        .frame(height: compact ? 20 : 22)
-        .background(isDropTarget ? Desk.blue.opacity(0.22) : Desk.control)
-        .overlay(Rectangle().strokeBorder(isDropTarget ? Desk.blue : Desk.border, lineWidth: Desk.hairline))
+        .background(isDropTarget ? Desk.blue.opacity(0.22) : Desk.control,
+                    in: RoundedRectangle(cornerRadius: Desk.Radius.control))
+    }
+}
+
+struct ChainInsertsPowerButton: View {
+    @ObservedObject var chain: Chain
+    let engine: EngineController
+    @State private var hovered = false
+
+    private var title: String { chain.bypassed ? "Enable Inserts Chain (Bypassed)" : "Bypass Inserts Chain" }
+
+    var body: some View {
+        Button {
+            engine.setParams(chain, bypassed: !chain.bypassed)
+        } label: {
+            Image(systemName: "power")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(chain.bypassed ? Desk.canvas : Desk.text)
+                .frame(width: 24, height: 24)
+                .background(chain.bypassed ? Desk.amber : hovered ? Desk.active : Desk.control,
+                            in: RoundedRectangle(cornerRadius: Desk.Radius.control))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(title)
+        .help(title)
     }
 }
 
@@ -302,8 +326,7 @@ struct ChainActionsMenu: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 20, height: 20)
-        .background(hovered ? Desk.active : Color.clear)
-        .overlay(Rectangle().strokeBorder(hovered ? Desk.secondary : Color.clear, lineWidth: Desk.hairline))
+        .background(hovered ? Desk.active : Color.clear, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
         .onHover { hovered = $0 }
         .help("Channel actions")
     }
@@ -312,21 +335,11 @@ struct ChainActionsMenu: View {
 struct ChannelDeleteButton: View {
     let chain: Chain
     let engine: EngineController
-    @State private var hovered = false
 
     var body: some View {
-        Button { deleteChannel(chain, engine: engine) } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(hovered ? Desk.red : Desk.secondary)
-                .frame(width: 20, height: 20)
-                .background(hovered ? Desk.red.opacity(0.14) : Desk.control)
-                .overlay(Rectangle().strokeBorder(hovered ? Desk.red.opacity(0.75) : Desk.border, lineWidth: Desk.hairline))
-                .contentShape(Rectangle())
+        DeskRemoveButton(size: 24, title: "Delete channel") {
+            deleteChannel(chain, engine: engine)
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help("Delete channel")
     }
 }
 

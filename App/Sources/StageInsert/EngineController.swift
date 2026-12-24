@@ -140,6 +140,12 @@ final class EngineController: ObservableObject {
     @Published private(set) var selectedChainIDs: Set<Int32> = []
     private(set) var selectionAnchorID: Int32?
     @Published var linkGroups = (0..<Int(SI_MAX_LINK_GROUPS)).map { ChannelLinkGroup(index: $0) }
+    @Published var lastUsedLinkGroupIndex = 0 {
+        didSet {
+            let clamped = min(max(0, lastUsedLinkGroupIndex), max(0, linkGroups.count - 1))
+            if clamped != lastUsedLinkGroupIndex { lastUsedLinkGroupIndex = clamped }
+        }
+    }
     @Published private(set) var devices: [AudioDevice] = []
     @Published private(set) var plugins: [Plugin] = []
     @Published private(set) var audio = SIAudioStatus()
@@ -604,10 +610,18 @@ final class EngineController: ObservableObject {
         guard !showMode else { return false }
         let affectedIndices = min(from.index, to.index)...max(from.index, to.index)
         guard let handle, from.chain == to.chain, let chain = chains.first(where: { $0.id == from.chain }),
-              !loadingSlots.keys.contains(where: { $0.chain == from.chain && affectedIndices.contains($0.index) }),
-              si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
+              !loadingSlots.keys.contains(where: { $0.chain == from.chain && affectedIndices.contains($0.index) })
+        else { return false }
+        let blocked = linkedOrderBlockedPeers(from: from, to: to, chain: chain, reorder: true)
+        guard blocked.isEmpty else {
+            error = "Wait for plugins to finish loading on \(blocked.joined(separator: ", "))."
+            return false
+        }
+        guard si_engine_reorder_slot(handle, from.chain, from.index, to.index) else { return false }
         refreshSlots(chain)
+        let synced = syncLinkedSlotOrder(from: from, to: to, chain: chain, reorder: true)
         windows.reconcile()
+        guard synced else { return false }
         markDirty()
         return true
     }
@@ -617,16 +631,30 @@ final class EngineController: ObservableObject {
         guard !showMode else { return false }
         guard let handle, from != to, loadingSlots[from] == nil, loadingSlots[to] == nil,
               let chain = chains.first(where: { $0.id == to.chain }) else { return false }
-        var message = [CChar](repeating: 0, count: 512)
         guard let source = chains.first(where: { $0.id == from.chain }),
               source.slots.indices.contains(Int(from.index)), chain.slots.indices.contains(Int(to.index)) else { return false }
+        if from.chain == to.chain, linkedPeers(of: chain, when: \.inserts).contains(where: {
+            loadingSlots[SlotAddress(chain: $0.id, index: to.index)] != nil
+        }) {
+            error = "Wait for plugins to finish loading on linked channels."
+            return false
+        }
+        guard allowOverwrite || linkedCopyOverwriteTargets(from: from, to: to).isEmpty else { return false }
+        var message = [CChar](repeating: 0, count: 512)
         let old = chain.slots[Int(to.index)]
+        let preview = source.slots[Int(from.index)].flatMap { previews.image($0.instanceID) }
         if allowOverwrite { windows.close(to) }
         guard si_engine_copy_slot(handle, from.chain, from.index, to.chain, to.index, allowOverwrite, &message, 512) == 0
         else { error = String(cString: message); return false }
         refreshSlots(chain)
         if let old { previews.invalidate(old.instanceID) }
-        previews.copy(source.slots[Int(from.index)], to: chain.slots[Int(to.index)])
+        if let preview, let clone = chain.slots[Int(to.index)] {
+            previews.storeShared(preview, for: clone.instanceID, pluginIdentifier: clone.pluginIdentifier)
+        }
+        if from.chain == to.chain {
+            syncLinkedSlotCopies(from: from, to: to, chain: chain, preview: preview)
+            windows.reconcile()
+        }
         markDirty()
         return true
     }
@@ -771,13 +799,27 @@ final class EngineController: ObservableObject {
               source.slots.indices.contains(Int(from.index)),
               source.slots[Int(from.index)] != nil,
               destination.slots.indices.contains(Int(to.index)) else { return false }
+        if from.chain == to.chain {
+            let blocked = linkedOrderBlockedPeers(from: from, to: to, chain: source, reorder: false)
+            guard blocked.isEmpty else {
+                error = "Wait for plugins to finish loading on \(blocked.joined(separator: ", "))."
+                return false
+            }
+        }
         guard si_engine_move_slot(handle, from.chain, from.index, to.chain, to.index) else {
             error = "Could not move the plugin."
             return false
         }
         refreshSlots(source)
-        if source !== destination { refreshSlots(destination) }
+        let synced: Bool
+        if source === destination {
+            synced = syncLinkedSlotOrder(from: from, to: to, chain: source, reorder: false)
+        } else {
+            refreshSlots(destination)
+            synced = true
+        }
         windows.reconcile()
+        guard synced else { return false }
         markDirty()
         return true
     }

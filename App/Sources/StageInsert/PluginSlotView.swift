@@ -54,7 +54,9 @@ struct PluginSlotView: View {
                             .foregroundStyle(Desk.muted)
                     }
                     if slot != nil || !engine.showMode {
-                        PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list, cue: $cue)
+                        PluginDragCoordinator(chain: chain, engine: engine, index: index, list: list,
+                                              previewImage: frame, cue: $cue)
+                            .frame(width: proxy.size.width, height: proxy.size.height)
                             .accessibilityLabel(slot?.name ?? "Add plugin to slot \(index + 1)")
                             .help(slotTooltip(slot))
                     }
@@ -63,12 +65,15 @@ struct PluginSlotView: View {
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(loadingName == nil && (open || hovered) ? Desk.active : Desk.control)
+            .background(open || hovered ? Desk.active : slot != nil || loadingName != nil ? Desk.control : Desk.bay)
+            .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.slot))
             .overlay {
-                Rectangle()
-                    .strokeBorder(loadingName != nil || open ? Desk.blue : hovered ? Desk.secondary : Desk.border,
-                                  lineWidth: Desk.hairline)
-                    .allowsHitTesting(false)
+                if loadingName != nil || open || hovered || slot != nil {
+                    RoundedRectangle(cornerRadius: Desk.Radius.slot)
+                        .strokeBorder(loadingName != nil || open ? Desk.blue : hovered ? Desk.secondary.opacity(0.6) : Desk.border,
+                                      lineWidth: Desk.hairline)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .font(Desk.label.monospacedDigit())
@@ -200,9 +205,8 @@ struct PluginSlotView: View {
             } label: {
                 ZStack {
                     if hasPreview {
-                        RoundedRectangle(cornerRadius: 3)
+                        RoundedRectangle(cornerRadius: Desk.Radius.control)
                             .fill(Desk.canvas.opacity(0.76))
-                            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Desk.border.opacity(0.8), lineWidth: Desk.hairline))
                             .frame(width: 16, height: 16)
                     }
                     Circle()
@@ -217,22 +221,10 @@ struct PluginSlotView: View {
             Spacer(minLength: 0)
 
             if hovered && !engine.showMode {
-                Button { engine.unload(address, chain: chain) } label: {
-                    ZStack {
-                        if hasPreview {
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Desk.canvas.opacity(0.84))
-                                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Desk.border.opacity(0.8), lineWidth: Desk.hairline))
-                                .frame(width: 16, height: 16)
-                        }
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(Desk.red)
-                    }
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+                DeskRemoveButton(size: 22, title: "Remove plugin",
+                                 backdrop: hasPreview ? Desk.canvas.opacity(0.84) : .clear) {
+                    engine.unload(address, chain: chain)
                 }
-                .help("Remove plugin")
             }
         }
         .buttonStyle(.plain)
@@ -246,7 +238,7 @@ struct PluginSlotView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: list ? (after ? .trailing : .leading) : (after ? .bottom : .top))
         } else {
-            Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
+            RoundedRectangle(cornerRadius: Desk.Radius.slot).strokeBorder(Desk.blue, lineWidth: 2)
                 .overlay {
                     Text(cue.label).multilineTextAlignment(.center).padding(3)
                         .background(Desk.canvas).foregroundStyle(Desk.blue)

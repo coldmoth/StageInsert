@@ -19,7 +19,6 @@ struct ChainReorderDragSource: NSViewRepresentable {
     let engine: EngineController
     let enabled: Bool
     var showHandCursor = true
-    let onSelect: (NSEvent.ModifierFlags) -> Void
     var onDoubleClick: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> DragSurface { DragSurface(self) }
@@ -74,7 +73,7 @@ struct ChainReorderDragSource: NSViewRepresentable {
             startPoint = nil
             if owner.enabled, wasClick, event.clickCount == 1,
                bounds.contains(convert(event.locationInWindow, from: nil)) {
-                owner.onSelect(event.modifierFlags)
+                owner.engine.selectChain(owner.chain, modifiers: event.modifierFlags)
             }
         }
 

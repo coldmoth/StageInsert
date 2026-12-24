@@ -265,12 +265,16 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
     std::array<float, 2> inPeak{}, outPeak{};
     const float* source[2]{};
     float* target[2]{};
-    for (int c = 0; c < width; ++c)
+    if (isBus)
     {
-        if (isBus)
+        for (int c = 0; c < width; ++c)
             source[c] = s.busAccumBuffer.getReadPointer(c);
-        else if (input + c < inputCount && inputs[input + c])
-            source[c] = inputs[input + c] + offset;
+    }
+    else if (input >= 0)
+    {
+        for (int c = 0; c < width; ++c)
+            if (input + c < inputCount && inputs[input + c])
+                source[c] = inputs[input + c] + offset;
     }
 
     if (targetBusState)
@@ -278,7 +282,7 @@ void Chain::process(const float* const* inputs, int inputCount, float* const* ou
         for (int c = 0; c < targetBusChannels; ++c)
             target[c] = targetBusState->busAccumBuffer.getWritePointer(c);
     }
-    else
+    else if (output >= 0)
     {
         for (int c = 0; c < width; ++c)
             if (output + c < outputCount && outputs[output + c])

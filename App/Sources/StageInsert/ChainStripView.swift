@@ -42,33 +42,33 @@ struct ChainStripView: View {
             if width < 252 {
                 VStack(spacing: 4) {
                     meter(true)
-                    DeskDivider()
                     ChainLevelsView(chain: chain, engine: engine)
-                    DeskDivider()
                     ChainSwitchesView(chain: chain, engine: engine)
-                    DeskDivider()
                     meter(false)
                 }
             } else {
                 HStack(spacing: 4) {
                     meter(true)
-                        .padding(.trailing, 4)
-                        .overlay(alignment: .trailing) { Desk.border.frame(width: Desk.hairline) }
                     VStack(spacing: 5) {
-                        ChainLevelsView(chain: chain, engine: engine, separated: true)
-                        DeskDivider()
-                        ChainSwitchesView(chain: chain, engine: engine, twoRows: width < 304)
+                        ChainLevelsView(chain: chain, engine: engine)
+                        ChainSwitchesView(chain: chain, engine: engine)
                     }
                     .frame(maxWidth: .infinity)
                     meter(false)
-                        .padding(.leading, 4)
-                        .overlay(alignment: .leading) { Desk.border.frame(width: Desk.hairline) }
                 }
             }
         }
         .padding(4)
-        .background(Desk.canvas.opacity(0.45))
-        .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline).allowsHitTesting(false))
+        .background {
+            RoundedRectangle(cornerRadius: Desk.Radius.slot)
+                .fill(Desk.bay)
+                .overlay { bodyDragSurface }
+        }
+    }
+
+    private var bodyDragSurface: some View {
+        ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
+                               showHandCursor: false)
     }
 
     var body: some View {
@@ -83,19 +83,24 @@ struct ChainStripView: View {
                              isSelected: isSelected, selectedCount: selectedCount, compact: width < 208)
                 .frame(maxWidth: .infinity, alignment: .leading)
             DeskDivider()
+                .allowsHitTesting(false)
             ChainInsertsHeader(chain: chain, engine: engine, renameRequest: $renameRequest, isDropTarget: $insertsDropTarget)
-            ScrollView(.vertical) {
-                VStack(spacing: 3) {
-                    ForEach(0..<visibleSlots, id: \.self) { index in
-                        PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: width)
+            GeometryReader { viewport in
+                ScrollView(.vertical) {
+                    VStack(spacing: 3) {
+                        ForEach(0..<visibleSlots, id: \.self) { index in
+                            PluginSlotView(chain: chain, engine: engine, index: index, stripWidth: width)
+                        }
                     }
+                    .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .top)
+                    // The drag surface sits inside the scroll content's responder chain.
+                    .background { bodyDragSurface }
                 }
+                .scrollIndicators(.automatic)
             }
-            .scrollIndicators(.automatic)
-            .frame(maxHeight: .infinity, alignment: .top)
-            DeskDivider()
             consoleBay
             DeskDivider()
+                .allowsHitTesting(false)
             HStack {
                 ChainLatencyView(chain: chain)
                 Spacer(minLength: 4)
@@ -109,36 +114,37 @@ struct ChainStripView: View {
         .overlay(alignment: .top) {
             chain.accent.frame(height: 4)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
-                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
                 }
         }
         .background {
-            Desk.surface
-                .overlay { Desk.blue.opacity(selected ? 0.09 : 0).allowsHitTesting(false) }
+            RoundedRectangle(cornerRadius: Desk.Radius.card)
+                .fill(Desk.surface)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
-                                           showHandCursor: false, onSelect: { engine.selectChain(chain, modifiers: $0) })
+                    RoundedRectangle(cornerRadius: Desk.Radius.card)
+                        .fill(Desk.blue.opacity(selected ? 0.09 : 0))
+                        .allowsHitTesting(false)
                 }
+                .overlay { bodyDragSurface }
         }
+        .clipShape(RoundedRectangle(cornerRadius: Desk.Radius.card))
         .overlay {
             ChainInsertsDropOverlay(chain: chain, engine: engine, isDropTarget: $insertsDropTarget)
         }
         .overlay {
             if insertsDropTarget && !engine.showMode {
-                Rectangle().strokeBorder(Desk.blue, lineWidth: 2)
+                RoundedRectangle(cornerRadius: Desk.Radius.card).strokeBorder(Desk.blue, lineWidth: 2)
                     .overlay {
                         Text("Copy Inserts")
                             .font(Desk.label)
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Desk.canvas)
-                            .overlay(Rectangle().strokeBorder(Desk.blue, lineWidth: Desk.hairline))
+                            .background(Desk.bay, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
                             .foregroundStyle(Desk.blue)
                     }
                     .allowsHitTesting(false)
-            } else {
-                Rectangle().strokeBorder(selected ? Desk.blue.opacity(0.8) : Desk.border,
-                                         lineWidth: selected ? 1.5 : Desk.hairline)
+            } else if selected {
+                RoundedRectangle(cornerRadius: Desk.Radius.card)
+                    .strokeBorder(Desk.blue.opacity(0.8), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
@@ -165,8 +171,7 @@ struct ChainHeaderView: View {
                 .font(Desk.label.monospacedDigit())
                 .frame(minHeight: 27)
                 .overlay {
-                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming,
-                                           onSelect: { engine.selectChain(chain, modifiers: $0) })
+                    ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: !isRenaming)
                 }
             if chain.isBus {
                 Text("BUS")
@@ -174,7 +179,7 @@ struct ChainHeaderView: View {
                     .foregroundStyle(Desk.amber)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .overlay(Capsule().strokeBorder(Desk.amber, lineWidth: Desk.hairline))
+                    .background(Desk.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: Desk.Radius.control))
                     .accessibilityLabel("Bus")
             }
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
@@ -223,7 +228,6 @@ struct ChainNameView: View {
         .overlay {
             if !isEditing {
                 ChainReorderDragSource(chain: chain, position: position, engine: engine, enabled: true,
-                                       onSelect: { engine.selectChain(chain, modifiers: $0) },
                                        onDoubleClick: beginEditing)
             }
         }
@@ -278,7 +282,7 @@ struct ChainRoutingView: View {
                     .foregroundStyle(Desk.amber)
                     .padding(.horizontal, 4)
                     .frame(height: 24)
-                    .overlay(Rectangle().strokeBorder(Desk.border, lineWidth: Desk.hairline))
+                    .background(Desk.control, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
                     .fixedSize()
                     .help(feeders.isEmpty ? "No chains routed to this bus" : feeders.map(\.name).joined(separator: "\n"))
             } else {
@@ -304,10 +308,25 @@ struct ChainRoutingView: View {
         let isOutput = direction == .output
         let buses = isOutput && !chain.isBus ? engine.busChains : []
         let routedBus = buses.first { $0.id == chain.outputBusID }
+        let unassigned = current < 0 && (!isOutput || chain.outputBusID == 0)
         let supportsBulk = isSelected && selectedCount >= 2 && engine.selectedChainsOrdered.allSatisfy {
             isOutput ? $0.outputBusID == 0 : !$0.isBus
         }
         return Menu {
+            Button {
+                if isOutput {
+                    engine.unassignOutput(for: chain)
+                } else {
+                    select(Int32(SI_CHANNEL_UNASSIGNED))
+                }
+            } label: {
+                if unassigned {
+                    Label("None (—)", systemImage: "checkmark")
+                } else {
+                    Text("None (—)")
+                }
+            }
+            Divider()
             if supportsBulk {
                 let ascending = engine.ascendingStartOptions(direction: direction, channelCount: count)
                 let stereo = engine.selectedChainsOrdered.contains(where: \.stereo)
@@ -355,21 +374,22 @@ struct ChainRoutingView: View {
         } label: {
             Text(routedBus.map { "→ \($0.name)" } ?? channelRoutingLabel(current, stereo: chain.stereo))
                 .font(.system(size: compact ? 11 : 12).monospacedDigit())
-                .foregroundStyle(routedBus != nil ? Desk.blue : available && current <= end ? Desk.text : Desk.amber)
+                .foregroundStyle(routedBus != nil ? Desk.blue : unassigned ? Desk.secondary : (available && current <= end ? Desk.text : Desk.amber))
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: routedBus == nil ? (compact ? 45 : 59) : (compact ? 59 : 112), height: 24)
-        .background(hoveredMenu == label ? Desk.active : Desk.control)
-        .overlay(Rectangle().strokeBorder(hoveredMenu == label ? Desk.secondary : Desk.border, lineWidth: Desk.hairline))
+        .background(hoveredMenu == label ? Desk.active : Desk.control,
+                    in: RoundedRectangle(cornerRadius: Desk.Radius.control))
         .onHover { hovering in
             if hovering { hoveredMenu = label }
             else if hoveredMenu == label { hoveredMenu = nil }
         }
-        .disabled(engine.showMode || (!available && buses.isEmpty))
+        .disabled(engine.showMode)
         .help(routedBus.map { "OUT → \($0.name)" }
-              ?? (available && current <= end ? "\(label) channels" : "\(label) routing unavailable on this device"))
+              ?? (unassigned ? "\(label) Unassigned" : available && current <= end
+                  ? "\(label) channels" : "\(label) routing unavailable on this device"))
     }
 
     private func hardwareOptions(end: Int32, select: @escaping (Int32) -> Void) -> some View {
@@ -384,7 +404,6 @@ struct ChainLevelsView: View {
     let engine: EngineController
     var compact = false
     var input: Bool? = nil
-    var separated = false
 
     var body: some View {
         VStack(spacing: compact ? 0 : 6) {
@@ -395,7 +414,6 @@ struct ChainLevelsView: View {
                     engine.setParams(chain, trim: (value * 10).rounded() / 10)
                 }
             }
-            if separated { DeskDivider() }
             if input != true {
                 let mix = chain.mix * 100
                 level("MIX", value: mix, display: String(format: "%.0f%%", mix),
@@ -652,56 +670,31 @@ private struct EditableNumericValue: View {
 struct ChainSwitchesView: View {
     @ObservedObject var chain: Chain
     let engine: EngineController
-    var spacing: CGFloat = 3
-    var twoRows = false
 
     var body: some View {
-        if twoRows {
-            VStack(spacing: spacing) {
-                HStack(spacing: spacing) {
-                    polarity
-                    bypass
-                }
-                HStack(spacing: spacing) {
-                    mute
-                    pfl
-                }
-            }
-        } else {
-            HStack(spacing: spacing) {
-                polarity
-                bypass
-                mute
-                pfl
-            }
+        HStack(spacing: 4) {
+            polarity
+            mute
+            ChainPFLButton(chain: chain, engine: engine)
         }
+        .lineLimit(1)
     }
 
     private var polarity: some View {
         Button { engine.setParams(chain, inverted: !chain.inverted) } label: {
-            Text("Ø").frame(maxWidth: .infinity)
+            Text("Ø").lineLimit(1).fixedSize().frame(maxWidth: .infinity)
         }
         .buttonStyle(DeskButton(signal: chain.inverted ? Desk.blue : nil))
         .help("Invert polarity")
     }
 
-    private var bypass: some View {
-        Button { engine.setParams(chain, bypassed: !chain.bypassed) } label: {
-            Text("BYP").frame(maxWidth: .infinity)
-        }
-        .buttonStyle(DeskButton(signal: chain.bypassed ? Desk.amber : nil))
-        .help("Bypass chain")
-    }
-
     private var mute: some View {
         Button { engine.setParams(chain, muted: !chain.muted) } label: {
-            Text("MUTE").frame(maxWidth: .infinity)
+            Text("MUTE").lineLimit(1).fixedSize().frame(maxWidth: .infinity)
         }
         .buttonStyle(MuteDeskButton(active: chain.muted))
         .help("Mute chain")
     }
-
-    private var pfl: some View { ChainPFLButton(chain: chain, engine: engine) }
 }
 
 private struct MuteDeskButton: ButtonStyle {
@@ -718,18 +711,17 @@ private struct MuteDeskButtonBody: View {
     @State private var hovered = false
 
     private var background: Color {
-        if active { return hovered ? Desk.red : Desk.red.opacity(0.85) }
-        return configuration.isPressed ? Desk.active : hovered ? Desk.red.opacity(0.18) : Desk.control
+        if active { return Desk.red }
+        return configuration.isPressed || hovered ? Desk.active : Desk.control
     }
 
     var body: some View {
         configuration.label
             .font(Desk.label.monospacedDigit())
-            .foregroundStyle(active ? Color.white : hovered ? Desk.red : Desk.red.opacity(0.9))
+            .foregroundStyle(active ? Desk.canvas : hovered ? Desk.text : Desk.secondary)
             .padding(.horizontal, 7)
             .frame(minHeight: 24)
-            .background(background)
-            .overlay(Rectangle().strokeBorder(active || hovered ? Desk.red : Desk.red.opacity(0.55), lineWidth: Desk.hairline))
+            .background(background, in: RoundedRectangle(cornerRadius: Desk.Radius.control))
             .contentShape(Rectangle())
             .onHover { hovered = $0 }
     }
