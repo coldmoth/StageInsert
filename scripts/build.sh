@@ -77,7 +77,7 @@ if [[ "$configuration" == release ]]; then
     rpaths="$(read_rpaths)"
     while IFS= read -r rpath; do
         case "$rpath" in
-            /usr/lib/swift|"$swift_toolchain_usr"/lib/swift*)
+            @loader_path|/usr/lib/swift|"$swift_toolchain_usr"/lib/swift*)
                 install_name_tool -delete_rpath "$rpath" "$executable" ;;
         esac
     done <<< "$rpaths"
