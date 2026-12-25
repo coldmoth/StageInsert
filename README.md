@@ -2,7 +2,7 @@
 
 A free, open-source (**GPLv3**), native macOS live audio plugin host (AU + VST3) built for digital mixing console USB inserts, monitor correction, and low-latency bus processing.
 
-[![Download for macOS (.dmg)](https://img.shields.io/badge/Download_for_macOS_%28.dmg%29-Latest_Release-639B7D?style=for-the-badge&logo=apple&logoColor=white&labelColor=1C1D20)](https://github.com/coldmoth/StageInsert/releases/latest)
+[![Download for macOS (.dmg)](https://img.shields.io/badge/Download_for_macOS_%28.dmg%29-Latest_Release-639B7D?style=for-the-badge&logo=apple&logoColor=white&labelColor=1C1D20)](https://github.com/coldmoth/StageInsert/releases/latest/download/StageInsert-arm64.dmg)
 
 [![GitHub Release](https://img.shields.io/github/v/release/coldmoth/StageInsert?style=flat-square&color=639B7D&labelColor=1C1D20)](https://github.com/coldmoth/StageInsert/releases/latest)
 ![macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20%28Apple%20Silicon%29-34373D?style=flat-square&labelColor=1C1D20)
@@ -27,7 +27,7 @@ A free, open-source (**GPLv3**), native macOS live audio plugin host (AU + VST3)
 > **Note:** StageInsert is free, open-source software signed ad-hoc (no Apple Developer ID / Notarization).
 
 ### Option 1 — Download DMG (Recommended)
-1. Download `StageInsert-<version>-arm64.dmg` from the [**Latest Release**](https://github.com/coldmoth/StageInsert/releases/latest).
+1. Download [**StageInsert-arm64.dmg**](https://github.com/coldmoth/StageInsert/releases/latest/download/StageInsert-arm64.dmg) (or pick a specific version from [**Releases**](https://github.com/coldmoth/StageInsert/releases/latest)).
 2. Open the DMG and drag **StageInsert.app** into **Applications**.
 3. Clear the macOS Gatekeeper quarantine flag before first launch:
    ```bash

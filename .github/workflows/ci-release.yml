@@ -152,7 +152,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(dist/StageInsert-*-arm64.dmg dist/StageInsert-*-arm64.zip dist/appcast.xml)
+          version="${GITHUB_REF_NAME#v}"
+          cp "dist/StageInsert-${version}-arm64.dmg" "dist/StageInsert-arm64.dmg"
+          assets=(
+            "dist/StageInsert-${version}-arm64.dmg"
+            "dist/StageInsert-arm64.dmg"
+            "dist/StageInsert-${version}-arm64.zip"
+            "dist/appcast.xml"
+          )
 
           notes="$(mktemp)"
           trap 'rm -f -- "$notes"' EXIT
