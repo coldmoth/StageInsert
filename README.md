@@ -2,6 +2,12 @@
 
 A free, open-source (**GPLv3**), native macOS live audio plugin host (AU + VST3) built for digital mixing console USB inserts, monitor correction, and low-latency bus processing.
 
+[![Download for macOS (.dmg)](https://img.shields.io/badge/Download_for_macOS_%28.dmg%29-Latest_Release-639B7D?style=for-the-badge&logo=apple&logoColor=white&labelColor=1C1D20)](https://github.com/coldmoth/StageInsert/releases/latest)
+
+[![GitHub Release](https://img.shields.io/github/v/release/coldmoth/StageInsert?style=flat-square&color=639B7D&labelColor=1C1D20)](https://github.com/coldmoth/StageInsert/releases/latest)
+![macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20%28Apple%20Silicon%29-34373D?style=flat-square&labelColor=1C1D20)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-34373D?style=flat-square&labelColor=1C1D20)](LICENSE)
+
 ![StageInsert Rack & Master Meters](docs/screenshots/stageinsert-rack.png)
 
 ## Key Features (v1.0)
@@ -20,18 +26,18 @@ A free, open-source (**GPLv3**), native macOS live audio plugin host (AU + VST3)
 
 > **Note:** StageInsert is free, open-source software signed ad-hoc (no Apple Developer ID / Notarization).
 
-### Option 1 — Homebrew Cask (Recommended)
-```bash
-brew install --no-quarantine ./Casks/stageinsert.rb
-```
-
-### Option 2 — GitHub Release DMG
-1. Download `StageInsert-<version>-arm64.dmg` from [Releases](https://github.com/coldmoth/StageInsert/releases).
-2. Drag `StageInsert.app` into `/Applications`.
+### Option 1 — Download DMG (Recommended)
+1. Download `StageInsert-<version>-arm64.dmg` from the [**Latest Release**](https://github.com/coldmoth/StageInsert/releases/latest).
+2. Open the DMG and drag **StageInsert.app** into **Applications**.
 3. Clear the macOS Gatekeeper quarantine flag before first launch:
    ```bash
    xattr -cr /Applications/StageInsert.app
    ```
+
+### Option 2 — Homebrew Cask (from repository checkout)
+```bash
+brew install --no-quarantine ./Casks/stageinsert.rb
+```
 
 ## Building from Source (macOS 14+ / Xcode + Homebrew)
 
