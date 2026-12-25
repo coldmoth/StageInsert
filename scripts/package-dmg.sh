@@ -48,9 +48,9 @@ if [[ ! "$version" =~ ^[0-9][A-Za-z0-9.+-]*$ ]]; then
     exit 2
 fi
 
-lipo -verify_arch arm64 "$executable"
-lipo -verify_arch arm64 "$bundle/Contents/Frameworks/libStageInsertEngine.dylib"
-lipo -verify_arch arm64 "$bundle/Contents/Helpers/StageInsertScanner"
+lipo "$executable" -verify_arch arm64
+lipo "$bundle/Contents/Frameworks/libStageInsertEngine.dylib" -verify_arch arm64
+lipo "$bundle/Contents/Helpers/StageInsertScanner" -verify_arch arm64
 codesign --verify --deep --strict "$bundle"
 rpaths="$(otool -l "$executable" | awk '/cmd LC_RPATH/ { getline; getline; sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print }')"
 if [[ "$rpaths" != '@executable_path/../Frameworks' ]]; then
