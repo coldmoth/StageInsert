@@ -137,7 +137,7 @@ private struct RackView: View {
     @Binding var showShortcutsReference: Bool
     let searchJumpRequest: (id: Int32, nonce: Int)?
     let jumpToChain: (Int32) -> Void
-    private var prefs = RackPreferences()
+    var prefs = RackPreferences()
     @State private var anchor: Int32?
 
     private var isModalSheetPresented: Bool {

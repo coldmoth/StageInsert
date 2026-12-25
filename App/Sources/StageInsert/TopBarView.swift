@@ -7,7 +7,7 @@ enum RackLayout: String, CaseIterable {
 
 struct TopBarView: View {
     @ObservedObject var engine: EngineController
-    private var prefs = RackPreferences()
+    var prefs = RackPreferences()
     @State private var showDevice = false
     @State private var showLinkSettings = false
     @State private var linkTab = 0

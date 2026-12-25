@@ -77,7 +77,7 @@ struct ProFlatSlider: View {
 struct StatusBarView: View {
     @ObservedObject var engine: EngineController
     @ObservedObject private var previews: PluginPreviewStore
-    private var prefs = RackPreferences()
+    var prefs = RackPreferences()
 
     init(engine: EngineController) {
         self.engine = engine

@@ -7,7 +7,7 @@ struct SettingsView: View {
     @ObservedObject var engine: EngineController
     @ObservedObject var updater: UpdateController
     @ObservedObject private var previews: PluginPreviewStore
-    private var rack = RackPreferences()
+    var rack = RackPreferences()
 
     @AppStorage(AppPreferenceKeys.startupDeviceBehavior) private var startup = StartupDeviceBehavior.systemDefault
     @AppStorage(AppPreferenceKeys.defaultNewChainStereo) private var stereo = false
