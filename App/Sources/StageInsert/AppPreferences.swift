@@ -11,6 +11,8 @@ enum AppPreferenceKeys {
     static let scanIncludeVST3 = "StageInsert.scanIncludeVST3"
     static let scanTimeoutProfile = "StageInsert.scanTimeoutProfile"
     static let favoritePluginIDs = "StageInsert.favoritePluginIDs"
+    static let pluginCategoryOverrides = "StageInsert.pluginCategoryOverrides"
+    static let pluginPickerGroupMode = "StageInsert.pluginPickerGroupMode"
     static let singlePluginWindowMode = "StageInsert.singlePluginWindowMode"
     static let confirmOnDelete = "StageInsert.confirmOnDelete"
     static let autosaveIntervalSeconds = "StageInsert.autosaveIntervalSeconds"
@@ -19,6 +21,8 @@ enum AppPreferenceKeys {
     static let showCueSidebar = "StageInsert.showCueSidebar"
     static let showMasterMetersSidebar = "StageInsert.showMasterMetersSidebar"
     static let hasCompletedSetupAssistant = "StageInsert.hasCompletedSetupAssistant"
+    static let showProjectHubOnStartup = "StageInsert.showProjectHubOnStartup"
+    static let lastProjectLocationPath = "projectHub.lastLocationPath"
 }
 
 enum StartupDeviceBehavior: String, CaseIterable {
@@ -77,6 +81,7 @@ enum AppPreferences {
     static var confirmShowModeQuit: Bool { bool(AppPreferenceKeys.confirmShowModeQuit, default: true) }
     static var confirmShowModeUnlock: Bool { bool(AppPreferenceKeys.confirmShowModeUnlock, default: false) }
     static var showCueSidebar: Bool { bool(AppPreferenceKeys.showCueSidebar, default: false) }
+    static var showProjectHubOnStartup: Bool { bool(AppPreferenceKeys.showProjectHubOnStartup, default: true) }
 
     static var scanTimeoutProfile: ScanTimeoutProfile {
         ScanTimeoutProfile(rawValue: defaults.string(forKey: AppPreferenceKeys.scanTimeoutProfile) ?? "") ?? .standard

@@ -12,19 +12,14 @@ struct StageInsertApp: App {
 
     var body: some Scene {
         Window("StageInsert", id: "rack") {
-            RackView(engine: delegate.engine, focus: focus, searchState: searchState,
+            RackView(engine: delegate.engine, delegate: delegate, focus: focus, searchState: searchState,
                      showShortcutsReference: $showShortcutsReference, searchJumpRequest: searchJumpRequest,
                      jumpToChain: jumpToChain)
                 .frame(minWidth: 960, minHeight: 620)
                 .preferredColorScheme(.dark)
         }
         .defaultSize(width: 1240, height: 740)
-        .commands {
-            RackCommands(focus: focus, engine: delegate.engine, updater: delegate.updater,
-                         rackUndo: delegate.engine.rackUndo,
-                         searchState: searchState, showShortcutsReference: $showShortcutsReference,
-                         onJumpToChain: jumpToChain)
-        }
+        .commands { rackCommands }
         .windowResizability(.contentMinSize)
 
         Window("About StageInsert", id: "about") {
@@ -39,18 +34,25 @@ struct StageInsertApp: App {
         }
     }
 
+    private var rackCommands: some Commands {
+        RackCommands(focus: focus, engine: delegate.engine, updater: delegate.updater,
+                     rackUndo: delegate.engine.rackUndo, searchState: searchState,
+                     showShortcutsReference: $showShortcutsReference, onJumpToChain: jumpToChain)
+    }
+
     private func jumpToChain(_ id: Int32) {
         searchJumpRequest = (id, (searchJumpRequest?.nonce ?? 0) &+ 1)
     }
 }
 
 @MainActor
-final class StageInsertDelegate: NSObject, NSApplicationDelegate {
+final class StageInsertDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let engine = EngineController()
     let updater = UpdateController()
+    @Published private(set) var startupComplete = false
     private var pendingOpenURL: URL?
     private var requestedFileOpen = false
-    private var offeringRecovery = false
+    private var openRack: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -59,27 +61,31 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         engine.start(openingSession: pendingOpenURL != nil)
         updater.engine = engine
         updater.start()
-        if let url = pendingOpenURL {
-            pendingOpenURL = nil
-            engine.openSession(from: url, confirmDirty: false)
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.requestedFileOpen else { return }
-                self.offeringRecovery = true
-                self.engine.autosave.offerRecovery()
-                self.offeringRecovery = false
-                if let queued = self.pendingOpenURL {
-                    self.pendingOpenURL = nil
-                    self.engine.openSession(from: queued, confirmDirty: true)
-                }
-                self.offerSetupAssistant()
-            }
-        }
+        DispatchQueue.main.async { [weak self] in self?.finishStartup() }
     }
 
-    private func offerSetupAssistant() {
+    private func finishStartup() {
+        let wasDirty = engine.isDirty
+        if !requestedFileOpen { engine.autosave.offerRecovery() }
+        // Recovery restores an untitled session and marks it dirty only after it loads.
+        let recovered = !wasDirty && engine.isDirty
+        if let url = pendingOpenURL {
+            pendingOpenURL = nil
+            engine.openSession(from: url, confirmDirty: recovered)
+        }
+        engine.showingProjectHub = !requestedFileOpen && !recovered && AppPreferences.showProjectHubOnStartup
+        startupComplete = true
+        if !engine.showingProjectHub { offerSetupAssistant() }
+    }
+
+    func registerRackOpener(_ action: @escaping () -> Void) {
+        openRack = action
+    }
+
+    func offerSetupAssistant() {
         let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: AppPreferenceKeys.hasCompletedSetupAssistant) else { return }
+        guard !engine.showingSetupAssistant,
+              !defaults.bool(forKey: AppPreferenceKeys.hasCompletedSetupAssistant) else { return }
         guard !requestedFileOpen, engine.sessionURL == nil, !engine.hadCachedPluginsAtStartup,
               !engine.showMode, SessionStore.recentURLs().isEmpty else {
             defaults.set(true, forKey: AppPreferenceKeys.hasCompletedSetupAssistant)
@@ -106,16 +112,18 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
         if !defaults.bool(forKey: AppPreferenceKeys.hasCompletedSetupAssistant) {
             defaults.set(true, forKey: AppPreferenceKeys.hasCompletedSetupAssistant)
         }
-        if engine.handle == nil || offeringRecovery {
+        if !startupComplete {
             pendingOpenURL = url
-        } else {
-            engine.openSession(from: url, confirmDirty: true)
+            return true
         }
+        guard engine.openSession(from: url) else { return false }
+        engine.showingProjectHub = false
+        openRack?()
         return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if updater.isInstalling && (engine.showMode || engine.audio.is_running) { return .terminateCancel }
+        if updater.isInstalling && engine.showMode { return .terminateCancel }
         if engine.showMode && !confirmShowModeQuit() { return .terminateCancel }
         engine.refreshPluginDirtyState()
         guard engine.isDirty else { return .terminateNow }
@@ -132,6 +140,8 @@ final class StageInsertDelegate: NSObject, NSApplicationDelegate {
 
 private struct RackView: View {
     @ObservedObject var engine: EngineController
+    @ObservedObject var delegate: StageInsertDelegate
+    @Environment(\.openWindow) private var openWindow
     let focus: RackFocus
     @ObservedObject var searchState: ChannelSearchState
     @Binding var showShortcutsReference: Bool
@@ -147,10 +157,19 @@ private struct RackView: View {
 
     var body: some View {
         ZStack {
-            rackContent
-                .disabled(isModalSheetPresented)
-                .allowsHitTesting(!isModalSheetPresented)
-                .accessibilityHidden(isModalSheetPresented)
+            Group {
+                if !delegate.startupComplete {
+                    Desk.canvas
+                } else if engine.showingProjectHub {
+                    ProjectHubView(engine: engine)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    rackContent
+                }
+            }
+            .disabled(isModalSheetPresented)
+            .allowsHitTesting(!isModalSheetPresented)
+            .accessibilityHidden(isModalSheetPresented)
 
             if isModalSheetPresented {
                 Color.black.opacity(0.58)
@@ -189,7 +208,20 @@ private struct RackView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSText.didEndEditingNotification)) { _ in
             DispatchQueue.main.async { focus.update() }
         }
-        .onAppear { syncWindowTitle() }
+        .background {
+            RackWindowAttachment { window in
+                focus.attach(to: window)
+                syncWindowTitle()
+            }
+        }
+        .onAppear {
+            let open = openWindow
+            delegate.registerRackOpener { open(id: "rack") }
+        }
+        .onChange(of: delegate.startupComplete && !engine.showingProjectHub, initial: true) { _, entered in
+            if entered && !engine.hasEnteredRack { engine.hasEnteredRack = true }
+        }
+        .onChange(of: engine.showingProjectHub) { _, _ in syncWindowTitle() }
         .onChange(of: engine.sessionURL) { _, _ in syncWindowTitle() }
         .onChange(of: engine.isDirty) { _, _ in syncWindowTitle() }
         .onChange(of: engine.graphRevision) { _, _ in recomputeSearch() }
@@ -200,8 +232,8 @@ private struct RackView: View {
         }
         .foregroundStyle(Desk.text)
         .background(Desk.canvas)
-        .onChange(of: isModalSheetPresented, initial: true) { _, presented in
-            engine.windows.setModalSheetPresented(presented)
+        .onChange(of: isModalSheetPresented || engine.showingProjectHub, initial: true) { _, suppressEditors in
+            engine.windows.setModalSheetPresented(suppressEditors)
             focus.update()
             DispatchQueue.main.async { focus.update() }
         }
@@ -214,6 +246,7 @@ private struct RackView: View {
         .onChange(of: prefs.enhanced) { _, enabled in
             guard enabled else { return }
             engine.previews.resetGPURecommendation()
+            engine.previews.resetScreenCaptureDecline()
             if !CGPreflightScreenCaptureAccess() { engine.previews.requestScreenCapturePermission() }
             engine.captureOpenPreviews()
         }
@@ -411,9 +444,37 @@ private struct RackView: View {
     }
 
     private func syncWindowTitle() {
-        guard let window = focus.rack ?? NSApp.windows.first(where: { !($0 is NSPanel) }) else { return }
-        window.title = "StageInsert — \(engine.sessionTitle)"
+        guard let window = focus.rack ?? NSApp.windows.first(where: { $0.identifier?.rawValue == "rack" }) else { return }
+        window.isRestorable = false
+        window.title = engine.showingProjectHub ? "StageInsert" : "StageInsert — \(engine.sessionTitle)"
         window.isDocumentEdited = engine.isDirty
+    }
+}
+
+private struct RackWindowAttachment: NSViewRepresentable {
+    let attach: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> AttachmentView {
+        let view = AttachmentView()
+        view.attach = attach
+        return view
+    }
+
+    func updateNSView(_ view: AttachmentView, context: Context) {
+        view.attach = attach
+    }
+
+    final class AttachmentView: NSView {
+        var attach: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                self.attach?(window)
+            }
+        }
     }
 }
 

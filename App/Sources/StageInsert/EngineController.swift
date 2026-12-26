@@ -66,6 +66,7 @@ struct Plugin: Identifiable, Equatable {
     let name: String
     let manufacturer: String
     let format: String
+    let category: String
 }
 
 struct SlotAddress: Hashable, Identifiable {
@@ -157,6 +158,8 @@ final class EngineController: ObservableObject {
     private let activityGuard = AppActivityGuard()
     private(set) var handle: OpaquePointer?
     private var timer: Timer?
+    private var smoothedCPULoad: Float = 0
+    private var lastCPUDisplayUpdate: TimeInterval = 0
     private struct ScanCandidate {
         let format: String
         let identifier: String
@@ -207,6 +210,8 @@ final class EngineController: ObservableObject {
             }
         }
     }
+    @Published private(set) var displayedCPULoad: Float = 0
+    @Published private(set) var displayedPeakCPULoad: Float = 0
     @Published private(set) var multicoreEnabled = UserDefaults.standard.object(
         forKey: EngineController.multicorePreferenceKey) as? Bool ?? true
     @Published private(set) var bypassed = false
@@ -265,6 +270,9 @@ final class EngineController: ObservableObject {
             }
         }
     }
+    @Published var showingProjectHub = false
+    @Published var hasEnteredRack = false
+    @Published private(set) var isOfflinePrep = false
     @Published var isDirty = false {
         didSet {
             if !isDirty { autosave.clear() }
@@ -394,6 +402,10 @@ final class EngineController: ObservableObject {
         handle = nil
         activityGuard.stop()
         audio = SIAudioStatus()
+        smoothedCPULoad = 0
+        lastCPUDisplayUpdate = 0
+        displayedCPULoad = 0
+        displayedPeakCPULoad = 0
         // The engine suppresses pending callbacks when it is destroyed.
         for context in pendingLoadContexts.values {
             Unmanaged<AsyncLoadBox>.fromOpaque(context).release()
@@ -406,14 +418,15 @@ final class EngineController: ObservableObject {
         guard let handle else { return }
         pollActiveSlotLoads()
         if anyParamLinkActive { si_engine_pump_link_events(handle) }
+        let now = ProcessInfo.processInfo.systemUptime
         var status = SIAudioStatus()
         if si_engine_get_audio_status(handle, &status) {
             let reconnected = audio.device_disconnected && !status.device_disconnected
             audio = status
+            updateCPUReadout(status, now: now)
             if reconnected { refreshDevices() }
         }
         pollMasterMeters()
-        let now = ProcessInfo.processInfo.systemUptime
         latencyTick = (latencyTick + 1) % 8
         for chain in chains {
             var meter = SIChainMeter()
@@ -437,6 +450,22 @@ final class EngineController: ObservableObject {
             }
             if chain.latencySamples != meter.total_latency_samples { chain.latencySamples = meter.total_latency_samples }
             if chain.latencyMS != meter.total_latency_ms { chain.latencyMS = meter.total_latency_ms }
+        }
+    }
+
+    private func updateCPUReadout(_ status: SIAudioStatus, now: TimeInterval) {
+        smoothedCPULoad = status.is_running
+            ? smoothedCPULoad + 0.12 * (status.cpu_load - smoothedCPULoad)
+            : 0
+        let displayTick = now - lastCPUDisplayUpdate >= 0.35
+        if displayTick {
+            lastCPUDisplayUpdate = now
+            if displayedCPULoad != smoothedCPULoad { displayedCPULoad = smoothedCPULoad }
+        }
+        if displayTick || status.peak_cpu_load > displayedPeakCPULoad + 0.005 {
+            if displayedPeakCPULoad != status.peak_cpu_load {
+                displayedPeakCPULoad = status.peak_cpu_load
+            }
         }
     }
 
@@ -482,9 +511,12 @@ final class EngineController: ObservableObject {
         poll()
         for chain in chains { refreshSlots(chain) }
         if selected {
-            AppPreferences.rememberDevice(input: inputDevice, output: outputDevice,
-                                          rate: audio.sample_rate, buffer: audio.buffer_size)
-            markDirty()
+            isOfflinePrep = input == "" && output == ""
+            if !isOfflinePrep {
+                AppPreferences.rememberDevice(input: inputDevice, output: outputDevice,
+                                              rate: audio.sample_rate, buffer: audio.buffer_size)
+            }
+            if !showingProjectHub || hasEnteredRack || isDirty { markDirty() }
         } else {
             error = "Could not apply the requested device settings."
         }
@@ -514,6 +546,7 @@ final class EngineController: ObservableObject {
     func resetPeakCPU() {
         guard let handle else { return }
         si_engine_reset_peak_cpu(handle)
+        displayedPeakCPULoad = 0
         poll()
     }
 
@@ -1294,7 +1327,8 @@ final class EngineController: ObservableObject {
             var info = SIPluginInfo()
             guard si_engine_get_plugin_info(handle, index, &info), !info.is_instrument else { return nil }
             return Plugin(id: cString(info.identifier), name: cString(info.name),
-                          manufacturer: cString(info.manufacturer), format: formatName(cString(info.format)))
+                          manufacturer: cString(info.manufacturer), format: formatName(cString(info.format)),
+                          category: cString(info.category))
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -1320,9 +1354,16 @@ final class EngineController: ObservableObject {
             finishScan(error: "The StageInsertScanner helper is missing or not executable.")
             return
         }
-        if rescanAll && !clearPluginBlacklist() {
-            finishScan(error: "Could not clear the plugin blacklist.")
-            return
+        if rescanAll {
+            guard clearPluginBlacklist() else {
+                finishScan(error: "Could not clear the plugin blacklist.")
+                return
+            }
+            guard si_engine_clear_plugin_cache(handle) else {
+                finishScan(error: "Could not clear the plugin cache.")
+                return
+            }
+            refreshPlugins()
         }
 
         let directory = FileManager.default.temporaryDirectory
@@ -1340,6 +1381,9 @@ final class EngineController: ObservableObject {
                 reloadScanResults(handle)
                 finishScan()
                 return
+            }
+            if !rescanAll {
+                reloadScanResults(handle)
             }
             let contents = try String(contentsOf: manifest, encoding: .utf8)
             scanCandidates = contents.components(separatedBy: "\n").filter { !$0.isEmpty }.compactMap { rawLine in

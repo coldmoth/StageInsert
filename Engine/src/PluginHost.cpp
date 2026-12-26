@@ -111,9 +111,18 @@ juce::File PluginHost::blacklistFile() const
 
 int PluginHost::loadCache()
 {
-    if (auto xml = juce::XmlDocument::parse(cacheFile()); xml && xml->hasTagName("KNOWNPLUGINS"))
+    const auto file = cacheFile();
+    if (!file.exists())
+        known.clear();
+    else if (auto xml = juce::XmlDocument::parse(file); xml && xml->hasTagName("KNOWNPLUGINS"))
         known.recreateFromXml(*xml);
     return count();
+}
+
+bool PluginHost::clearCache()
+{
+    known.clear();
+    return saveCache();
 }
 
 int PluginHost::scanAppleAUsFast()
@@ -129,11 +138,16 @@ int PluginHost::scan(bool includeAU, bool includeVST3)
 
 bool PluginHost::saveCache() const
 {
+    return saveCache(known);
+}
+
+bool PluginHost::saveCache(const juce::KnownPluginList& list) const
+{
     const auto destination = cacheFile();
     if (destination.getParentDirectory().createDirectory().failed())
         return false;
     juce::TemporaryFile temporary(destination);
-    const auto xml = known.createXml();
+    const auto xml = list.createXml();
     return xml && xml->writeTo(temporary.getFile()) && temporary.overwriteTargetFileWithTemporary();
 }
 
@@ -150,7 +164,7 @@ int PluginHost::writeScanManifest(bool includeAU, bool includeVST3, bool include
     if (!includeCached)
         if (auto xml = juce::XmlDocument::parse(cacheFile()); xml && xml->hasTagName("KNOWNPLUGINS"))
             persisted.recreateFromXml(*xml);
-    const auto cached = persisted.getTypes();
+    bool pruned = false;
 
     for (auto* format : formats.getFormats())
     {
@@ -158,12 +172,28 @@ int PluginHost::writeScanManifest(bool includeAU, bool includeVST3, bool include
         if (!((includeAU && name == "AudioUnit") || (includeVST3 && name == "VST3")))
             continue;
 
+        const auto locations = format->getDefaultLocationsToSearch();
+        const auto candidates = format->searchPathsForPlugins(locations, true, false);
+        const auto cached = persisted.getTypesForFormat(*format);
         juce::StringArray cachedCandidates;
-        for (const auto& description : cached)
-            if (description.pluginFormatName == name)
-                cachedCandidates.add(description.fileOrIdentifier);
+        if (!cached.isEmpty())
+        {
+            // AUv3 components are registered even when the scanner cannot queue them.
+            const auto installed = name == "AudioUnit"
+                ? format->searchPathsForPlugins(locations, true, true) : candidates;
+            for (const auto& description : cached)
+            {
+                if (installed.contains(description.fileOrIdentifier))
+                    cachedCandidates.add(description.fileOrIdentifier);
+                else
+                {
+                    persisted.removeType(description);
+                    pruned = true;
+                }
+            }
+        }
 
-        for (const auto& candidate : format->searchPathsForPlugins(format->getDefaultLocationsToSearch(), true, false))
+        for (const auto& candidate : candidates)
         {
             if (!validEntry(name, candidate))
                 return -1;
@@ -172,6 +202,9 @@ int PluginHost::writeScanManifest(bool includeAU, bool includeVST3, bool include
                 entries.addIfNotAlreadyThere(line);
         }
     }
+
+    if (pruned && !saveCache(persisted))
+        return -1;
 
     return writeEntries(juce::File::getCurrentWorkingDirectory().getChildFile(juce::String::fromUTF8(path)), entries)
          ? entries.size() : -1;

@@ -88,7 +88,10 @@ struct StatusBarView: View {
         HStack(spacing: 8) {
             Text(rackCounts)
             separator
-            Text(autosaveStatus)
+            ZStack(alignment: .leading) {
+                Text("Autosave Paused").hidden()
+                Text(autosaveStatus)
+            }
             if prefs.previews && prefs.enhanced &&
                 (!CGPreflightScreenCaptureAccess() || previews.screenCapturePermissionMissing) {
                 Button {
@@ -117,13 +120,12 @@ struct StatusBarView: View {
             } label: {
                 HStack(spacing: 4) {
                     Text("Meters")
-                    if !prefs.showMasterMetersSidebar,
-                       engine.masterMeters.anyOutputClipped || engine.masterMeters.anyOutputClamped {
-                        Circle()
-                            .fill(engine.masterMeters.anyOutputClipped ? Desk.red : Desk.amber)
-                            .frame(width: 5, height: 5)
-                            .accessibilityHidden(true)
-                    }
+                    Circle()
+                        .fill(engine.masterMeters.anyOutputClipped ? Desk.red : Desk.amber)
+                        .frame(width: 5, height: 5)
+                        .opacity(!prefs.showMasterMetersSidebar &&
+                                 (engine.masterMeters.anyOutputClipped || engine.masterMeters.anyOutputClamped) ? 1 : 0)
+                        .accessibilityHidden(true)
                 }
             }
             .buttonStyle(DeskButton(signal: prefs.showMasterMetersSidebar ? Desk.blue : nil))
@@ -207,9 +209,12 @@ struct StatusBarView: View {
                                    range: list ? 84...184 : 168...384,
                                    step: list ? 4 : 2, defaultValue: list ? 116 : 252)
         return HStack(spacing: 5) {
-            Text(list ? "HEIGHT" : "WIDTH")
-                .font(Desk.label)
-                .accessibilityHidden(true)
+            ZStack(alignment: .trailing) {
+                Text("HEIGHT").hidden()
+                Text(list ? "HEIGHT" : "WIDTH")
+            }
+            .font(Desk.label)
+            .accessibilityHidden(true)
             slider
                 .frame(width: 88, height: 24)
                 .accessibilityElement(children: .ignore)

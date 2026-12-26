@@ -26,6 +26,7 @@ public:
     ~CoreAudioMonitor() override;
     void stopMonitoring();
     void setDesired(const juce::String&, const juce::String&, double, int);
+    void clearDesired();
     void clearError() noexcept { error.store(false, std::memory_order_relaxed); }
     void notifyError() noexcept { error.store(true, std::memory_order_relaxed); }
     static bool available(const DesiredAudioSnapshot&, const juce::StringArray&, const juce::StringArray&);

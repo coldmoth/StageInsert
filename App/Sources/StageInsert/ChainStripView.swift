@@ -198,7 +198,11 @@ struct ChainHeaderView: View {
             ChainNameView(chain: chain, position: position, engine: engine, renameRequest: renameRequest,
                           isEditing: $isRenaming, size: nameSize, axis: axis, ghostSize: ghostSize,
                           isSelected: isSelected)
-            if !engine.showMode { ChannelDeleteButton(chain: chain, engine: engine) }
+            ChannelDeleteButton(chain: chain, engine: engine)
+                .opacity(engine.showMode ? 0 : 1)
+                .disabled(engine.showMode)
+                .allowsHitTesting(!engine.showMode)
+                .accessibilityHidden(engine.showMode)
         }
         .overlay {
             Desk.blue.opacity(isSelected ? 0.14 : 0).allowsHitTesting(false)
@@ -295,7 +299,12 @@ struct ChainRoutingView: View {
             .help("Channel format: \(chain.stereo ? "Stereo" : "Mono") — click to toggle")
             if chain.isBus {
                 let feeders = engine.feeders(forBus: chain.id)
-                Text("BUS IN (\(feeders.count))")
+                Text("BUS IN (999)").hidden()
+                    .overlay(alignment: .leading) {
+                        Text("BUS IN (\(feeders.count))")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
                     .font(Desk.label.monospacedDigit())
                     .foregroundStyle(Desk.amber)
                     .padding(.horizontal, 4)
@@ -306,9 +315,6 @@ struct ChainRoutingView: View {
             } else {
                 channelMenu("IN", direction: .input, current: chain.input, count: inputs) {
                     engine.route(chain, stereo: chain.stereo, input: $0, output: chain.output)
-                }
-                if chain.outputBusID == 0 {
-                    Text("→").font(Desk.label).foregroundStyle(Desk.secondary)
                 }
             }
             channelMenu("OUT", direction: .output, current: chain.output, count: outputs) {
@@ -390,14 +396,16 @@ struct ChainRoutingView: View {
                 hardwareOptions(end: end, select: select)
             }
         } label: {
-            Text(routedBus.map { "→ \($0.name)" } ?? channelRoutingLabel(current, stereo: chain.stereo))
+            let hardwareLabel = channelRoutingLabel(current, stereo: chain.stereo)
+            let title = isOutput && !chain.isBus ? "→ " + (routedBus?.name ?? hardwareLabel) : hardwareLabel
+            Text(title)
                 .font(.system(size: compact ? 11 : 12).monospacedDigit())
                 .foregroundStyle(routedBus != nil ? Desk.blue : unassigned ? Desk.secondary : (available && current <= end ? Desk.text : Desk.amber))
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: routedBus == nil ? (compact ? 45 : 59) : (compact ? 59 : 112), height: 24)
+        .frame(width: isOutput ? (compact ? 59 : 112) : (compact ? 45 : 59), height: 24)
         .background(hoveredMenu == label ? Desk.active : Desk.control,
                     in: RoundedRectangle(cornerRadius: Desk.Radius.control))
         .onHover { hovering in

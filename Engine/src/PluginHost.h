@@ -23,6 +23,7 @@ public:
     bool blacklistPlugin(const char* formatName, const char* candidateId);
     int blacklistCount() const;
     bool clearBlacklist() const;
+    bool clearCache();
     bool contains(const juce::String& id) const { return known.getTypeForIdentifierString(id) != nullptr; }
     int count() const { return known.getNumTypes(); }
     juce::Array<juce::PluginDescription> descriptions() const { return known.getTypes(); }
@@ -35,6 +36,7 @@ public:
 private:
     int scanFormats(bool includeAU, bool includeVST3, bool appleOnly);
     bool saveCache() const;
+    bool saveCache(const juce::KnownPluginList& list) const;
     juce::File cacheFile() const;
     juce::File blacklistFile() const;
 

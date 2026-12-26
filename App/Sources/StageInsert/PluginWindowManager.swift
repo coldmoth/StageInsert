@@ -2,6 +2,22 @@ import AppKit
 import CStageInsertEngine
 import SwiftUI
 
+private final class PluginEditorPanel: NSPanel {
+    override func cancelOperation(_ sender: Any?) {
+        performClose(sender)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+        if event.keyCode == 53, event.modifierFlags.intersection(modifiers).isEmpty,
+           !(firstResponder is NSText) {
+            performClose(nil)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
 @MainActor
 final class PluginWindowManager: NSObject, NSWindowDelegate {
     private enum ResizeState { case idle, applyingWindowSize, applyingEditorSize, closing }
@@ -109,9 +125,9 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
             if hideForModal { hideForSheet(id, editor) } else { show(editor) }
             return true
         }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
-                            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                            backing: .buffered, defer: false)
+        let panel = PluginEditorPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                                      styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                                      backing: .buffered, defer: false)
         panel.title = slot.name
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -319,6 +335,20 @@ final class PluginWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
+    @discardableResult
+    func closeFrontmostInteractive() -> Bool {
+        let visible = editors.values.filter {
+            $0.state != .closing && !$0.pendingClose && !$0.hiddenForSheet && $0.panel.isVisible
+        }
+        guard !visible.isEmpty else { return false }
+        let target = NSApp.orderedWindows.compactMap { window in
+            visible.first { $0.panel === window }
+        }.first ?? visible.first
+        guard let target else { return false }
+        if windowShouldClose(target.panel) { target.panel.close() }
+        return true
+    }
+
     func closeAll() {
         if let handle = engine.handle { si_engine_set_editor_bounds_callback(handle, nil, nil) }
         for editor in Array(editors.values) where editor.state != .closing { editor.panel.close() }
@@ -450,7 +480,13 @@ private struct PluginEditorBar: View {
                 Text(chain.name).foregroundStyle(Desk.secondary).lineLimit(1)
                 Spacer(minLength: 0)
                 if let slot {
-                    Text(slot.deactivated ? "OFF · 0.00 ms" : Desk.ms(slot.latency) + (slot.bypassed ? " · PDC" : "")).font(Desk.number.monospacedDigit())
+                    let latency = slot.deactivated ? "OFF · 0.00 ms" : Desk.ms(slot.latency) + (slot.bypassed ? " · PDC" : "")
+                    Text("999.99 ms · PDC").hidden()
+                        .overlay(alignment: .trailing) {
+                            Text(latency).minimumScaleFactor(0.7)
+                        }
+                        .lineLimit(1)
+                        .font(Desk.number.monospacedDigit())
                         .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
                 }
             }

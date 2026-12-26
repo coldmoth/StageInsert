@@ -99,11 +99,9 @@ struct MasterMetersSidebarView: View {
                 Button("Reset Clamps", action: engine.resetSafetyClamps)
                     .buttonStyle(DeskButton(signal: Desk.amber))
             }
-            if !affected.isEmpty {
-                Text(affected.joined(separator: ", "))
-                    .lineLimit(3)
-                    .help(affected.joined(separator: ", "))
-            }
+            Text(affected.joined(separator: ", "))
+                .lineLimit(1, reservesSpace: true)
+                .help(affected.joined(separator: ", "))
         }
         .foregroundStyle(Desk.amber)
         .padding(6)
@@ -121,11 +119,14 @@ struct MasterMetersSidebarView: View {
             HStack {
                 Text("PFL / Listen Bus").fontWeight(.semibold)
                 Spacer()
-                if !engine.pflActiveChains.isEmpty {
-                    Button("Clear", action: engine.clearAllPFL)
-                        .buttonStyle(DeskButton(signal: Desk.blue))
-                        .help("Clear PFL on all chains")
-                }
+                let hasActivePFL = !engine.pflActiveChains.isEmpty
+                Button("Clear", action: engine.clearAllPFL)
+                    .buttonStyle(DeskButton(signal: Desk.blue))
+                    .opacity(hasActivePFL ? 1 : 0)
+                    .disabled(!hasActivePFL)
+                    .allowsHitTesting(hasActivePFL)
+                    .accessibilityHidden(!hasActivePFL)
+                    .help("Clear PFL on all chains")
             }
             MasterMeterReadout(engine: engine, firstOutput: nil, stereo: true, label: "PFL")
             Text("\(route)  ·  Trim \(Desk.db(engine.pflTrimDB))")
@@ -140,11 +141,12 @@ struct MasterMetersSidebarView: View {
             HStack {
                 Text(pairName(first)).fontWeight(.semibold)
                 Spacer()
-                if hasFlag(meters.outputClamped, at: first) {
-                    Text("SAFE")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Desk.amber)
-                }
+                let clamped = hasFlag(meters.outputClamped, at: first)
+                Text("SAFE")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Desk.amber)
+                    .opacity(clamped ? 1 : 0)
+                    .accessibilityHidden(!clamped)
             }
             MasterMeterReadout(engine: engine, firstOutput: first,
                                stereo: pairChannels(first).count == 2, label: pairName(first))
@@ -168,13 +170,13 @@ private struct MasterMeterReadout: View {
     var body: some View {
         HStack(spacing: 6) {
             bars.frame(height: 14)
-            if clipped {
-                Text("CLIP")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(Desk.red)
-                    .padding(.horizontal, 4)
-                    .background(Desk.red.opacity(0.13), in: RoundedRectangle(cornerRadius: 3))
-            }
+            Text("CLIP")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(Desk.red)
+                .padding(.horizontal, 4)
+                .background(Desk.red.opacity(0.13), in: RoundedRectangle(cornerRadius: 3))
+                .opacity(clipped ? 1 : 0)
+                .accessibilityHidden(!clipped)
             Button(action: engine.resetMasterPeaks) {
                 Text(value)
                     .font(.system(size: 12, weight: .medium).monospacedDigit())

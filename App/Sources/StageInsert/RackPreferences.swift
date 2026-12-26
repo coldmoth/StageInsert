@@ -78,7 +78,10 @@ struct PreviewCommands: View {
                 previews.openScreenRecordingSettings()
             }
         }
-        Button("Refresh Open Previews") { engine.captureOpenPreviews() }
+        Button("Refresh Open Previews") {
+            previews.resetScreenCaptureDecline()
+            engine.captureOpenPreviews()
+        }
     }
 }
 
@@ -86,6 +89,18 @@ struct PreviewCommands: View {
 final class RackFocus: ObservableObject {
     @Published var acceptsCommands = false
     weak var rack: NSWindow?
+    private var didExpandWindow = false
+
+    func attach(to window: NSWindow) {
+        rack = window
+        if !didExpandWindow, let frame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+            didExpandWindow = true
+            window.setFrame(frame, display: true)
+        }
+        update()
+    }
+
+    var isRackOpen: Bool { rack?.isVisible == true || rack?.isMiniaturized == true }
 
     var canHandleCommands: Bool {
         guard let rack, rack.isKeyWindow, rack.attachedSheet == nil else { return false }
@@ -117,11 +132,12 @@ struct RackCommands: Commands {
     }
 
     private var routingCommandsEnabled: Bool {
-        engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix
+        !engine.showingProjectHub && engine.picking == nil && !engine.showingPluginManager && !engine.showingIOMatrix
             && !showShortcutsReference && !engine.showingSetupAssistant
     }
 
     private var selectionCommandsEnabled: Bool { focus.acceptsCommands && hasSelectionOutsideSheet }
+    private var canClosePluginWithEscape: Bool { focus.acceptsCommands && routingCommandsEnabled && !engine.openEditors.isEmpty }
 
     private func performSelectionCommand(_ action: () -> Void) {
         guard focus.canHandleCommands, hasSelectionOutsideSheet else { return }
@@ -135,10 +151,22 @@ struct RackCommands: Commands {
         return "\(verb) \(actionName)"
     }
 
+    private func showRack(ifSucceeded succeeded: Bool) {
+        guard succeeded else { return }
+        engine.showingProjectHub = false
+        if !focus.isRackOpen { openWindow(id: "rack") }
+    }
+
+    private func createFromTemplate(_ session: StageInsertSession, name: String) {
+        showRack(ifSucceeded: engine.newSessionFromTemplate(
+            session, templateName: name, confirmDirty: engine.hasEnteredRack || engine.isDirty
+        ))
+    }
+
     private var templateMenu: some View {
         Menu("New from Template") {
             ForEach(SessionTemplateStore.builtInTemplates) { template in
-                Button(template.name) { engine.newSessionFromTemplate(template.build(), templateName: template.name) }
+                Button(template.name) { createFromTemplate(template.build(), name: template.name) }
             }
             Divider()
             let templates = Self.userTemplates
@@ -150,7 +178,7 @@ struct RackCommands: Commands {
                         guard !engine.showMode else { return }
                         do {
                             let session = try SessionTemplateStore.loadTemplate(from: template.url)
-                            engine.newSessionFromTemplate(session, templateName: template.name)
+                            createFromTemplate(session, name: template.name)
                         } catch {
                             showRackFileError("Could Not Load Template", error: error)
                         }
@@ -171,11 +199,25 @@ struct RackCommands: Commands {
                 .disabled(!updater.canCheckForUpdates || engine.showMode)
         }
         CommandGroup(replacing: .newItem) {
-            Button("New Session") { if !engine.showMode { engine.newSession() } }
+            Button("New Session") {
+                showRack(ifSucceeded: engine.newSession(confirmDirty: engine.hasEnteredRack || engine.isDirty))
+            }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(engine.showMode)
             templateMenu
-            Button("Open Session…") { engine.openUnlockedSessionPanel() }
+            Button("Project Hub…") {
+                searchState.close()
+                engine.picking = nil
+                engine.showingPluginManager = false
+                engine.showingIOMatrix = false
+                engine.showingProjectHub = true
+                if !focus.isRackOpen { openWindow(id: "rack") }
+            }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(engine.showMode)
+            Button("Open Session…") {
+                showRack(ifSucceeded: engine.openSessionPanel(confirmDirty: engine.hasEnteredRack || engine.isDirty))
+            }
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(engine.showMode)
             Menu("Open Recent") {
@@ -183,7 +225,11 @@ struct RackCommands: Commands {
                     Button("No Recent Sessions") {}.disabled(true)
                 } else {
                     ForEach(engine.recentSessionURLs, id: \.path) { url in
-                        Button(url.lastPathComponent) { if !engine.showMode { engine.openSession(from: url) } }
+                        Button(url.lastPathComponent) {
+                            showRack(ifSucceeded: engine.openSession(
+                                from: url, confirmDirty: engine.hasEnteredRack || engine.isDirty
+                            ))
+                        }
                     }
                     Divider()
                     Button("Clear Menu") { engine.clearRecentSessions() }
@@ -192,17 +238,20 @@ struct RackCommands: Commands {
             .disabled(engine.showMode)
         }
         CommandGroup(replacing: .saveItem) {
-            Button("Save Session") { _ = engine.saveSession() }
-                .keyboardShortcut("s", modifiers: .command)
-            Button("Save Session As…") { _ = engine.saveSessionAs() }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-            Button("Save as Template…") {
-                if saveNamedRackItem(title: "Save as Template", defaultName: engine.sessionTitle, kind: "Template",
-                                     save: { engine.saveAsTemplate(named: $0, overwrite: $1) }) {
-                    Self.userTemplates = SessionTemplateStore.listUserTemplates()
-                    templateRefreshToken &+= 1
+            Group {
+                Button("Save Session") { _ = engine.saveSession() }
+                    .keyboardShortcut("s", modifiers: .command)
+                Button("Save Session As…") { _ = engine.saveSessionAs() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Button("Save as Template…") {
+                    if saveNamedRackItem(title: "Save as Template", defaultName: engine.sessionTitle, kind: "Template",
+                                         save: { engine.saveAsTemplate(named: $0, overwrite: $1) }) {
+                        Self.userTemplates = SessionTemplateStore.listUserTemplates()
+                        templateRefreshToken &+= 1
+                    }
                 }
             }
+            .disabled(engine.showingProjectHub)
         }
         CommandGroup(replacing: .undoRedo) {
             // First responder can change independently of the rack undo stack.
@@ -218,21 +267,24 @@ struct RackCommands: Commands {
             .keyboardShortcut("z", modifiers: [.command, .shift])
         }
         CommandGroup(after: .textEditing) {
-            Button("Find Channel or Plugin…") {
-                showShortcutsReference = false
-                searchState.open()
+            Group {
+                Button("Find Channel or Plugin…") {
+                    showShortcutsReference = false
+                    searchState.open()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                Button("Find Next Match") {
+                    if searchState.isPresented, let id = searchState.nextMatch() { onJumpToChain(id) }
+                }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(!searchState.isPresented)
+                Button("Find Previous Match") {
+                    if searchState.isPresented, let id = searchState.previousMatch() { onJumpToChain(id) }
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(!searchState.isPresented)
             }
-            .keyboardShortcut("f", modifiers: .command)
-            Button("Find Next Match") {
-                if searchState.isPresented, let id = searchState.nextMatch() { onJumpToChain(id) }
-            }
-            .keyboardShortcut("g", modifiers: .command)
-            .disabled(!searchState.isPresented)
-            Button("Find Previous Match") {
-                if searchState.isPresented, let id = searchState.previousMatch() { onJumpToChain(id) }
-            }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(!searchState.isPresented)
+            .disabled(engine.showingProjectHub)
         }
         CommandGroup(replacing: .help) {
             Button("Setup Assistant…") {
@@ -245,82 +297,93 @@ struct RackCommands: Commands {
                 .keyboardShortcut("/", modifiers: .command)
         }
         CommandGroup(after: .toolbar) {
-            Button("I/O Matrix") { engine.showingIOMatrix = true }
-                .keyboardShortcut("m", modifiers: .command)
-                .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
-            Button(engine.showMode ? "Unlock Show Mode" : "Lock Show Mode") { engine.toggleShowMode() }
-                .keyboardShortcut("l", modifiers: [.command, .shift])
-                .disabled(!engine.showMode && (!engine.loadingSlots.isEmpty || engine.showingSetupAssistant))
-            WidthCommands(shortcuts: focus.acceptsCommands)
-            Toggle("Show Plugin Previews", isOn: prefs.$previews)
-                .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
-            PreviewCommands(engine: engine)
-            Toggle("Show Cue Sidebar", isOn: Binding(
-                get: { prefs.showCueSidebar }, set: { prefs.showCueSidebar = $0 }
-            ))
-            .keyboardShortcut("k", modifiers: [.command, .option])
-            Toggle("Show Master Meters", isOn: Binding(
-                get: { prefs.showMasterMetersSidebar }, set: { prefs.showMasterMetersSidebar = $0 }
-            ))
-            .keyboardShortcut("m", modifiers: [.command, .option])
-            Button("Close All Plugin Windows") { engine.windows.closeAllInteractive() }
-                .keyboardShortcut("w", modifiers: [.command, .option])
-                .disabled(!routingCommandsEnabled)
-            Divider()
-            Button("Reset All Peaks") { engine.resetAllPeaks() }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-            Button("Plugins & Scanner…") { engine.openPluginManager() }.disabled(engine.showMode)
-            Divider()
-            Button("Link / Unlink Selected Channels") { engine.quickLinkSelection() }
-                .keyboardShortcut("l", modifiers: .command)
-                .disabled(engine.showMode || !focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
+            Group {
+                Button("I/O Matrix") { engine.showingIOMatrix = true }
+                    .keyboardShortcut("m", modifiers: .command)
+                    .disabled(!focus.acceptsCommands || !routingCommandsEnabled)
+                Button(engine.showMode ? "Unlock Show Mode" : "Lock Show Mode") { engine.toggleShowMode() }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                    .disabled(!engine.showMode && (!engine.loadingSlots.isEmpty || engine.showingSetupAssistant))
+                WidthCommands(shortcuts: focus.acceptsCommands)
+                Toggle("Show Plugin Previews", isOn: prefs.$previews)
+                    .keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!focus.acceptsCommands)
+                PreviewCommands(engine: engine)
+                Toggle("Show Cue Sidebar", isOn: Binding(
+                    get: { prefs.showCueSidebar }, set: { prefs.showCueSidebar = $0 }
+                ))
+                .keyboardShortcut("k", modifiers: [.command, .option])
+                Toggle("Show Master Meters", isOn: Binding(
+                    get: { prefs.showMasterMetersSidebar }, set: { prefs.showMasterMetersSidebar = $0 }
+                ))
+                .keyboardShortcut("m", modifiers: [.command, .option])
+                Button("Close All Plugin Windows") { engine.windows.closeAllInteractive() }
+                    .keyboardShortcut("w", modifiers: [.command, .option])
+                    .disabled(!routingCommandsEnabled)
+                Divider()
+                Button("Reset All Peaks") { engine.resetAllPeaks() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                Button("Plugins & Scanner…") { engine.openPluginManager() }.disabled(engine.showMode)
+                Divider()
+                Button("Link / Unlink Selected Channels") { engine.quickLinkSelection() }
+                    .keyboardShortcut("l", modifiers: .command)
+                    .disabled(engine.showMode || !focus.acceptsCommands || (engine.selectedChainIDs.count < 2 && !engine.anyActiveLinkGroup))
+            }
+            .disabled(engine.showingProjectHub)
         }
         CommandMenu("Snapshots") {
-            Button("Capture Snapshot") { engine.captureSnapshot() }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
-                .disabled(engine.showMode || engine.handle == nil || !focus.acceptsCommands)
-            Button("Previous Snapshot") { engine.recallAdjacentSnapshot(delta: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .option])
-                .disabled(!engine.canRecallAdjacentSnapshot(delta: -1) || !focus.acceptsCommands)
-            Button("Next Snapshot") { engine.recallAdjacentSnapshot(delta: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .option])
-                .disabled(!engine.canRecallAdjacentSnapshot(delta: 1) || !focus.acceptsCommands)
+            Group {
+                Button("Capture Snapshot") { engine.captureSnapshot() }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(engine.showMode || engine.handle == nil || !focus.acceptsCommands)
+                Button("Previous Snapshot") { engine.recallAdjacentSnapshot(delta: -1) }
+                    .keyboardShortcut("[", modifiers: [.command, .option])
+                    .disabled(!engine.canRecallAdjacentSnapshot(delta: -1) || !focus.acceptsCommands)
+                Button("Next Snapshot") { engine.recallAdjacentSnapshot(delta: 1) }
+                    .keyboardShortcut("]", modifiers: [.command, .option])
+                    .disabled(!engine.canRecallAdjacentSnapshot(delta: 1) || !focus.acceptsCommands)
+            }
+            .disabled(engine.showingProjectHub)
         }
         CommandMenu("Channel") {
-            Button("Clear All PFL") { engine.clearAllPFL() }
-                .keyboardShortcut("p", modifiers: [.command, .option])
-                .disabled(engine.pflActiveChains.isEmpty)
-            Divider()
-            Button("New Bus") { if !engine.showMode { engine.addBus() } }
-                .keyboardShortcut("b", modifiers: [.command, .shift])
-                .disabled(engine.showMode || !focus.acceptsCommands || !routingCommandsEnabled)
-            Divider()
-            Button("Mute / Unmute Selected") {
-                performSelectionCommand(engine.toggleMuteSelected)
+            Group {
+                Button("Clear All PFL") { engine.clearAllPFL() }
+                    .keyboardShortcut("p", modifiers: [.command, .option])
+                    .disabled(engine.pflActiveChains.isEmpty)
+                Divider()
+                Button("New Bus") { if !engine.showMode { engine.addBus() } }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(engine.showMode || !focus.acceptsCommands || !routingCommandsEnabled)
+                Divider()
+                Button("Mute / Unmute Selected") {
+                    performSelectionCommand(engine.toggleMuteSelected)
+                }
+                .keyboardShortcut("m", modifiers: [])
+                .disabled(!selectionCommandsEnabled)
+                Button("Bypass / Unbypass Selected") {
+                    performSelectionCommand(engine.toggleBypassSelected)
+                }
+                .keyboardShortcut("b", modifiers: [])
+                .disabled(!selectionCommandsEnabled)
+                Button("Duplicate Selected") {
+                    if !engine.showMode { performSelectionCommand(engine.duplicateSelectedChains) }
+                }
+                .keyboardShortcut("d", modifiers: [])
+                .disabled(engine.showMode || !selectionCommandsEnabled)
+                Button("Delete Selected") {
+                    performSelectionCommand { deleteSelectedChannels(engine: engine) }
+                }
+                .keyboardShortcut(.delete, modifiers: [])
+                .disabled(engine.showMode || !selectionCommandsEnabled)
+                Divider()
+                Button(!engine.openEditors.isEmpty ? "Close Plugin Window" : "Clear Channel Selection") {
+                    guard focus.canHandleCommands, routingCommandsEnabled else { return }
+                    if engine.windows.closeFrontmostInteractive() { return }
+                    if hasSelectionOutsideSheet { engine.clearSelection() }
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+                .disabled(!(canClosePluginWithEscape || selectionCommandsEnabled))
             }
-            .keyboardShortcut("m", modifiers: [])
-            .disabled(!selectionCommandsEnabled)
-            Button("Bypass / Unbypass Selected") {
-                performSelectionCommand(engine.toggleBypassSelected)
-            }
-            .keyboardShortcut("b", modifiers: [])
-            .disabled(!selectionCommandsEnabled)
-            Button("Duplicate Selected") {
-                if !engine.showMode { performSelectionCommand(engine.duplicateSelectedChains) }
-            }
-            .keyboardShortcut("d", modifiers: [])
-            .disabled(engine.showMode || !selectionCommandsEnabled)
-            Button("Delete Selected") {
-                performSelectionCommand { deleteSelectedChannels(engine: engine) }
-            }
-            .keyboardShortcut(.delete, modifiers: [])
-            .disabled(engine.showMode || !selectionCommandsEnabled)
-            Divider()
-            Button("Clear Channel Selection") {
-                performSelectionCommand(engine.clearSelection)
-            }
-            .keyboardShortcut(.escape, modifiers: [])
-            .disabled(!selectionCommandsEnabled)
+            .disabled(engine.showingProjectHub)
         }
     }
 }

@@ -168,6 +168,22 @@ enum SessionStore {
             .appendingPathComponent("StageInsert", isDirectory: true)
     }
 
+    static func resolveNewSessionURL(name: String, directory: URL) -> URL? {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        var base = name.trimmingCharacters(in: whitespace)
+        let suffix = ".\(fileExtension)"
+        if base.lowercased().hasSuffix(suffix) {
+            base = String(base.dropLast(suffix.count)).trimmingCharacters(in: whitespace)
+        }
+        guard !base.trimmingCharacters(in: whitespace.union(CharacterSet(charactersIn: "./:"))).isEmpty else {
+            return nil
+        }
+        let sanitized = base.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let leadingCharacters = whitespace.union(CharacterSet(charactersIn: "."))
+        let filename = sanitized.drop(while: { $0.unicodeScalars.allSatisfy(leadingCharacters.contains) })
+        return directory.appendingPathComponent(String(filename)).appendingPathExtension(fileExtension)
+    }
+
     static func recentURLs() -> [URL] {
         let paths = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
         var seen = Set<String>()
@@ -194,6 +210,13 @@ enum SessionStore {
 
     static func clearRecents() {
         UserDefaults.standard.removeObject(forKey: recentKey)
+    }
+
+    static func removeRecent(_ url: URL) -> [URL] {
+        let path = url.standardizedFileURL.path
+        let urls = recentURLs().filter { $0.path != path }
+        UserDefaults.standard.set(urls.map(\.path), forKey: recentKey)
+        return urls
     }
 
     @MainActor
@@ -226,6 +249,18 @@ enum SessionStore {
     }
 
     @MainActor
+    static func confirmReplaceIfExists(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Replace “\(url.lastPathComponent)”?"
+        alert.informativeText = "A session with the same name already exists in this folder. Replacing it will overwrite its current contents."
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        alert.addButton(withTitle: "Replace").keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    @MainActor
     static func confirmDiscardIfNeeded(sessionName: String, onSave: () -> Bool) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -253,12 +288,13 @@ extension EngineController {
 
     func buildSessionSnapshot() -> (session: StageInsertSession, failedSlots: [String]) {
         let appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        let audioSnapshot = SessionAudio(
+        let hasAudioConfiguration = audio.is_running || audio.device_disconnected || isOfflinePrep
+        let audioSnapshot = hasAudioConfiguration ? SessionAudio(
             inputDevice: inputDevice,
             outputDevice: outputDevice,
             sampleRate: audio.sample_rate,
             bufferSize: audio.buffer_size
-        )
+        ) : nil
         var failedSlots: [String] = []
         let sessionChains = chains.map { chain in
             let slots: [SessionSlot] = chain.slots.enumerated().compactMap { index, slot in
@@ -316,14 +352,18 @@ extension EngineController {
         return (session, failedSlots)
     }
 
-    func newSession(confirmDirty: Bool = true) {
-        guard !showMode, handle != nil else { return }
+    @discardableResult
+    func newSession(confirmDirty: Bool = true, includeDefaultChains: Bool = true,
+                    saveTo destinationURL: URL? = nil) -> Bool {
+        guard !showMode, handle != nil else { return false }
         refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
-                return
+                return false
             }
         }
+        if let destinationURL, !prepareNewSessionDestination(destinationURL) { return false }
+        guard !showMode, handle != nil else { return false }
         isLoadingSession = true
         defer { isLoadingSession = false }
         rackUndo.clear()
@@ -334,11 +374,24 @@ extension EngineController {
         activeSnapshotID = nil
         clearAllChainsForSession()
         setGlobalBypass(false)
-        addDefaultSessionChains()
+        if includeDefaultChains { addDefaultSessionChains() }
         sessionURL = nil
         isDirty = false
         dirtyTracker.resetBaseline(for: self)
         savedSessionUI = .current
+        if let destinationURL { return saveSession(to: destinationURL) }
+        return true
+    }
+
+    private func prepareNewSessionDestination(_ url: URL) -> Bool {
+        guard SessionStore.confirmReplaceIfExists(at: url) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return true
+        } catch {
+            self.error = "Could not create session folder: \(error.localizedDescription)"
+            return false
+        }
     }
 
     @discardableResult
@@ -387,23 +440,26 @@ extension EngineController {
         }
     }
 
-    func openSessionPanel() {
-        refreshPluginDirtyState()
-        if isDirty {
-            guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
-                return
-            }
-        }
-        guard let url = SessionStore.runOpenPanel() else { return }
-        openSession(from: url, confirmDirty: false)
-    }
-
-    func openSession(from url: URL, confirmDirty: Bool = true) {
-        guard !showMode, handle != nil else { return }
+    @discardableResult
+    func openSessionPanel(confirmDirty: Bool = true) -> Bool {
+        guard !showMode, handle != nil else { return false }
         refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
-                return
+                return false
+            }
+        }
+        guard !showMode, let url = SessionStore.runOpenPanel() else { return false }
+        return openSession(from: url, confirmDirty: false)
+    }
+
+    @discardableResult
+    func openSession(from url: URL, confirmDirty: Bool = true) -> Bool {
+        guard !showMode, handle != nil else { return false }
+        refreshPluginDirtyState()
+        if confirmDirty && isDirty {
+            guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
+                return false
             }
         }
 
@@ -412,21 +468,28 @@ extension EngineController {
             session = try SessionStore.read(from: url)
         } catch {
             self.error = error.localizedDescription
-            return
+            return false
         }
 
-        applySessionDocument(session, sourceURL: url, applyAudioDevice: true, displayName: nil)
+        return applySessionDocument(session, sourceURL: url, applyAudioDevice: true, displayName: nil)
     }
 
-    func newSessionFromTemplate(_ session: StageInsertSession, templateName: String, confirmDirty: Bool = true) {
-        guard !showMode, handle != nil else { return }
+    @discardableResult
+    func newSessionFromTemplate(_ session: StageInsertSession, templateName: String, confirmDirty: Bool = true,
+                                saveTo destinationURL: URL? = nil) -> Bool {
+        guard !showMode, handle != nil else { return false }
         refreshPluginDirtyState()
         if confirmDirty && isDirty {
             guard SessionStore.confirmDiscardIfNeeded(sessionName: sessionTitle, onSave: { self.saveSession() }) else {
-                return
+                return false
             }
         }
-        applySessionDocument(session, sourceURL: nil, applyAudioDevice: false, displayName: templateName)
+        if let destinationURL, !prepareNewSessionDestination(destinationURL) { return false }
+        guard applySessionDocument(session, sourceURL: nil, applyAudioDevice: false, displayName: templateName) else {
+            return false
+        }
+        if let destinationURL { return saveSession(to: destinationURL) }
+        return true
     }
 
     func saveAsTemplate(named name: String, overwrite: Bool = false) -> Result<URL, Error> {
@@ -440,8 +503,8 @@ extension EngineController {
     }
 
     func applySessionDocument(_ session: StageInsertSession, sourceURL: URL?, applyAudioDevice: Bool,
-                              displayName: String?) {
-        guard !showMode, let handle else { return }
+                              displayName: String?) -> Bool {
+        guard !showMode, let handle else { return false }
         isLoadingSession = true
         defer { isLoadingSession = false }
         rackUndo.clear()
@@ -455,15 +518,17 @@ extension EngineController {
 
         if applyAudioDevice, let savedAudio = session.audio {
             refreshDevices()
+            let hasSavedDevice = !savedAudio.inputDevice.isEmpty || !savedAudio.outputDevice.isEmpty
+            // Older sessions could store empty names and zero values when audio was stopped.
+            let offlinePrep = !hasSavedDevice && savedAudio.sampleRate > 0 && savedAudio.bufferSize > 0
             let alreadyActive = savedAudio.inputDevice == inputDevice
                 && savedAudio.outputDevice == outputDevice
                 && (savedAudio.sampleRate <= 0 || abs(savedAudio.sampleRate - audio.sample_rate) < 1)
                 && (savedAudio.bufferSize <= 0 || savedAudio.bufferSize == audio.buffer_size)
+                && (!offlinePrep || isOfflinePrep)
             let inputMatches = savedAudio.inputDevice.isEmpty || devices.contains { $0.name == savedAudio.inputDevice && $0.inputs > 0 }
             let outputMatches = savedAudio.outputDevice.isEmpty || devices.contains { $0.name == savedAudio.outputDevice && $0.outputs > 0 }
-            if alreadyActive {
-                // Already running on the requested device/rate/buffer — avoid unnecessary CoreAudio restart.
-            } else if inputMatches && outputMatches && (!savedAudio.inputDevice.isEmpty || !savedAudio.outputDevice.isEmpty) {
+            if !alreadyActive && inputMatches && outputMatches && (hasSavedDevice || offlinePrep) {
                 let applied = selectDevice(
                     input: savedAudio.inputDevice,
                     output: savedAudio.outputDevice,
@@ -474,7 +539,7 @@ extension EngineController {
                     self.error = nil
                     warnings.append("Audio device settings could not be applied; kept current device.")
                 }
-            } else if !savedAudio.inputDevice.isEmpty || !savedAudio.outputDevice.isEmpty {
+            } else if !alreadyActive && hasSavedDevice {
                 let desc = [savedAudio.inputDevice, savedAudio.outputDevice].filter { !$0.isEmpty }.joined(separator: " / ")
                 warnings.append("Saved audio device unavailable (\(desc)); kept current device.")
             }
@@ -495,12 +560,13 @@ extension EngineController {
 
         var restoredChainIDs: [Int: Int32] = [:]
         var usedPersistentIDs = Set<UUID>()
+        let preserveHardwarePatch = applyAudioDevice || isOfflinePrep
         for (index, savedChain) in session.chains.enumerated() {
             let width: Int32 = savedChain.stereo ? 2 : 1
             let inputFits = savedChain.input <= audio.input_channels - width
             let outputFits = savedChain.output <= audio.output_channels - width
-            let safeInput = applyAudioDevice || inputFits ? max(-1, savedChain.input) : Int32(SI_CHANNEL_UNASSIGNED)
-            let safeOutput = applyAudioDevice || outputFits ? max(-1, savedChain.output) : Int32(SI_CHANNEL_UNASSIGNED)
+            let safeInput = preserveHardwarePatch || inputFits ? max(-1, savedChain.input) : Int32(SI_CHANNEL_UNASSIGNED)
+            let safeOutput = preserveHardwarePatch || outputFits ? max(-1, savedChain.output) : Int32(SI_CHANNEL_UNASSIGNED)
             let isBus = savedChain.isBus == true
             let title = savedChain.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (isBus ? "Bus" : "Insert") : savedChain.name
@@ -608,6 +674,11 @@ extension EngineController {
             let title = displayName.map { "Template “\($0)”" } ?? "Session"
             self.error = "\(title) loaded with warnings:\n\(shown)\(extra)"
         }
+        return true
+    }
+
+    func removeRecentSession(_ url: URL) {
+        recentSessionURLs = SessionStore.removeRecent(url)
     }
 
     func clearRecentSessions() {

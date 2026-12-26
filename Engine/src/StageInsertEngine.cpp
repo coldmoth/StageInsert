@@ -173,6 +173,11 @@ bool si_engine_clear_plugin_blacklist(SIEngine* engine)
     return withEngine(engine, [](auto& core) { return core.plugins.clearBlacklist(); });
 }
 
+bool si_engine_clear_plugin_cache(SIEngine* engine)
+{
+    return withEngine(engine, [](auto& core) { return core.plugins.clearCache(); });
+}
+
 int32_t si_engine_get_plugin_count(SIEngine* engine)
 {
     return withEngine(engine, [](auto& core) { return core.plugins.count(); });

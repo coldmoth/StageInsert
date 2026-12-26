@@ -19,6 +19,7 @@ struct SettingsView: View {
     @AppStorage(AppPreferenceKeys.autosaveIntervalSeconds) private var autosave = AutosaveIntervalOption.thirtySeconds
     @AppStorage(AppPreferenceKeys.confirmShowModeQuit) private var confirmQuit = true
     @AppStorage(AppPreferenceKeys.confirmShowModeUnlock) private var confirmUnlock = false
+    @AppStorage(AppPreferenceKeys.showProjectHubOnStartup) private var showProjectHubOnStartup = true
 
     @State private var blacklist: [String] = []
     @State private var blacklistMessage: String?
@@ -150,6 +151,7 @@ struct SettingsView: View {
     private var interfaceTab: some View {
         tabContent {
             section("Rack") {
+                Toggle("Show Project Hub on startup", isOn: $showProjectHubOnStartup)
                 Picker("Rack Layout", selection: rack.$layout) {
                     ForEach(RackLayout.allCases, id: \.self) { layout in
                         Text(layout.rawValue).tag(layout)
@@ -169,10 +171,17 @@ struct SettingsView: View {
                         previews.openScreenRecordingSettings()
                     }
                     .disabled(granted)
-                    Button("Refresh Open Previews") { engine.captureOpenPreviews() }
+                    Button("Refresh Open Previews") {
+                        previews.resetScreenCaptureDecline()
+                        engine.captureOpenPreviews()
+                    }
                         .disabled(!rack.previews || engine.openEditors.isEmpty)
                 }
                 .buttonStyle(DeskButton())
+                if !granted {
+                    Text("Relaunch StageInsert after enabling Screen Recording in System Settings. After an update, remove the old entry (−) and re-add if needed.")
+                        .foregroundStyle(Desk.secondary)
+                }
                 Toggle("Single Plugin Window Mode", isOn: $singleWindow)
                 Text("Opening another plugin closes unpinned windows. Pinned windows stay open.")
                     .foregroundStyle(Desk.secondary)
@@ -214,7 +223,7 @@ struct SettingsView: View {
                 Button("Check for Updates…") { updater.checkForUpdates() }
                     .buttonStyle(DeskButton())
                     .disabled(!updater.canCheckForUpdates || engine.showMode)
-                Text("Automatic checks and update relaunches are deferred during Show Mode or live audio.")
+                Text("Automatic checks are deferred during Show Mode or live audio. Show Mode blocks update restarts.")
                     .foregroundStyle(Desk.secondary)
                 if !updater.isConfigured {
                     Text("Updates are unavailable. This build is missing an update key or feed URL.")
@@ -234,7 +243,7 @@ struct SettingsView: View {
                 if updater.hasPostponedRelaunch {
                     Button("Restart to Update") { updater.resumeRelaunch() }
                         .buttonStyle(DeskButton())
-                        .disabled(engine.showMode || engine.audio.is_running)
+                        .disabled(engine.showMode)
                 }
             }
         }

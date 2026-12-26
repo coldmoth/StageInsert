@@ -32,9 +32,12 @@ struct SnapshotCueBoard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
-            if let warning = engine.snapshotRecallWarning {
-                warningBanner(warning)
-            }
+            let warning = engine.snapshotRecallWarning
+            warningBanner(warning ?? "")
+                .opacity(warning == nil ? 0 : 1)
+                .allowsHitTesting(warning != nil)
+                .disabled(warning == nil)
+                .accessibilityHidden(warning == nil)
             if !engine.showMode, let pending = suspendedDraft {
                 suspendedDraftBanner(pending)
             }
@@ -112,7 +115,8 @@ struct SnapshotCueBoard: View {
         HStack(spacing: 6) {
             Text(warning)
                 .foregroundStyle(Desk.amber)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(2, reservesSpace: true)
+                .help(warning)
             Spacer(minLength: 0)
             action("×", help: "Dismiss recall warning") { engine.snapshotRecallWarning = nil }
         }

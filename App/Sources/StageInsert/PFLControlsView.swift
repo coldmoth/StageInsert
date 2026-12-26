@@ -77,12 +77,18 @@ struct PFLTopBarControl: View {
     var body: some View {
         let count = engine.pflActiveChains.count
         let hasOutput = engine.pflOutputChannel >= 0 && engine.pflOutputChannel < engine.audio.output_channels
-        Button(count == 0 ? "PFL" : "PFL \(count)") {
+        Button {
             if NSEvent.modifierFlags.contains(.option) {
                 engine.clearAllPFL()
             } else {
                 showSettings.toggle()
             }
+        } label: {
+            ZStack(alignment: .leading) {
+                Text("PFL 99").hidden()
+                Text(count == 0 ? "PFL" : "PFL \(count)")
+            }
+            .monospacedDigit()
         }
         .buttonStyle(DeskButton(signal: count == 0 ? nil : hasOutput ? Desk.blue : Desk.amber))
         .fixedSize()

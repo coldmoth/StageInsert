@@ -1665,6 +1665,29 @@ void bridge()
             && error[0] != '\0' && error[sizeof(error) - 1] == '\0', "C ABI plugin error");
     require(si_engine_remove_chain(engine.get(), id) && !si_engine_remove_chain(engine.get(), id), "C ABI chain removal");
 }
+void offlinePrepDevice()
+{
+    const std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
+    require(engine != nullptr, "Offline Prep engine");
+    SIAudioDeviceCapabilities caps{};
+    require(si_engine_get_device_capabilities(engine.get(), "", "", &caps), "Offline Prep capabilities");
+    const double rates[] = {44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
+    const int sizes[] = {32, 64, 128, 256, 512, 1024};
+    require(caps.sample_rate_count == std::size(rates)
+                && std::equal(std::begin(rates), std::end(rates), caps.sample_rates),
+            "Offline Prep sample rates");
+    require(caps.buffer_size_count == std::size(sizes)
+                && std::equal(std::begin(sizes), std::end(sizes), caps.buffer_sizes),
+            "Offline Prep buffer sizes");
+    require(engine->core.selectDevice("", "", 96000.0, 128), "Select Offline Prep");
+    require(engine->core.selectDevice("", "", 0.0, 0), "Retain Offline Prep rate and buffer");
+    SIAudioStatus status{};
+    require(si_engine_get_audio_status(engine.get(), &status)
+                && !status.is_running && !status.device_disconnected
+                && status.sample_rate == 96000.0 && status.buffer_size == 128,
+            "Offline Prep audio status");
+}
+
 void deviceCapabilities()
 {
     const std::unique_ptr<SIEngine, decltype(&si_engine_destroy)> engine(si_engine_create(), si_engine_destroy);
@@ -1672,7 +1695,6 @@ void deviceCapabilities()
     SIAudioDeviceCapabilities caps{};
     require(!si_engine_get_device_capabilities(nullptr, nullptr, nullptr, &caps)
             && !si_engine_get_device_capabilities(engine.get(), nullptr, nullptr, nullptr)
-            && !si_engine_get_device_capabilities(engine.get(), "", "", &caps)
             && !si_engine_get_device_capabilities(engine.get(), "invalid StageInsert input", nullptr, &caps)
             && !si_engine_get_device_capabilities(engine.get(), nullptr, "invalid StageInsert output", &caps),
             "Invalid capability arguments");
@@ -1760,8 +1782,11 @@ void scannerManifestAndBlacklist()
             && si_engine_scan_single_plugin(engine.get(), "unknown", "test") == -1
             && si_engine_scan_single_plugin(engine.get(), "AudioUnit", nullptr) == -1, "Invalid scanner arguments");
     const auto initial = manifest(engine.get(), false);
-    require(!initial.isEmpty(), "Expected an installed Apple Audio Unit");
-    const auto line = initial[0];
+    const auto installedAU = std::find_if(initial.begin(), initial.end(), [](const auto& entry) {
+        return entry.startsWith("AudioUnit\t");
+    });
+    require(installedAU != initial.end(), "Expected an installed Apple Audio Unit");
+    const auto line = *installedAU;
     const auto format = line.upToFirstOccurrenceOf("\t", false, false);
     const auto candidate = line.fromFirstOccurrenceOf("\t", false, false);
     for (int i = 0; i < 2; ++i)
@@ -1785,12 +1810,41 @@ void scannerManifestAndBlacklist()
     description.pluginFormatName = format;
     description.fileOrIdentifier = candidate;
     cache.addType(description);
-    require(cache.createXml()->writeTo(data.directory.getChildFile("known_plugins.xml")), "Write isolated plugin cache");
+    const juce::String deletedAU = "AudioUnit:Effects/aufx,dead,beef";
+    description.fileOrIdentifier = deletedAU;
+    cache.addType(description);
+    const auto deletedVST3 = data.directory.getChildFile("Deleted.vst3").getFullPathName();
+    description.pluginFormatName = "VST3";
+    description.fileOrIdentifier = deletedVST3;
+    cache.addType(description);
+    const auto cacheFile = data.directory.getChildFile("known_plugins.xml");
+    require(cache.createXml()->writeTo(cacheFile), "Write isolated plugin cache");
+    require(si_engine_write_scan_manifest(engine.get(), true, false, false, filename.toRawUTF8()) >= 0,
+            "Write AU-only Scan New manifest");
+    const auto prunedXml = juce::XmlDocument::parse(cacheFile);
+    require(prunedXml && prunedXml->hasTagName("KNOWNPLUGINS"), "Parse pruned plugin cache");
+    juce::KnownPluginList pruned;
+    pruned.recreateFromXml(*prunedXml);
+    require(pruned.getNumTypes() == 2 && pruned.getTypeForFile(candidate) != nullptr
+            && pruned.getTypeForFile(deletedVST3) != nullptr && pruned.getTypeForFile(deletedAU) == nullptr,
+            "Scan New retains installed AU and inactive VST3 entries and removes the missing AU");
     require(si_engine_get_plugin_count(engine.get()) == 0 && manifest(engine.get(), false) == filtered
             && manifest(engine.get(), true) == initial, "Manifest filters persisted cache only when requested");
     require(si_engine_load_cached_plugins(engine.get()) == 1, "Load isolated plugin cache");
     require(si_engine_write_scan_manifest(engine.get(), false, false, false, filename.toRawUTF8()) == 0
             && path.existsAsFile() && path.getSize() == 0, "Valid empty manifest");
+    require(cacheFile.deleteFile() && si_engine_load_cached_plugins(engine.get()) == 0,
+            "Missing cache file clears previously loaded plugins");
+    require(prunedXml->writeTo(cacheFile) && si_engine_load_cached_plugins(engine.get()) == 2,
+            "Restore nonempty cache before clearing");
+    require(si_engine_clear_plugin_cache(engine.get()) && si_engine_get_plugin_count(engine.get()) == 0,
+            "Clear the plugin cache in memory");
+    const auto emptyXml = juce::XmlDocument::parse(cacheFile);
+    require(emptyXml && emptyXml->hasTagName("KNOWNPLUGINS") && emptyXml->getNumChildElements() == 0,
+            "Clear writes a valid empty cache file");
+    engine.reset(si_engine_create());
+    require(engine != nullptr && si_engine_load_cached_plugins(engine.get()) == 0,
+            "New engine loads the empty plugin cache");
 }
 
 }
@@ -1853,6 +1907,7 @@ int main()
     test("Linked plugin parameters", linkedParameters);
     test("Independent channel link groups", independentLinkGroups);
     test("Device capabilities", deviceCapabilities);
+    test("Offline Prep device", offlinePrepDevice);
     test("Scanner manifest and blacklist", scannerManifestAndBlacklist);
     test("Scanner cache save failure", scannerCacheSaveFailure);
     return failures == 0 ? 0 : 1;

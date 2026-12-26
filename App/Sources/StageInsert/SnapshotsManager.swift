@@ -317,7 +317,7 @@ struct SnapshotsTopBarControl: View {
         let active = engine.activeSnapshotIndex
         let title = active.map { "S\($0 + 1) \(engine.snapshots[$0].name)" } ?? "SNAP"
         HStack(spacing: 3) {
-            if !compact && engine.snapshots.count >= 2 { navigationButton("<", delta: -1) }
+            if !compact { navigationButton("<", delta: -1) }
             Button { showSnapshots.toggle() } label: {
                 HStack(spacing: 4) {
                     Text(title)
@@ -331,7 +331,7 @@ struct SnapshotsTopBarControl: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .frame(maxWidth: compact ? 76 : 96)
+                .frame(width: compact ? 76 : 96, alignment: .leading)
             }
             .fixedSize(horizontal: true, vertical: false)
             .buttonStyle(DeskButton(signal: active == nil ? nil : Desk.blue))
@@ -343,16 +343,20 @@ struct SnapshotsTopBarControl: View {
                 }
                 .frame(width: 380, height: 420)
             }
-            if !compact && engine.snapshots.count >= 2 { navigationButton(">", delta: 1) }
+            if !compact { navigationButton(">", delta: 1) }
         }
         .fixedSize()
     }
 
     private func navigationButton(_ label: String, delta: Int) -> some View {
         let title = delta < 0 ? "Previous Snapshot" : "Next Snapshot"
+        let visible = engine.snapshots.count >= 2
         return Button(label) { engine.recallAdjacentSnapshot(delta: delta) }
             .buttonStyle(DeskButton())
             .disabled(!engine.canRecallAdjacentSnapshot(delta: delta))
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
             .accessibilityLabel(title)
             .help(title)
     }

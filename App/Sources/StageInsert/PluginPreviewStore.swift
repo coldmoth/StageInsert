@@ -17,18 +17,26 @@ final class PluginPreviewStore: ObservableObject {
     @Published private(set) var gpuCaptureRecommended = false
     @Published private(set) var screenCapturePermissionMissing = false
     @Published private(set) var lastCaptureDiagnostic: String?
+    private var screenCaptureDeclinedInSession = false
+    private var shareableContentTask: Task<SCShareableContent, Error>?
 
     private var enabled: Bool { UserDefaults.standard.object(forKey: "rack.showPreviews") as? Bool ?? true }
     private var enhanced: Bool { UserDefaults.standard.bool(forKey: "rack.allowScreenCapturePreviews") }
 
     func recheckScreenCapturePermission() {
-        screenCapturePermissionMissing = !CGPreflightScreenCaptureAccess()
+        screenCapturePermissionMissing = screenCaptureDeclinedInSession || !CGPreflightScreenCaptureAccess()
     }
 
     @MainActor
     func requestScreenCapturePermission() {
+        screenCaptureDeclinedInSession = false
         _ = CGRequestScreenCaptureAccess()
         screenCapturePermissionMissing = !CGPreflightScreenCaptureAccess()
+    }
+
+    func resetScreenCaptureDecline() {
+        screenCaptureDeclinedInSession = false
+        recheckScreenCapturePermission()
     }
 
     func openScreenRecordingSettings() {
@@ -138,6 +146,12 @@ final class PluginPreviewStore: ObservableObject {
             return
         }
 
+        guard CGPreflightScreenCaptureAccess(), !screenCaptureDeclinedInSession else {
+            if !screenCapturePermissionMissing { screenCapturePermissionMissing = true }
+            completion()
+            return
+        }
+
         let number = panel.windowNumber
         let panelFrame = panel.frame
         let region = panel.convertToScreen(host.convert(rect, to: nil))
@@ -161,7 +175,7 @@ final class PluginPreviewStore: ObservableObject {
 
             guard captureIsCurrent() else { return }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await fetchShareableContent()
                 guard captureIsCurrent() else { return }
                 guard let window = content.windows.first(where: { $0.windowID == number }) else {
                     lastCaptureDiagnostic = "Plugin window is unavailable for capture."
@@ -181,6 +195,7 @@ final class PluginPreviewStore: ObservableObject {
                 config.height = max(1, Int(size.height * scale))
                 let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                 guard captureIsCurrent() else { return }
+                screenCaptureDeclinedInSession = false
                 screenCapturePermissionMissing = false
                 lastCaptureDiagnostic = nil
                 guard let frame = await thumbnail(shot, crop: crop), captureIsCurrent() else { return }
@@ -190,10 +205,23 @@ final class PluginPreviewStore: ObservableObject {
                 let failure = error as NSError
                 let isPermissionError = !CGPreflightScreenCaptureAccess()
                     || (failure.domain == SCStreamErrorDomain && failure.code == SCStreamError.userDeclined.rawValue)
+                if isPermissionError { screenCaptureDeclinedInSession = true }
                 screenCapturePermissionMissing = isPermissionError
                 lastCaptureDiagnostic = "\(failure.localizedDescription) (\(failure.domain) \(failure.code))"
             }
         }
+    }
+
+    private func fetchShareableContent() async throws -> SCShareableContent {
+        if let existing = shareableContentTask {
+            return try await existing.value
+        }
+        let task = Task {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        shareableContentTask = task
+        defer { shareableContentTask = nil }
+        return try await task.value
     }
 
     private func snapshot(_ view: NSView, _ rect: CGRect, remainingDepth: Int = 5) -> CGImage? {

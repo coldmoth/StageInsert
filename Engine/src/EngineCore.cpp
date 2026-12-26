@@ -175,6 +175,15 @@ bool EngineCore::resolveDeviceNames(const char* input, const char* output, juce:
 bool EngineCore::deviceCapabilities(const char* input, const char* output, SIAudioDeviceCapabilities& caps)
 {
     caps = {};
+    if (input && input[0] == '\0' && output && output[0] == '\0')
+    {
+        for (const auto rate : {44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0})
+            caps.sample_rates[caps.sample_rate_count++] = rate;
+        for (const auto size : {32, 64, 128, 256, 512, 1024})
+            caps.buffer_sizes[caps.buffer_size_count++] = size;
+        return true;
+    }
+
     juce::String in, out;
     if (!resolveDeviceNames(input, output, in, out))
         return false;
@@ -219,6 +228,16 @@ bool EngineCore::selectDevice(const char* input, const char* output, double rate
     std::lock_guard lock(controlMutex);
     if (!std::isfinite(rate) || rate < 0.0 || size < 0 || size > maxBlockSize)
         return false;
+
+    if (input && input[0] == '\0' && output && output[0] == '\0')
+    {
+        closeDevice();
+        playing.store(false, std::memory_order_relaxed);
+        sampleRate = rate > 0.0 ? rate : (sampleRate > 0.0 ? sampleRate : 48000.0);
+        blockSize = size > 0 ? size : (blockSize > 0 ? blockSize : 128);
+        if (deviceMonitor) deviceMonitor->clearDesired();
+        return true;
+    }
 
     juce::String in, out;
     if (!resolveDeviceNames(input, output, in, out))
@@ -301,6 +320,8 @@ void EngineCore::audioStatus(SIAudioStatus& status) const
     status = {};
     status.workgroup_stall_count = workgroupPool.stallCount();
     status.is_running = playing.load(std::memory_order_relaxed);
+    status.sample_rate = sampleRate;
+    status.buffer_size = blockSize;
     status.dropout_count = dropouts.load(std::memory_order_relaxed);
     status.cpu_load = cpuLoad.load(std::memory_order_relaxed);
     status.peak_cpu_load = peakCpuLoad.load(std::memory_order_relaxed);
@@ -335,8 +356,6 @@ void EngineCore::audioStatus(SIAudioStatus& status) const
     {
         copyString(status.input_device, inputName);
         copyString(status.output_device, outputName);
-        status.sample_rate = sampleRate;
-        status.buffer_size = blockSize;
         status.input_channels = device->getActiveInputChannels().countNumberOfSetBits();
         status.output_channels = device->getActiveOutputChannels().countNumberOfSetBits();
     }
@@ -365,13 +384,14 @@ bool EngineCore::handleDeviceChange(bool reconnect)
 {
     std::lock_guard lock(controlMutex);
     if (!deviceMonitor) return false;
+    const auto desired = deviceMonitor->desiredSnapshot();
+    if (!desired.hasDesired) return false;
     if (!reconnect)
     {
         closeDevice();
         playing.store(false, std::memory_order_relaxed);
         return false;
     }
-    const auto desired = deviceMonitor->desiredSnapshot();
     return openDevice(desired.inputName, desired.outputName, desired.sampleRate, desired.blockSize)
         || openDevice(desired.inputName, desired.outputName, 0.0, 0);
 }

@@ -23,8 +23,12 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
     private var availability: AnyCancellable?
     private var postponedRelaunch: (() -> Void)?
 
+    private var showMode: Bool {
+        engine?.showMode == true
+    }
+
     private var live: Bool {
-        engine?.showMode == true || engine?.audio.is_running == true
+        showMode || engine?.audio.is_running == true
     }
 
     func start() {
@@ -56,7 +60,7 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
     }
 
     func resumeRelaunch() {
-        guard !live, let install = postponedRelaunch else { return }
+        guard !showMode, let install = postponedRelaunch else { return }
         postponedRelaunch = nil
         hasPostponedRelaunch = false
         status = nil
@@ -82,10 +86,10 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
 
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        guard live else { return false }
+        guard showMode else { return false }
         postponedRelaunch = installHandler
         hasPostponedRelaunch = true
-        status = "Update ready. Quit StageInsert to install it, or stop audio and unlock Show Mode to restart from Settings."
+        status = "Update ready. Unlock Show Mode to restart and install it."
         return true
     }
 

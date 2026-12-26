@@ -111,6 +111,7 @@ int32_t si_engine_scan_single_plugin(SIEngine* engine, const char* format_name, 
 bool si_engine_blacklist_plugin(SIEngine* engine, const char* format_name, const char* candidate_id);
 int32_t si_engine_get_blacklist_count(SIEngine* engine);
 bool si_engine_clear_plugin_blacklist(SIEngine* engine);
+bool si_engine_clear_plugin_cache(SIEngine* engine);
 int32_t si_engine_get_plugin_count(SIEngine* engine);
 bool si_engine_get_plugin_info(SIEngine* engine, int32_t index, SIPluginInfo* out_info);
 /* Channel and slot indices are zero-based. Stereo uses the indicated channel and its successor.

@@ -38,6 +38,15 @@ void CoreAudioMonitor::setDesired(const juce::String& input, const juce::String&
     retries = cooldownTicks = 0;
 }
 
+void CoreAudioMonitor::clearDesired()
+{
+    std::lock_guard lock(desiredMutex);
+    desired = {};
+    clearError();
+    previouslyAvailable = false;
+    retries = cooldownTicks = 0;
+}
+
 DesiredAudioSnapshot CoreAudioMonitor::desiredSnapshot() const
 {
     std::lock_guard lock(desiredMutex);
@@ -76,6 +85,7 @@ void CoreAudioMonitor::timerCallback()
     bool notifyLost = false, retry = false;
     {
         std::lock_guard lock(desiredMutex);
+        if (!desired.hasDesired) return;
         if (listChanged || (present && !previouslyAvailable)) retries = cooldownTicks = 0;
         previouslyAvailable = present;
         if (lost) {

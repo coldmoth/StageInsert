@@ -178,18 +178,22 @@ struct PluginSlotView: View {
             )
             .frame(height: 24)
             .overlay(alignment: .bottom) {
-                HStack(spacing: 4) {
-                    Text(slot.name)
-                        .font(.system(size: list ? 9.5 : 10, weight: .semibold))
-                        .foregroundStyle(slot.deactivated ? Desk.muted : Desk.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
-                    if slot.deactivated || slot.latency > 0 {
-                        Text(slot.deactivated ? "OFF" : String(format: "%.1fms", slot.latency))
-                            .font(.system(size: 8.5, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
-                            .fixedSize()
+                let title = Text(slot.name)
+                    .font(.system(size: list ? 9.5 : 10, weight: .semibold))
+                    .foregroundStyle(slot.deactivated ? Desk.muted : Desk.text)
+                    .lineLimit(1)
+                Group {
+                    if list {
+                        VStack(alignment: .leading, spacing: 0) {
+                            title
+                            latencyReadout(slot, size: 8.5)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        HStack(spacing: 4) {
+                            title.frame(maxWidth: .infinity, alignment: .leading)
+                            latencyReadout(slot, size: 8.5).fixedSize()
+                        }
                     }
                 }
                 .padding(.horizontal, 5)
@@ -200,18 +204,30 @@ struct PluginSlotView: View {
         .clipped()
     }
 
+    private func latencyReadout(_ slot: Slot, size: CGFloat, fallback: String = "") -> some View {
+        let visible = slot.deactivated || slot.latency > 0
+        let title = slot.deactivated ? "OFF" : String(format: "%.1fms", slot.latency)
+        return Text("99.9ms").hidden()
+            .overlay(alignment: .trailing) {
+                Text(visible ? title : fallback)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .foregroundStyle(!visible || slot.deactivated || slot.bypassed
+                                     ? Desk.muted : slot.latency >= 5 ? Desk.amber : Desk.secondary)
+            }
+            .font(.system(size: size, design: .monospaced).monospacedDigit())
+            .accessibilityHidden(!visible && fallback.isEmpty)
+    }
+
     @ViewBuilder private func content(_ slot: Slot, _ frame: CGImage?, _ width: CGFloat) -> some View {
         if let frame {
             previewBackdrop(frame, slot: slot)
         } else {
             let title = Text(slot.name).foregroundStyle(slot.deactivated ? Desk.muted : Desk.text).lineLimit(1).truncationMode(.tail)
-            let latency = Text(slot.deactivated ? "OFF" : String(format: "%.1fms", slot.latency))
-                .font(.system(size: 9, design: .monospaced).monospacedDigit())
-                .foregroundStyle(slot.deactivated || slot.bypassed ? Desk.muted : (slot.latency >= 5 ? Desk.amber : Desk.secondary))
             if stripWidth != nil {
                 HStack(spacing: 4) {
                     title.frame(maxWidth: .infinity, alignment: .leading)
-                    if slot.deactivated || slot.latency > 0 { latency.fixedSize() }
+                    latencyReadout(slot, size: 9).fixedSize()
                 }
                 .lineLimit(1)
                 .padding(.leading, 22)
@@ -219,11 +235,7 @@ struct PluginSlotView: View {
             } else {
                 VStack(spacing: 2) {
                     title.font(.system(size: 10, weight: .semibold))
-                    if slot.deactivated || slot.latency > 0 {
-                        latency
-                    } else if width >= 64 {
-                        Text(slot.format).font(.system(size: 9)).foregroundStyle(Desk.muted)
-                    }
+                    latencyReadout(slot, size: 9, fallback: width >= 64 ? slot.format : "")
                 }
                 .padding(.horizontal, 4)
                 .padding(.top, 16)

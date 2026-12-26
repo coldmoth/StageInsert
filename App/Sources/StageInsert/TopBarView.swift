@@ -16,7 +16,8 @@ struct TopBarView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            toolbar(compact: proxy.size.width < 1040, narrow: proxy.size.width < 940)
+            toolbar(compact: proxy.size.width < 1040, narrow: proxy.size.width < 940,
+                    roomy: proxy.size.width >= 1240)
         }
         .frame(height: 48)
         .onChange(of: engine.showMode) { _, locked in
@@ -24,12 +25,12 @@ struct TopBarView: View {
         }
     }
 
-    private func toolbar(compact: Bool, narrow: Bool) -> some View {
+    private func toolbar(compact: Bool, narrow: Bool, roomy: Bool) -> some View {
         let dropouts = engine.audio.dropout_count
-        let dropoutTitle = compact && dropouts > 99_999 ? "XRUN 99999+" : "XRUN \(dropouts)"
+        let dropoutTitle = dropouts > 99_999 ? "XRUN 99999+" : "XRUN \(dropouts)"
         let clamps = engine.audio.safety_clamp_count
-        return HStack(spacing: compact ? 5 : 8) {
-            Button(narrow ? "Device" : "Audio Device") {
+        return HStack(spacing: roomy ? 8 : compact ? 4 : 5) {
+            Button(roomy ? "Audio Device" : "Device") {
                 engine.refreshDevices()
                 showDevice.toggle()
             }
@@ -40,32 +41,58 @@ struct TopBarView: View {
             .popover(isPresented: $showDevice, arrowEdge: .bottom) {
                 AudioDeviceView(engine: engine).disabled(engine.showMode)
             }
-            deviceStatus(narrow: narrow)
-            if engine.audio.is_running && !narrow {
-                Text(String(format: "RTL %.1fms", engine.totalRTLMs))
-                    .monospacedDigit()
-                    .foregroundStyle(engine.totalRTLMs >= 10 || engine.maxPluginLatencyMs >= 5
-                                     ? Desk.amber : Desk.secondary)
-                    .fixedSize()
-                    .help(latencyHelp)
+            deviceStatus(narrow: narrow, roomy: roomy)
+                .lineLimit(1)
+                .frame(width: roomy ? 138 : 78, alignment: .leading)
+            if !narrow {
+                Text("RTL 99.9ms").hidden()
+                .overlay(alignment: .leading) {
+                    Text(String(format: "RTL %.1fms", engine.totalRTLMs))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .monospacedDigit()
+                .foregroundStyle(engine.totalRTLMs >= 10 || engine.maxPluginLatencyMs >= 5
+                                 ? Desk.amber : Desk.secondary)
+                .fixedSize()
+                .help(latencyHelp)
+                .opacity(engine.audio.is_running ? 1 : 0)
+                .accessibilityHidden(!engine.audio.is_running)
             }
             cpuReadout(narrow: narrow)
-            Button(dropoutTitle) { engine.resetDropouts() }
-                .buttonStyle(DeskButton(signal: dropouts > 0 ? Desk.red : nil))
-                .fixedSize()
-                .accessibilityLabel("Audio dropouts (XRUN): \(dropouts)")
-                .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
+            Button(action: engine.resetDropouts) {
+                ZStack(alignment: .leading) {
+                    Text("XRUN 99").hidden()
+                    Text(dropoutTitle)
+                }
+                .monospacedDigit()
+            }
+            .buttonStyle(DeskButton(signal: dropouts > 0 ? Desk.red : nil))
+            .fixedSize()
+            .accessibilityLabel("Audio dropouts (XRUN): \(dropouts)")
+            .help("Audio dropouts (XRUN): \(dropouts) — click to reset")
             if clamps > 0 {
-                Button("SAFE " + (compact && clamps > 999 ? "999+" : String(clamps))) {
+                Button {
                     if NSEvent.modifierFlags.contains(.option) {
                         engine.resetSafetyClamps()
                     } else {
                         prefs.showMasterMetersSidebar = true
                     }
+                } label: {
+                    if roomy {
+                        ZStack(alignment: .leading) {
+                            Text("SAFE 999+").hidden()
+                            Text("SAFE " + (clamps > 999 ? "999+" : String(clamps)))
+                        }
+                        .monospacedDigit()
+                    } else {
+                        Image(systemName: "exclamationmark.shield")
+                            .frame(width: 10)
+                    }
                 }
                 .buttonStyle(DeskButton(signal: Desk.amber))
-                .monospacedDigit()
                 .fixedSize()
+                .accessibilityLabel("Output safety clamps: \(clamps)")
                 .help("Output safety clamp / NaN guard triggered \(clamps) block(s) — click to view outputs, Option-click to reset")
             }
             Spacer(minLength: 4)
@@ -75,13 +102,16 @@ struct TopBarView: View {
                 .accessibilityLabel("I/O Matrix")
                 .help("Open I/O Routing Matrix (⌘M)")
             pluginTools(compact: compact)
-                .frame(width: engine.scanning ? (compact ? 112 : 176) : nil,
-                       alignment: .leading)
+                .frame(width: 104, alignment: .leading)
             linkControl
             PFLTopBarControl(engine: engine)
             SnapshotsTopBarControl(engine: engine, compact: compact)
             Button { engine.toggleShowMode() } label: {
-                Label("SHOW", systemImage: engine.showMode ? "lock.fill" : "lock.open")
+                HStack(spacing: 4) {
+                    Image(systemName: engine.showMode ? "lock.fill" : "lock.open")
+                        .frame(width: 12)
+                    Text("SHOW")
+                }
             }
             .buttonStyle(DeskButton(signal: engine.showMode ? Desk.amber : nil))
             .fixedSize()
@@ -101,29 +131,40 @@ struct TopBarView: View {
     }
 
     @ViewBuilder
-    private func deviceStatus(narrow: Bool) -> some View {
+    private func deviceStatus(narrow: Bool, roomy: Bool) -> some View {
         if engine.audio.device_disconnected {
             let name = engine.disconnectedDeviceLabel
-            Text("Waiting for \(name)…")
+            if roomy {
+                Text("Waiting for \(name)…")
+                    .foregroundStyle(Desk.amber)
+                    .help("Audio device disconnected — waiting for \(name) to reconnect. Built-in speakers will not be used.")
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Waiting for")
+                    Text(name)
+                }
                 .foregroundStyle(Desk.amber)
-                .lineLimit(1)
-                .frame(maxWidth: narrow ? 115 : 170, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
                 .help("Audio device disconnected — waiting for \(name) to reconnect. Built-in speakers will not be used.")
+            }
         } else if engine.audio.is_running {
-            let status = Text("\(Desk.rate(engine.audio.sample_rate)) · \(Desk.samples(engine.audio.buffer_size))")
+            let rate = Desk.rate(engine.audio.sample_rate)
+            let buffer = Desk.samples(engine.audio.buffer_size)
+            if roomy {
+                Text("\(rate) · \(buffer)")
+                    .foregroundStyle(Desk.text)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(rate)
+                    Text(buffer)
+                }
                 .monospacedDigit()
                 .foregroundStyle(Desk.text)
-                .fixedSize()
-            if narrow {
-                status.help(latencyHelp)
-            } else {
-                status
+                .help(narrow ? latencyHelp : "Sample rate: \(rate) · Buffer: \(buffer)")
             }
         } else {
             Text("Audio stopped")
                 .foregroundStyle(Desk.red)
-                .fixedSize()
+                .minimumScaleFactor(0.9)
         }
     }
 
@@ -139,18 +180,23 @@ struct TopBarView: View {
     }
 
     private func cpuReadout(narrow: Bool) -> some View {
-        let current = engine.audio.cpu_load * 100
-        let peak = engine.audio.peak_cpu_load * 100
-        let color = engine.audio.peak_cpu_load >= 0.90 ? Desk.red
-            : engine.audio.peak_cpu_load >= 0.70 ? Desk.amber : Desk.text
+        let current = engine.displayedCPULoad * 100
+        let peak = engine.displayedPeakCPULoad * 100
+        let color = engine.displayedPeakCPULoad >= 0.90 ? Desk.red
+            : engine.displayedPeakCPULoad >= 0.70 ? Desk.amber : Desk.text
         let title = narrow ? String(format: "CPU %.0f%%", current)
             : String(format: "CPU %.0f%% · %.0f%%", current, peak)
         return Button(action: engine.resetPeakCPU) {
-            Text(title)
-                .monospacedDigit()
-                .foregroundStyle(color)
-                .frame(minHeight: 24)
-                .contentShape(Rectangle())
+            Text(narrow ? "CPU 100%" : "CPU 100% · 100%").hidden()
+            .overlay(alignment: .leading) {
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .monospacedDigit()
+            .foregroundStyle(color)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -166,12 +212,19 @@ struct TopBarView: View {
             linkTab = active.first?.index ?? 0
             showLinkSettings = true
         } label: {
-            if active.isEmpty {
-                Label("Link", systemImage: "link")
-            } else {
+            ZStack {
+                Label("Link", systemImage: "link").hidden()
                 HStack(spacing: 4) {
-                    ForEach(active) { group in
-                        Text(group.label).foregroundStyle(group.color)
+                    ForEach(engine.linkGroups) { group in Text(group.label) }
+                }
+                .hidden()
+                if active.isEmpty {
+                    Label("Link", systemImage: "link")
+                } else {
+                    HStack(spacing: 4) {
+                        ForEach(active) { group in
+                            Text(group.label).foregroundStyle(group.color)
+                        }
                     }
                 }
             }
@@ -199,9 +252,10 @@ struct TopBarView: View {
                     PluginToolLabel(signal: Desk.blue, hovered: scanningHovered) {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini).accessibilityLabel("Scanning plugins")
-                            Text(compact ? progress : "Scanning \(progress)")
+                            Text(progress)
                                 .font(Desk.number.monospacedDigit())
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
                     }
                 }
@@ -212,9 +266,13 @@ struct TopBarView: View {
                 .onDisappear { scanningHovered = false }
                 .help("Open Plugins & Scanner window")
 
-                Button("Stop") { engine.stopScan() }
+                Button { engine.stopScan() } label: {
+                    Image(systemName: "stop.fill")
+                        .frame(width: 10)
+                }
                     .buttonStyle(DeskButton(signal: Desk.red))
                     .fixedSize()
+                    .accessibilityLabel("Stop plugin scan")
                     .help("Stop plugin scan now — scanned plugins are kept")
             }
         } else {
