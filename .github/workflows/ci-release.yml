@@ -37,22 +37,49 @@ jobs:
         run: |
           command -v cmake >/dev/null || brew install cmake
           command -v ninja >/dev/null || brew install ninja
+          command -v ccache >/dev/null || brew install ccache
           python3 -m venv "$RUNNER_TEMP/dmgbuild-venv"
           "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --quiet dmgbuild
           echo "$RUNNER_TEMP/dmgbuild-venv/bin" >> "$GITHUB_PATH"
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-15-${{ hashFiles('Engine/CMakeLists.txt', 'Engine/src/**', 'Bridge/include/**') }}
+          restore-keys: |
+            ccache-macos-15-
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: App/.build
+          key: swiftpm-macos-15-${{ hashFiles('App/Package.swift', 'App/Package.resolved') }}
+          restore-keys: |
+            swiftpm-macos-15-
+
       - name: Build and test Engine
+        env:
+          CCACHE_MAXSIZE: 1G
         run: |
-          cmake -S Engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
-          cmake --build build/engine --parallel 2
-          ctest --test-dir build/engine --output-on-failure
+          export CCACHE_DIR="$HOME/Library/Caches/ccache"
+          cmake -S Engine -B build/engine-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/engine-release --parallel
+          ctest --test-dir build/engine-release --output-on-failure
+          ccache -s || true
 
       - name: Package StageInsert
         id: package
         env:
+          CCACHE_MAXSIZE: 1G
           STAGEINSERT_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
           STAGEINSERT_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_EDDSA_PUBLIC_KEY }}
         run: |
+          export CCACHE_DIR="$HOME/Library/Caches/ccache"
           args=(--zip)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             args+=(--version "${GITHUB_REF_NAME#v}")

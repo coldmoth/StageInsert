@@ -10,6 +10,7 @@ enum AppPreferenceKeys {
     static let scanIncludeAU = "StageInsert.scanIncludeAU"
     static let scanIncludeVST3 = "StageInsert.scanIncludeVST3"
     static let scanTimeoutProfile = "StageInsert.scanTimeoutProfile"
+    static let favoritePluginIDs = "StageInsert.favoritePluginIDs"
     static let singlePluginWindowMode = "StageInsert.singlePluginWindowMode"
     static let confirmOnDelete = "StageInsert.confirmOnDelete"
     static let autosaveIntervalSeconds = "StageInsert.autosaveIntervalSeconds"

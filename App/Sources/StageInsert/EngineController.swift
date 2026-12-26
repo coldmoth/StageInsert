@@ -61,7 +61,7 @@ struct MasterMeterState {
     }
 }
 
-struct Plugin: Identifiable {
+struct Plugin: Identifiable, Equatable {
     let id: String
     let name: String
     let manufacturer: String
@@ -178,6 +178,7 @@ final class EngineController: ObservableObject {
     private var scanKillTask: Task<Void, Never>?
     private var lastLiveScanReload: TimeInterval = 0
     let previews = PluginPreviewStore()
+    let pluginCatalog = PluginCatalogState()
     let sessionUUID = UUID()
     private(set) var graphRevision: UInt64 = 0
     var nextColorIndex = 0
@@ -194,7 +195,11 @@ final class EngineController: ObservableObject {
         }
     }
     @Published private(set) var devices: [AudioDevice] = []
-    @Published private(set) var plugins: [Plugin] = []
+    @Published private(set) var plugins: [Plugin] = [] {
+        didSet {
+            if pluginCatalog.plugins != plugins { pluginCatalog.plugins = plugins }
+        }
+    }
     @Published private(set) var audio = SIAudioStatus() {
         didSet {
             if oldValue.is_running != audio.is_running {
@@ -211,16 +216,45 @@ final class EngineController: ObservableObject {
     @Published var activeSnapshotID: UUID?
     @Published var snapshotRecallScope = SnapshotRecallScope()
     @Published var snapshotRecallWarning: String?
-    @Published private(set) var scanning = false
-    @Published private(set) var scanCompleted = 0
-    @Published private(set) var scanTotal = 0
-    @Published private(set) var scanCurrentItem = ""
-    @Published private(set) var scanStatus = ""
-    @Published private(set) var blacklistedCount: Int32 = 0
+    @Published private(set) var scanning = false {
+        didSet {
+            if pluginCatalog.scanning != scanning { pluginCatalog.scanning = scanning }
+        }
+    }
+    @Published private(set) var scanCompleted = 0 {
+        didSet {
+            if pluginCatalog.scanCompleted != scanCompleted { pluginCatalog.scanCompleted = scanCompleted }
+        }
+    }
+    @Published private(set) var scanTotal = 0 {
+        didSet {
+            if pluginCatalog.scanTotal != scanTotal { pluginCatalog.scanTotal = scanTotal }
+        }
+    }
+    @Published private(set) var scanCurrentItem = "" {
+        didSet {
+            if pluginCatalog.scanCurrentItem != scanCurrentItem { pluginCatalog.scanCurrentItem = scanCurrentItem }
+        }
+    }
+    @Published private(set) var scanStatus = "" {
+        didSet {
+            if pluginCatalog.scanStatus != scanStatus { pluginCatalog.scanStatus = scanStatus }
+        }
+    }
+    @Published private(set) var blacklistedCount: Int32 = 0 {
+        didSet {
+            if pluginCatalog.blacklistedCount != blacklistedCount { pluginCatalog.blacklistedCount = blacklistedCount }
+        }
+    }
     @Published private(set) var openEditors: Set<SlotAddress> = []
     @Published private(set) var loadingSlots: [SlotAddress: String] = [:]
     @Published var activeSlotLoads: [SlotAddress: ActiveSlotLoad] = [:]
-    @Published var loadDiagnostics: [PluginLoadDiagnostic] = []
+    @Published var loadDiagnostics: [PluginLoadDiagnostic] = [] {
+        didSet {
+            let count = loadDiagnostics.count
+            if pluginCatalog.loadDiagnosticsCount != count { pluginCatalog.loadDiagnosticsCount = count }
+        }
+    }
     private var activeLoadTokens: [SlotAddress: UUID] = [:]
     private var pendingLoadContexts: [UUID: UnsafeMutableRawPointer] = [:]
     @Published var sessionURL: URL?

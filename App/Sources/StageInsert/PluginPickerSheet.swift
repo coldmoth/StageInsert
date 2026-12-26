@@ -1,15 +1,25 @@
 import SwiftUI
 
 struct PluginPickerSheet: View {
-    @ObservedObject var engine: EngineController
+    let engine: EngineController
     let address: SlotAddress?
-    var onDismiss: (() -> Void)? = nil
+    let onDismiss: (() -> Void)?
+    @ObservedObject private var catalog: PluginCatalogState
     @Environment(\.dismiss) private var dismiss
     @FocusState private var searchFocused: Bool
     @State private var search = ""
     @State private var format = "All"
     @State private var selection: Plugin.ID?
     @State private var selectedTab: Tab = .plugins
+    @State private var displayedPlugins: [Plugin] = []
+    @State private var alertError: String?
+
+    init(engine: EngineController, address: SlotAddress?, onDismiss: (() -> Void)? = nil) {
+        self.engine = engine
+        self.address = address
+        self.onDismiss = onDismiss
+        _catalog = ObservedObject(wrappedValue: engine.pluginCatalog)
+    }
 
     private enum Tab {
         case plugins
@@ -18,31 +28,12 @@ struct PluginPickerSheet: View {
 
     private var showsLoadLog: Bool { address == nil && selectedTab == .loadLog }
 
-    private var formatFiltered: [Plugin] {
-        format == "All" ? engine.plugins : engine.plugins.filter { $0.format == format }
-    }
-
-    private var matches: [Plugin] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return formatFiltered }
-        let scored: [(plugin: Plugin, score: Int)] = formatFiltered.compactMap { plugin in
-            guard let score = PluginFuzzyMatcher.score(query: query, name: plugin.name,
-                                                       manufacturer: plugin.manufacturer, format: plugin.format)
-            else { return nil }
-            return (plugin, score)
-        }
-        return scored.sorted { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.plugin.name.localizedStandardCompare(rhs.plugin.name) == .orderedAscending
-        }.map(\.plugin)
-    }
-
     private var countSummary: String {
-        let total = engine.plugins.count
-        let shown = matches.count
+        let total = catalog.plugins.count
+        let shown = displayedPlugins.count
         var parts = shown == total ? "\(total) plugins" : "\(shown) of \(total) plugins"
-        if engine.blacklistedCount > 0 {
-            parts += " · \(engine.blacklistedCount) skipped"
+        if catalog.blacklistedCount > 0 {
+            parts += " · \(catalog.blacklistedCount) skipped"
         }
         return parts
     }
@@ -61,7 +52,7 @@ struct PluginPickerSheet: View {
                 if address == nil {
                     Picker("View", selection: $selectedTab) {
                         Text("Plugins").tag(Tab.plugins)
-                        Text(engine.loadDiagnostics.isEmpty ? "Load Log" : "Load Log (\(engine.loadDiagnostics.count))")
+                        Text(catalog.loadDiagnosticsCount == 0 ? "Load Log" : "Load Log (\(catalog.loadDiagnosticsCount))")
                             .monospacedDigit()
                             .tag(Tab.loadLog)
                     }
@@ -74,7 +65,7 @@ struct PluginPickerSheet: View {
                     .buttonStyle(DeskButton())
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .keyboardShortcut(.cancelAction)
-                    .help(engine.scanning ? "Close window — scanning continues in the background" : "Close window")
+                    .help(catalog.scanning ? "Close window — scanning continues in the background" : "Close window")
             }
             if showsLoadLog {
                 PluginLoadDiagnosticsView(engine: engine)
@@ -90,12 +81,21 @@ struct PluginPickerSheet: View {
         .defaultFocus($searchFocused, true)
         .onAppear {
             if address == nil { engine.refreshLoadDiagnostics() }
-            selectFirstMatchIfNeeded()
+            rebuildDisplayedPlugins()
         }
-        .onChange(of: search) { selectFirstMatchIfNeeded() }
-        .onChange(of: format) { selectFirstMatchIfNeeded() }
-        .onChange(of: engine.plugins.count) { selectFirstMatchIfNeeded() }
-        .engineAlert(engine)
+        .onChange(of: search) { rebuildDisplayedPlugins() }
+        .onChange(of: format) { rebuildDisplayedPlugins() }
+        .onChange(of: catalog.plugins) { rebuildDisplayedPlugins() }
+        .onChange(of: catalog.favoriteIDs) { rebuildDisplayedPlugins() }
+        .onReceive(engine.$error.removeDuplicates()) { alertError = $0 }
+        .alert("StageInsert", isPresented: Binding(
+            get: { alertError != nil },
+            set: { if !$0 { engine.error = nil } }
+        )) {
+            Button("OK") { engine.error = nil }
+        } message: {
+            Text(alertError ?? "")
+        }
     }
 
     @ViewBuilder
@@ -125,41 +125,73 @@ struct PluginPickerSheet: View {
             .labelsHidden().pickerStyle(.segmented).fixedSize()
             .clipShape(RoundedRectangle(cornerRadius: 4))
         }
-        Table(matches, selection: $selection) {
+        Table(displayedPlugins, selection: $selection) {
+            TableColumn("") { (plugin: Plugin) in
+                let favorite = catalog.isFavorite(plugin.id)
+                let actionTitle = favoriteActionTitle(isFavorite: favorite)
+                Button {
+                    catalog.toggleFavorite(plugin.id)
+                } label: {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                        .font(.system(size: 11))
+                        .foregroundStyle(favorite ? Desk.amber : Desk.muted)
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(actionTitle)
+                .accessibilityLabel(actionTitle)
+            }
+            .width(24)
             TableColumn("Plugin") { (plugin: Plugin) in
-                cell(plugin.name, plugin: plugin)
+                Text(plugin.name)
             }
             TableColumn("Manufacturer") { (plugin: Plugin) in
-                cell(plugin.manufacturer, plugin: plugin)
+                Text(plugin.manufacturer)
             }
             TableColumn("Format") { (plugin: Plugin) in
-                cell(plugin.format, plugin: plugin)
+                Text(plugin.format)
             }
             .width(62)
+        }
+        .contextMenu(forSelectionType: Plugin.ID.self) { ids in
+            if let id = ids.first, let plugin = displayedPlugins.first(where: { $0.id == id }) {
+                if address != nil {
+                    Button("Add Plugin") { add(plugin) }
+                }
+                Button(favoriteActionTitle(isFavorite: catalog.isFavorite(id))) {
+                    catalog.toggleFavorite(id)
+                }
+            }
+        } primaryAction: { ids in
+            if address != nil, let id = ids.first,
+               let plugin = displayedPlugins.first(where: { $0.id == id }) {
+                add(plugin)
+            }
         }
         .scrollContentBackground(.hidden)
         .background(Desk.canvas)
         .clipShape(RoundedRectangle(cornerRadius: 5))
         .overlay {
-            if matches.isEmpty {
-                Text(engine.scanning ? "Scanning plugins…" : "No matching plugins")
+            if displayedPlugins.isEmpty {
+                Text(catalog.scanning ? "Scanning plugins…" : "No matching plugins")
                     .foregroundStyle(Desk.secondary)
                     .allowsHitTesting(false)
             }
         }
-        if engine.scanning {
+        if catalog.scanning {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    ProgressView(value: Double(engine.scanCompleted), total: Double(max(1, engine.scanTotal)))
+                    ProgressView(value: Double(catalog.scanCompleted), total: Double(max(1, catalog.scanTotal)))
                         .progressViewStyle(.linear)
                         .tint(Desk.blue)
-                    Text("\(engine.scanCompleted)/\(engine.scanTotal)")
+                    Text("\(catalog.scanCompleted)/\(catalog.scanTotal)")
                         .font(Desk.number.monospacedDigit())
                         .foregroundStyle(Desk.text)
                         .fixedSize()
                 }
-                if !engine.scanCurrentItem.isEmpty {
-                    Text(engine.scanCurrentItem)
+                if !catalog.scanCurrentItem.isEmpty {
+                    Text(catalog.scanCurrentItem)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Desk.secondary)
                         .lineLimit(1)
@@ -168,7 +200,7 @@ struct PluginPickerSheet: View {
             }
         }
         HStack(spacing: 6) {
-            if engine.scanning {
+            if catalog.scanning {
                 Button("Stop Scan") { engine.stopScan() }
                     .buttonStyle(DeskButton(signal: Desk.red))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
@@ -182,8 +214,8 @@ struct PluginPickerSheet: View {
                     .buttonStyle(DeskButton())
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .help("Clear blacklist and rescan all AU and VST3 plugins from scratch")
-                if !engine.scanStatus.isEmpty {
-                    Text(engine.scanStatus)
+                if !catalog.scanStatus.isEmpty {
+                    Text(catalog.scanStatus)
                         .font(Desk.number.monospacedDigit())
                         .foregroundStyle(Desk.secondary)
                         .lineLimit(1)
@@ -196,29 +228,30 @@ struct PluginPickerSheet: View {
                     .buttonStyle(DeskButton(signal: Desk.blue))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!matches.contains { $0.id == selection })
+                    .disabled(selection == nil)
             }
         }
     }
 
-    private func cell(_ text: String, plugin: Plugin) -> some View {
-        Text(text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                if address != nil { add(plugin) }
-            }
+    private func favoriteActionTitle(isFavorite: Bool) -> String {
+        isFavorite ? "Remove from Favorites" : "Add to Favorites"
+    }
+
+    private func rebuildDisplayedPlugins() {
+        displayedPlugins = PluginCatalogState.filteredAndSorted(
+            plugins: catalog.plugins, query: search, format: format, favoriteIDs: catalog.favoriteIDs
+        )
+        selectFirstMatchIfNeeded()
     }
 
     private func selectFirstMatchIfNeeded() {
-        let results = matches
-        if !results.contains(where: { $0.id == selection }) {
-            selection = results.first?.id
+        if !displayedPlugins.contains(where: { $0.id == selection }) {
+            selection = displayedPlugins.first?.id
         }
     }
 
     private func addSelection() {
-        if let plugin = matches.first(where: { $0.id == selection }) { add(plugin) }
+        if let plugin = displayedPlugins.first(where: { $0.id == selection }) { add(plugin) }
     }
 
     private func add(_ plugin: Plugin) {
