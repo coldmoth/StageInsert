@@ -126,7 +126,10 @@ public partial class PluginEditorHostWindow : Window
             Height = chromeHeight + height;
             NativeHost.Width = NativeHost.Height = double.NaN;
         }
-        finally { applyingBounds = false; }
+        finally
+        {
+            Dispatcher.InvokeAsync(() => applyingBounds = false, DispatcherPriority.Loaded);
+        }
     }
 
     private void HostSizeChanged(object sender, SizeChangedEventArgs e)
@@ -145,7 +148,8 @@ public partial class PluginEditorHostWindow : Window
         var scale = EditorToWpfScale();
         var requested = ((int)Math.Round(NativeHost.ActualWidth / scale.X),
             (int)Math.Round(NativeHost.ActualHeight / scale.Y));
-        if (requested == editorSize || requested.Item1 <= 0 || requested.Item2 <= 0)
+        if ((Math.Abs(requested.Item1 - editorSize.Width) <= 1 && Math.Abs(requested.Item2 - editorSize.Height) <= 1)
+            || requested.Item1 <= 0 || requested.Item2 <= 0)
             return;
 
         applyingBounds = true;

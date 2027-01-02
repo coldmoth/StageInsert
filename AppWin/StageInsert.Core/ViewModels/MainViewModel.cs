@@ -241,7 +241,8 @@ public sealed class MainViewModel : ObservableObject
             });
             await scanner.ScanAsync(reporter, cancellationToken);
         }
-        catch (Exception error) when (error is IOException or System.ComponentModel.Win32Exception)
+        catch (Exception error) when (error is IOException or System.ComponentModel.Win32Exception
+            or InvalidOperationException or FormatException)
         {
             Warn(error.Message);
         }

@@ -8,8 +8,22 @@ namespace StageInsert.App;
 public partial class App : Application
 {
     private static readonly Lazy<nint> NativeEngine = new(() =>
-        NativeLibrary.TryLoad(System.IO.Path.Combine(AppContext.BaseDirectory, "StageInsertEngine.dll"),
-            out var handle) ? handle : 0);
+    {
+        var candidates = new[]
+        {
+            System.IO.Path.GetDirectoryName(Environment.ProcessPath),
+            AppContext.BaseDirectory
+        };
+        foreach (var dir in candidates)
+        {
+            if (string.IsNullOrEmpty(dir))
+                continue;
+            var dllPath = System.IO.Path.Combine(dir, "StageInsertEngine.dll");
+            if (NativeLibrary.TryLoad(dllPath, out var handle))
+                return handle;
+        }
+        return 0;
+    });
     private IEngineClient? engine;
 
     protected override void OnStartup(StartupEventArgs e)

@@ -8,9 +8,20 @@ public sealed record ScanProgress(int Completed, int Total, string? Candidate, b
 
 public sealed class PluginScannerService(IEngineClient engine, string? scannerPath = null)
 {
-    private readonly string scanner = Path.GetFullPath(scannerPath ??
-        Path.Combine(AppContext.BaseDirectory, "StageInsertScanner.exe"));
+    private readonly string scanner = Path.GetFullPath(scannerPath ?? ResolveDefaultScannerPath());
     private int scanning;
+
+    private static string ResolveDefaultScannerPath()
+    {
+        var exeDir = Path.GetDirectoryName(Environment.ProcessPath);
+        if (!string.IsNullOrEmpty(exeDir))
+        {
+            var besideExe = Path.Combine(exeDir, "StageInsertScanner.exe");
+            if (File.Exists(besideExe))
+                return besideExe;
+        }
+        return Path.Combine(AppContext.BaseDirectory, "StageInsertScanner.exe");
+    }
 
     /// <summary>Start from the owning UI thread so native calls resume there after awaits.</summary>
     public async Task<int> ScanAsync(IProgress<ScanProgress>? progress = null, CancellationToken cancellationToken = default)
