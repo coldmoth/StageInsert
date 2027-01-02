@@ -1,0 +1,24 @@
+<Window x:Class="StageInsert.App.Windows.PluginEditorHostWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:StageInsert.App.Windows"
+        Title="Plug-in Editor" SizeToContent="WidthAndHeight" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" FontFamily="Segoe UI" FontSize="12" UseLayoutRounding="True"
+        Background="{StaticResource Recessed}" Foreground="{StaticResource Text}">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Height="28" Background="{StaticResource Strip}" Padding="4,0"
+                BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+            <DockPanel>
+                <ToggleButton DockPanel.Dock="Right" Content="PIN" Padding="4,0" ToolTip="Always on top"
+                              IsChecked="{Binding Topmost, RelativeSource={RelativeSource AncestorType=Window}, Mode=TwoWay}" />
+                <TextBlock x:Name="Latency" DockPanel.Dock="Right" Style="{StaticResource Numeric}"
+                           Foreground="{StaticResource Secondary}" Margin="4,0" />
+                <ToggleButton DockPanel.Dock="Right" Content="BYP" Padding="4,0" Style="{StaticResource Bypass}"
+                              IsChecked="{Binding Bypassed}" ToolTip="Bypass plug-in" />
+                <TextBlock x:Name="EditorName" TextTrimming="CharacterEllipsis" Margin="2,0,4,0"
+                           VerticalAlignment="Center" ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}" />
+            </DockPanel>
+        </Border>
+        <local:PluginEditorHwndHost x:Name="NativeHost" Width="340" Height="160" SizeChanged="HostSizeChanged" />
+    </DockPanel>
+</Window>

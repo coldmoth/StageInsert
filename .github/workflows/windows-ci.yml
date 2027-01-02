@@ -36,11 +36,38 @@ jobs:
             throw "Scanner failed to load the Engine DLL or update the progress file"
           }
 
-      - name: Upload Engine and scanner
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Windows client and managed tests
+        run: dotnet build AppWin/StageInsert.sln -c Release
+
+      - name: Run managed tests with the native engine
+        env:
+          STAGEINSERT_ENGINE_DLL_DIR: ${{ github.workspace }}\build\engine\Release
+          STAGEINSERT_REQUIRE_NATIVE_TESTS: '1'
+        run: |
+          Copy-Item build/engine/Release/StageInsertEngine.dll AppWin/StageInsert.Tests/bin/Release/net8.0/
+          dotnet test AppWin/StageInsert.Tests/StageInsert.Tests.csproj -c Release --no-build
+
+      - name: Publish self-contained Windows x64 client
+        run: dotnet publish AppWin/StageInsert.App/StageInsert.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o dist/StageInsert-win-x64
+
+      - name: Package Windows x64 client
+        run: |
+          $package = 'dist/StageInsert-win-x64'
+          Copy-Item build/engine/Release/StageInsertEngine.dll, build/engine/Release/StageInsertScanner.exe $package
+          foreach ($file in @('StageInsert.exe', 'StageInsertEngine.dll', 'StageInsertScanner.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $package $file) -PathType Leaf)) {
+              throw "Missing $file in $package"
+            }
+          }
+          Compress-Archive -Path "$package/*" -DestinationPath dist/StageInsert-win-x64.zip -Force
+
+      - name: Upload Windows x64 client
         uses: actions/upload-artifact@v4
         with:
-          name: StageInsert-Windows-x64
-          path: |
-            build/engine/Release/StageInsertEngine.dll
-            build/engine/Release/StageInsertScanner.exe
+          name: StageInsert-win-x64
+          path: dist/StageInsert-win-x64.zip
           if-no-files-found: error

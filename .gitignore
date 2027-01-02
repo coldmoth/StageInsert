@@ -5,6 +5,9 @@ dist/
 *.xcarchive
 *.dmg
 *.app/
+!AppWin/StageInsert.App/
+AppWin/**/bin/
+AppWin/**/obj/
 .DS_Store
 
 # CMake / Xcode / SwiftPM

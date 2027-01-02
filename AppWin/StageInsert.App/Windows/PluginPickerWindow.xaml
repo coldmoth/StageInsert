@@ -1,0 +1,44 @@
+<Window x:Class="StageInsert.App.Windows.PluginPickerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Choose VST3 Plug-in" Width="560" Height="460" MinWidth="420" MinHeight="300"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" FontFamily="Segoe UI" FontSize="12"
+        UseLayoutRounding="True" Background="{StaticResource Strip}" Foreground="{StaticResource Text}">
+    <DockPanel Margin="10">
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <Button x:Name="ScanButton" DockPanel.Dock="Right" Content="Scan VST3" Click="ScanClick" Margin="6,0,0,0" />
+            <Label DockPanel.Dock="Left" Content="_Search" Target="{Binding ElementName=SearchBox}"
+                   Foreground="{StaticResource Secondary}" />
+            <TextBox x:Name="SearchBox" Text="{Binding Search, UpdateSourceTrigger=PropertyChanged}" />
+        </DockPanel>
+        <Grid DockPanel.Dock="Top" Margin="9,0,12,4">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="2*" /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+            <TextBlock Text="PLUG-IN" Style="{StaticResource Label}" />
+            <TextBlock Grid.Column="1" Text="VENDOR" Style="{StaticResource Label}" />
+            <TextBlock Grid.Column="2" Text="CATEGORY" Style="{StaticResource Label}" />
+        </Grid>
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,7,0,0" LastChildFill="True">
+            <Button DockPanel.Dock="Right" Content="Cancel" MinWidth="62" IsCancel="True" />
+            <Button x:Name="LoadButton" DockPanel.Dock="Right" Content="Load" MinWidth="62" Margin="0,0,4,0"
+                    IsDefault="True" IsEnabled="False" Click="LoadClick" />
+            <DockPanel x:Name="ScanArea" Visibility="Collapsed">
+                <Button DockPanel.Dock="Left" Content="Cancel Scan" Click="CancelScanClick" Margin="0,0,6,0" />
+                <TextBlock x:Name="ScanStatus" Style="{StaticResource Numeric}" TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+        </DockPanel>
+        <ListBox x:Name="Results" ItemsSource="{Binding Results}" SelectionChanged="SelectionChanged" MouseDoubleClick="ResultDoubleClick">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="2*" /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" Margin="0,0,8,0" />
+                        <TextBlock Grid.Column="1" Text="{Binding Manufacturer}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Manufacturer}"
+                                   Foreground="{StaticResource Secondary}" Margin="0,0,8,0" />
+                        <TextBlock Grid.Column="2" Text="{Binding Category}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Category}"
+                                   Foreground="{StaticResource Secondary}" />
+                    </Grid>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+    </DockPanel>
+</Window>
