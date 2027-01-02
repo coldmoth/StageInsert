@@ -3,8 +3,10 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#if defined(__APPLE__)
 #include <CoreAudio/CoreAudio.h>
 #include <dispatch/dispatch.h>
+#endif
 #include <cstdlib>
 #include <vector>
 
@@ -12,6 +14,25 @@ namespace si
 {
 namespace
 {
+std::unique_ptr<juce::AudioIODeviceType> createDeviceType()
+{
+#if defined(__APPLE__)
+    return std::unique_ptr<juce::AudioIODeviceType>(juce::AudioIODeviceType::createAudioIODeviceType_CoreAudio());
+#elif defined(_WIN32)
+#if JUCE_ASIO
+    std::unique_ptr<juce::AudioIODeviceType> asio(juce::AudioIODeviceType::createAudioIODeviceType_ASIO());
+    if (asio)
+    {
+        asio->scanForDevices();
+        if (!asio->getDeviceNames(false).isEmpty())
+            return asio;
+    }
+#endif
+    return std::unique_ptr<juce::AudioIODeviceType>(
+        juce::AudioIODeviceType::createAudioIODeviceType_WASAPI(juce::WASAPIDeviceMode::shared));
+#endif
+}
+
 auto findChainById(auto& chains, int32_t id)
 {
     return std::find_if(chains.begin(), chains.end(), [id](const Chain& chain) { return chain.id == id; });
@@ -80,7 +101,7 @@ struct ScopedParamSyncSuppression
 }
 
 EngineCore::EngineCore()
-    : deviceType(juce::AudioIODeviceType::createAudioIODeviceType_CoreAudio())
+    : deviceType(createDeviceType())
 {
     graph.workgroupPool = &workgroupPool;
     graph.multicoreEnabled = &multicoreEnabled;
@@ -107,6 +128,7 @@ EngineCore::~EngineCore()
 
 juce::StringArray EngineCore::deviceNames()
 {
+    if (!deviceType) return {};
     deviceType->scanForDevices();
     auto names = deviceType->getDeviceNames(true);
     for (const auto& name : deviceType->getDeviceNames(false))
@@ -122,6 +144,7 @@ bool EngineCore::deviceInfo(int index, SIAudioDeviceInfo& info)
     const auto name = names[index];
     info = {};
     copyString(info.name, name);
+#if defined(__APPLE__)
     AudioObjectPropertyAddress devicesAddress{kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 size = 0;
     if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devicesAddress, 0, nullptr, &size) != noErr)
@@ -158,16 +181,42 @@ bool EngineCore::deviceInfo(int index, SIAudioDeviceInfo& info)
             target = std::max(target, channels);
         }
     }
+#elif defined(_WIN32)
+    const auto input = deviceType->getDeviceNames(true).contains(name) ? name : juce::String{};
+    const auto output = deviceType->getDeviceNames(false).contains(name) ? name : juce::String{};
+    const auto isCurrent = device && input == inputName && output == outputName;
+    auto* queried = isCurrent ? device.get() : nullptr;
+    std::unique_ptr<juce::AudioIODevice> temporary;
+    if (!queried)
+    {
+        temporary.reset(deviceType->createDevice(output, input));
+        queried = temporary.get();
+    }
+    if (queried)
+    {
+        if (input.isNotEmpty()) info.input_channels = queried->getInputChannelNames().size();
+        if (output.isNotEmpty()) info.output_channels = queried->getOutputChannelNames().size();
+    }
+#endif
     return true;
 }
 
 bool EngineCore::resolveDeviceNames(const char* input, const char* output, juce::String& in, juce::String& out)
 {
+    if (!deviceType) return false;
     deviceType->scanForDevices();
     const auto inputs = deviceType->getDeviceNames(true);
     const auto outputs = deviceType->getDeviceNames(false);
     in = input ? juce::String::fromUTF8(input) : inputs[deviceType->getDefaultDeviceIndex(true)];
     out = output ? juce::String::fromUTF8(output) : outputs[deviceType->getDefaultDeviceIndex(false)];
+#if defined(_WIN32) && JUCE_ASIO
+    if (!deviceType->hasSeparateInputsAndOutputs())
+    {
+        if (!input && out.isNotEmpty()) in = out;
+        if (!output && in.isNotEmpty()) out = in;
+        if (in.isNotEmpty() && out.isNotEmpty() && in != out) return false;
+    }
+#endif
     return (in.isNotEmpty() || out.isNotEmpty()) && (in.isEmpty() || inputs.contains(in))
         && (out.isEmpty() || outputs.contains(out));
 }
@@ -266,8 +315,14 @@ bool EngineCore::openDevice(const juce::String& input, const juce::String& outpu
         return false;
 
     juce::BigInteger inputMask, outputMask;
-    inputMask.setRange(0, candidate->getInputChannelNames().size(), true);
-    outputMask.setRange(0, candidate->getOutputChannelNames().size(), true);
+#if defined(_WIN32) && JUCE_ASIO
+    if (input.isNotEmpty())
+#endif
+        inputMask.setRange(0, candidate->getInputChannelNames().size(), true);
+#if defined(_WIN32) && JUCE_ASIO
+    if (output.isNotEmpty())
+#endif
+        outputMask.setRange(0, candidate->getOutputChannelNames().size(), true);
     if (size == 0)
         size = candidate->getDefaultBufferSize();
     if (rate == 0.0)
@@ -1041,16 +1096,21 @@ void EngineCore::startAsyncLoad(std::shared_ptr<AsyncLoad> load)
     char* end = nullptr;
     const auto parsed = std::strtol(value, &end, 10);
     if (end != value && *end == '\0') timeout = std::clamp(parsed, 100L, 120000L);
-    auto timer = new std::function<void()>([this, lifetime = alive, load]
+    auto onTimeout = [this, lifetime = alive, load]
     {
         if (!lifetime->load() || load->completed) return;
         LoadOutcome expired;
         expired.phase = SI_LOAD_PHASE_TIMED_OUT;
         expired.error = "Plugin load timed out.";
         completeAsyncLoad(load, std::move(expired));
-    });
+    };
+#if defined(__APPLE__)
+    auto* timer = new std::function<void()>(std::move(onTimeout));
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, timeout * NSEC_PER_MSEC), dispatch_get_main_queue(), timer,
         [](void* p) { std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(p)); (*task)(); });
+#elif defined(_WIN32)
+    juce::Timer::callAfterDelay(static_cast<int>(timeout), std::move(onTimeout));
+#endif
     try
     {
         plugins.createAsync(*load->description, load->rate, load->size,

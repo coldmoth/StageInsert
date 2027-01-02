@@ -1,17 +1,38 @@
-#include <CoreFoundation/CoreFoundation.h>
 #include "EngineCore.h"
 #include <cmath>
 #include <cstdlib>
-#include <optional>
 #include <string>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#undef near
+#endif
 
 namespace
 {
 constexpr int block = 256;
 constexpr double rate = 48000.0;
+
+void pumpEditorMessages()
+{
+#if defined(__APPLE__)
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+#elif defined(_WIN32)
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 50.0;
+    while (juce::Time::getMillisecondCounterHiRes() < deadline)
+    {
+        MSG message{};
+        if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+            DispatchMessageW(&message);
+        else
+            juce::Thread::sleep(1);
+    }
+#endif
+}
 
 void require(bool condition, const char* message)
 {
@@ -620,11 +641,11 @@ void editorGeometry()
     }, &event);
     editor.setSize(500, 250);
     require(si_engine_reorder_slot(e, a, 0, 4), "Reorder editor");
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    pumpEditorMessages();
     require(event.count == 1 && event.id == id && event.width == 500 && event.height == 250, "Resize callback");
     editor.setSize(600, 300);
     require(si_engine_close_editor_by_instance(e, id) && !si_engine_get_editor_geometry(e, id, &g), "Close editor");
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    pumpEditorMessages();
     require(event.count == 1 && !slot->processor->getActiveEditor(), "Late callback or stale editor");
 }
 
@@ -1238,6 +1259,7 @@ void pflFadesAndTrim()
     near(output.back(), 0.0f, "PFL scratch is cleared between chunks");
 }
 
+#if JUCE_PLUGINHOST_AU
 void summingBusAppleAU()
 {
     SIEngine engine;
@@ -1487,6 +1509,8 @@ void asyncAppleAU()
     require(shutdown.calls == 0, "Engine destruction suppresses pending completions");
 }
 
+#endif
+
 void moveSlots()
 {
     si::EngineCore core;
@@ -1698,6 +1722,15 @@ void deviceCapabilities()
             && !si_engine_get_device_capabilities(engine.get(), "invalid StageInsert input", nullptr, &caps)
             && !si_engine_get_device_capabilities(engine.get(), nullptr, "invalid StageInsert output", &caps),
             "Invalid capability arguments");
+#if defined(_WIN32)
+    if (si_engine_get_device_count(engine.get()) == 0)
+    {
+        require(!si_engine_get_device_capabilities(engine.get(), nullptr, nullptr, &caps)
+                    && !si_engine_start_default_device(engine.get()),
+                "No default device on a headless runner");
+        return;
+    }
+#endif
     require(si_engine_get_device_capabilities(engine.get(), nullptr, nullptr, &caps), "Default device capabilities");
     require(caps.sample_rate_count > 0 && caps.sample_rate_count <= 16, "Sample rate count");
     require(caps.buffer_size_count > 0 && caps.buffer_size_count <= 16, "Buffer size count");
@@ -1720,12 +1753,11 @@ class IsolatedPluginData
 public:
     explicit IsolatedPluginData(bool useFileAsDataPath = false)
     {
-        if (const char* value = std::getenv("STAGEINSERT_DATA_DIR"))
-            previous = value;
+        previous = juce::SystemStats::getEnvironmentVariable("STAGEINSERT_DATA_DIR", {});
         require(directory.createDirectory().wasOk(), "Create test plugin data directory");
         const auto dataPath = useFileAsDataPath ? directory.getChildFile("regular-file") : directory;
         if ((useFileAsDataPath && dataPath.create().failed())
-            || setenv("STAGEINSERT_DATA_DIR", dataPath.getFullPathName().toRawUTF8(), 1) != 0)
+            || !setDataPath(dataPath.getFullPathName()))
         {
             directory.deleteRecursively();
             throw std::runtime_error("Set test plugin data directory");
@@ -1734,17 +1766,24 @@ public:
 
     ~IsolatedPluginData()
     {
-        if (previous)
-            setenv("STAGEINSERT_DATA_DIR", previous->c_str(), 1);
-        else
-            unsetenv("STAGEINSERT_DATA_DIR");
+        setDataPath(previous);
         directory.deleteRecursively();
     }
 
     const juce::File directory = juce::File::createTempFile("stageinsert-plugin-data");
 
 private:
-    std::optional<std::string> previous;
+    static bool setDataPath(const juce::String& path)
+    {
+#if defined(_WIN32)
+        return SetEnvironmentVariableW(L"STAGEINSERT_DATA_DIR", path.isEmpty() ? nullptr : path.toWideCharPointer()) != 0;
+#else
+        if (path.isEmpty()) return unsetenv("STAGEINSERT_DATA_DIR") == 0;
+        return setenv("STAGEINSERT_DATA_DIR", path.toRawUTF8(), 1) == 0;
+#endif
+    }
+
+    juce::String previous;
 };
 
 void scannerCacheSaveFailure()
@@ -1782,11 +1821,17 @@ void scannerManifestAndBlacklist()
             && si_engine_scan_single_plugin(engine.get(), "unknown", "test") == -1
             && si_engine_scan_single_plugin(engine.get(), "AudioUnit", nullptr) == -1, "Invalid scanner arguments");
     const auto initial = manifest(engine.get(), false);
+#if JUCE_PLUGINHOST_AU
     const auto installedAU = std::find_if(initial.begin(), initial.end(), [](const auto& entry) {
         return entry.startsWith("AudioUnit\t");
     });
     require(installedAU != initial.end(), "Expected an installed Apple Audio Unit");
     const auto line = *installedAU;
+#else
+    const auto line = initial.isEmpty()
+        ? juce::String("VST3\t") + data.directory.getChildFile("Example.vst3").getFullPathName()
+        : initial[0];
+#endif
     const auto format = line.upToFirstOccurrenceOf("\t", false, false);
     const auto candidate = line.fromFirstOccurrenceOf("\t", false, false);
     for (int i = 0; i < 2; ++i)
@@ -1810,6 +1855,8 @@ void scannerManifestAndBlacklist()
     description.pluginFormatName = format;
     description.fileOrIdentifier = candidate;
     cache.addType(description);
+    const auto cacheFile = data.directory.getChildFile("known_plugins.xml");
+#if JUCE_PLUGINHOST_AU
     const juce::String deletedAU = "AudioUnit:Effects/aufx,dead,beef";
     description.fileOrIdentifier = deletedAU;
     cache.addType(description);
@@ -1817,7 +1864,6 @@ void scannerManifestAndBlacklist()
     description.pluginFormatName = "VST3";
     description.fileOrIdentifier = deletedVST3;
     cache.addType(description);
-    const auto cacheFile = data.directory.getChildFile("known_plugins.xml");
     require(cache.createXml()->writeTo(cacheFile), "Write isolated plugin cache");
     require(si_engine_write_scan_manifest(engine.get(), true, false, false, filename.toRawUTF8()) >= 0,
             "Write AU-only Scan New manifest");
@@ -1831,11 +1877,18 @@ void scannerManifestAndBlacklist()
     require(si_engine_get_plugin_count(engine.get()) == 0 && manifest(engine.get(), false) == filtered
             && manifest(engine.get(), true) == initial, "Manifest filters persisted cache only when requested");
     require(si_engine_load_cached_plugins(engine.get()) == 1, "Load isolated plugin cache");
+    constexpr int cachedCount = 2;
+#else
+    const auto prunedXml = cache.createXml();
+    constexpr int cachedCount = 1;
+    require(prunedXml->writeTo(cacheFile) && si_engine_load_cached_plugins(engine.get()) == cachedCount,
+            "Load isolated plugin cache");
+#endif
     require(si_engine_write_scan_manifest(engine.get(), false, false, false, filename.toRawUTF8()) == 0
             && path.existsAsFile() && path.getSize() == 0, "Valid empty manifest");
     require(cacheFile.deleteFile() && si_engine_load_cached_plugins(engine.get()) == 0,
             "Missing cache file clears previously loaded plugins");
-    require(prunedXml->writeTo(cacheFile) && si_engine_load_cached_plugins(engine.get()) == 2,
+    require(prunedXml->writeTo(cacheFile) && si_engine_load_cached_plugins(engine.get()) == cachedCount,
             "Restore nonempty cache before clearing");
     require(si_engine_clear_plugin_cache(engine.get()) && si_engine_get_plugin_count(engine.get()) == 0,
             "Clear the plugin cache in memory");
@@ -1900,9 +1953,11 @@ int main()
     test("Master metering", masterMetering);
     test("PFL routing", pflRouting);
     test("PFL fades and trim", pflFadesAndTrim);
+#if JUCE_PLUGINHOST_AU
     test("Summing bus Apple Audio Unit", summingBusAppleAU);
     test("Apple Audio Unit", appleAU);
     test("Async Apple Audio Unit", asyncAppleAU);
+#endif
     test("C ABI", bridge);
     test("Linked plugin parameters", linkedParameters);
     test("Independent channel link groups", independentLinkGroups);

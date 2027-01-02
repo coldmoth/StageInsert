@@ -1,0 +1,46 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64
+        run: cmake -S Engine -B build/engine -A x64
+
+      - name: Build Engine, scanner, and tests
+        run: cmake --build build/engine --config Release --parallel --target StageInsertEngine StageInsertScanner StageInsertEngineTests StageInsertStressTests
+
+      - name: Run C++ tests
+        run: ctest --test-dir build/engine -C Release --output-on-failure
+
+      - name: Run scanner beside the Engine DLL
+        run: |
+          $env:STAGEINSERT_DATA_DIR = Join-Path $env:RUNNER_TEMP "stageinsert-scanner"
+          New-Item -ItemType Directory -Path $env:STAGEINSERT_DATA_DIR | Out-Null
+          $manifest = Join-Path $env:STAGEINSERT_DATA_DIR "scan.tsv"
+          $progress = Join-Path $env:STAGEINSERT_DATA_DIR "progress.txt"
+          $candidate = Join-Path $env:STAGEINSERT_DATA_DIR "Missing.vst3"
+          Set-Content -Path $manifest -Value "VST3`t$candidate" -Encoding utf8NoBOM
+          Set-Content -Path $progress -Value "stale" -Encoding utf8NoBOM
+          & ./build/engine/Release/StageInsertScanner.exe --scan-range $manifest 0 $progress
+          if ($LASTEXITCODE -ne 0 -or (Get-Content $progress -Raw).Trim() -ne "OK 0") {
+            throw "Scanner failed to load the Engine DLL or update the progress file"
+          }
+
+      - name: Upload Engine and scanner
+        uses: actions/upload-artifact@v4
+        with:
+          name: StageInsert-Windows-x64
+          path: |
+            build/engine/Release/StageInsertEngine.dll
+            build/engine/Release/StageInsertScanner.exe
+          if-no-files-found: error

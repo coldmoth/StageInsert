@@ -2,23 +2,43 @@
 #include <juce_events/juce_events.h>
 #include <algorithm>
 #include <chrono>
+#if defined(__APPLE__)
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <avrt.h>
+#endif
 namespace si {
 namespace {
+#if defined(_WIN32)
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
+#endif
+
 void wakeWorker(std::atomic<uint32_t>& epoch)
 {
     epoch.fetch_add(1, std::memory_order_release);
+#if defined(_WIN32)
+    WakeByAddressSingle(&epoch);
+#else
     if (__builtin_available(macOS 14.4, *))
         os_sync_wake_by_address_any(&epoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
     else epoch.notify_one();
+#endif
 }
 void waitWorker(std::atomic<uint32_t>& epoch, uint32_t seen)
 {
     while (epoch.load(std::memory_order_acquire) == seen)
+    {
+#if defined(_WIN32)
+        WaitOnAddress(&epoch, &seen, sizeof(uint32_t), INFINITE);
+#else
         if (__builtin_available(macOS 14.4, *))
             os_sync_wait_on_address(&epoch, seen, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
         else epoch.wait(seen, std::memory_order_acquire);
+#endif
+    }
 }
 template <typename Predicate> bool waitBounded(Predicate done)
 {
@@ -137,7 +157,16 @@ bool AudioWorkgroupPool::dispatch(int count, void (*fn)(void*, int), void* ctx, 
 }
 void AudioWorkgroupPool::run(std::shared_ptr<PoolState> s, int idx)
 {
+#if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(_WIN32)
+    DWORD taskIndex = 0;
+    struct ScopedMmcss
+    {
+        HANDLE handle;
+        ~ScopedMmcss() { if (handle) AvRevertMmThreadCharacteristics(handle); }
+    } mmcss{AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex)};
+#endif
     juce::WorkgroupToken token;
     uint32_t seenWake = 0, seenConfig = 0;
     for (;;) {

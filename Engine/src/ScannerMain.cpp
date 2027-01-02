@@ -10,14 +10,23 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
 namespace
 {
+#if !defined(_WIN32)
 alignas(16) unsigned char gAltSignalStack[65536];
+#endif
 
 void crashSignalHandler(int sig)
 {
@@ -26,6 +35,12 @@ void crashSignalHandler(int sig)
 
 void installCrashGuards()
 {
+#if defined(_WIN32)
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    constexpr int kCrashSignals[] = {SIGSEGV, SIGABRT, SIGILL, SIGFPE};
+    for (int sig : kCrashSignals)
+        std::signal(sig, crashSignalHandler);
+#else
     rlimit coreLimit{0, 0};
     setrlimit(RLIMIT_CORE, &coreLimit);
 
@@ -43,6 +58,7 @@ void installCrashGuards()
     constexpr int kCrashSignals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
     for (int sig : kCrashSignals)
         sigaction(sig, &sa, nullptr);
+#endif
 
     std::set_terminate([]() { _exit(128 + SIGABRT); });
 }
@@ -51,14 +67,22 @@ bool writeProgress(const char* path, const char* state, size_t index)
 {
     const auto marker = std::string(state) + " " + std::to_string(index) + "\n";
     const auto tempPath = std::string(path) + ".tmp";
+#if defined(_WIN32)
+    const int fd = _open(tempPath.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
     const int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
     if (fd == -1)
         return false;
 
     size_t written = 0;
     while (written < marker.size())
     {
+#if defined(_WIN32)
+        const auto count = _write(fd, marker.data() + written, static_cast<unsigned>(marker.size() - written));
+#else
         const auto count = write(fd, marker.data() + written, marker.size() - written);
+#endif
         if (count < 0 && errno == EINTR)
             continue;
         if (count <= 0)
@@ -68,18 +92,30 @@ bool writeProgress(const char* path, const char* state, size_t index)
     int synced;
     do
     {
+#if defined(_WIN32)
+        synced = _commit(fd);
+#else
         synced = fsync(fd);
+#endif
     }
     while (synced < 0 && errno == EINTR);
+#if defined(_WIN32)
+    const int closed = _close(fd);
+#else
     const int closed = close(fd);
+#endif
     if (written != marker.size() || synced != 0 || closed != 0)
     {
-        unlink(tempPath.c_str());
+        std::remove(tempPath.c_str());
         return false;
     }
-    if (rename(tempPath.c_str(), path) != 0)
+#if defined(_WIN32)
+    if (!MoveFileExA(tempPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+#else
+    if (std::rename(tempPath.c_str(), path) != 0)
+#endif
     {
-        unlink(tempPath.c_str());
+        std::remove(tempPath.c_str());
         return false;
     }
     return true;

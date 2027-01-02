@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#endif
 #include <mutex>
 #include <thread>
 
@@ -19,12 +21,16 @@ void disposeOnMessageThread(std::function<void()> cleanup)
         return;
     }
 
+#if defined(__APPLE__)
     dispatch_async_f(dispatch_get_main_queue(), new std::function<void()>(std::move(cleanup)),
                      [](void* context)
                      {
                          const std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(context));
                          (*task)();
                      });
+#elif defined(_WIN32)
+    juce::MessageManager::callAsync(std::move(cleanup));
+#endif
 }
 
 

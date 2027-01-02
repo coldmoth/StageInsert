@@ -18,26 +18,41 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#if defined(_WIN32)
+#include <malloc.h>
+#include <windows.h>
+#else
 #include <pthread.h>
 #include <malloc/malloc.h>
+#endif
 #include <chrono>
 
 namespace
 {
-std::array<std::atomic<pthread_t>, 16> g_dspThreads{};
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+std::array<std::atomic<uint64_t>, 16> g_dspThreads{};
 std::atomic<bool> g_trackDsp{false}, g_rtAllocCheckActive{false};
 std::atomic<int> g_rtAllocCount{0};
 
+uint64_t currentThreadId() noexcept
+{
+#if defined(_WIN32)
+    return GetCurrentThreadId();
+#else
+    return reinterpret_cast<uint64_t>(pthread_self());
+#endif
+}
+
 void trackDspThread() noexcept
 {
-    const auto self = pthread_self();
+    const auto self = currentThreadId();
     for (auto& slot : g_dspThreads) {
         auto value = slot.load(std::memory_order_relaxed);
         if (value == self) return;
-        if (value == nullptr && slot.compare_exchange_strong(value, self, std::memory_order_relaxed)) return;
+        if (value == 0 && slot.compare_exchange_strong(value, self, std::memory_order_relaxed)) return;
     }
 }
-bool isTrackedDspThread(pthread_t self) noexcept
+bool isTrackedDspThread(uint64_t self) noexcept
 {
     for (const auto& slot : g_dspThreads)
         if (slot.load(std::memory_order_relaxed) == self) return true;
@@ -45,7 +60,7 @@ bool isTrackedDspThread(pthread_t self) noexcept
 }
 void recordAllocation() noexcept
 {
-    if (g_rtAllocCheckActive.load(std::memory_order_relaxed) && isTrackedDspThread(pthread_self()))
+    if (g_rtAllocCheckActive.load(std::memory_order_relaxed) && isTrackedDspThread(currentThreadId()))
         g_rtAllocCount.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -60,11 +75,25 @@ void* allocate(std::size_t size, std::size_t alignment = 0)
     }
     else
     {
+#if defined(_WIN32)
+        if (auto* ptr = _aligned_malloc(size, alignment))
+            return ptr;
+#else
         void* ptr = nullptr;
         if (posix_memalign(&ptr, alignment, size) == 0)
             return ptr;
+#endif
     }
     throw std::bad_alloc();
+}
+
+void freeAligned(void* ptr) noexcept
+{
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
 }
 }
 
@@ -76,10 +105,10 @@ void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete[](void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
-void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { freeAligned(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { freeAligned(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { freeAligned(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { freeAligned(ptr); }
 
 namespace
 {
@@ -156,7 +185,7 @@ public:
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override
     {
         if (g_trackDsp.load(std::memory_order_relaxed)) trackDspThread();
-        if (workerCalls && pthread_self() != g_dspThreads[0].load(std::memory_order_relaxed) && g_rtAllocCheckActive.load(std::memory_order_relaxed))
+        if (workerCalls && currentThreadId() != g_dspThreads[0].load(std::memory_order_relaxed) && g_rtAllocCheckActive.load(std::memory_order_relaxed))
             workerCalls->fetch_add(1, std::memory_order_relaxed);
 
         if (delay == 0)
@@ -340,7 +369,7 @@ void concurrentStateRestoreAndDsp()
     inject(engine, id, 0, std::move(plugin));
 
     for (auto& thread : g_dspThreads)
-        thread.store(nullptr, std::memory_order_relaxed);
+        thread.store(0, std::memory_order_relaxed);
     g_rtAllocCount.store(0, std::memory_order_relaxed);
     std::atomic<bool> unsafeOutput{false};
     std::atomic<bool> stopAudio{false};
@@ -395,7 +424,7 @@ void zeroAllocationRtProcess()
         buildGraph<6>(engine, false, &workerCalls);
         si_engine_set_multicore_enabled(&engine, multicore);
         Signal signal;
-        for (auto& slot : g_dspThreads) slot.store(nullptr, std::memory_order_relaxed);
+        for (auto& slot : g_dspThreads) slot.store(0, std::memory_order_relaxed);
         trackDspThread();
         g_trackDsp.store(true, std::memory_order_relaxed);
         for (int n = 0; n < 200; ++n)
@@ -404,8 +433,10 @@ void zeroAllocationRtProcess()
             signal.process(engine, maxSamples);
         }
 
+#if defined(__APPLE__)
         malloc_statistics_t before{}, after{};
         if (!multicore) malloc_zone_statistics(nullptr, &before);
+#endif
         g_rtAllocCount.store(0, std::memory_order_relaxed);
         for (int n = 0; n < 200; ++n)
         {
@@ -417,10 +448,12 @@ void zeroAllocationRtProcess()
             }
             require(signal.safe(samples), "Allocation test produced unsafe output");
         }
+#if defined(__APPLE__)
         if (!multicore) {
             malloc_zone_statistics(nullptr, &after);
             require(after.blocks_in_use == before.blocks_in_use, "Serial DSP changed malloc blocks in use");
         }
+#endif
         g_trackDsp.store(false, std::memory_order_relaxed);
         const int allocations = g_rtAllocCount.load(std::memory_order_relaxed);
         if (allocations != 0)
