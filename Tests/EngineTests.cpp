@@ -108,7 +108,7 @@ public:
 
 private:
     void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override { ++notifications; }
-    void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+    void audioProcessorChanged(juce::AudioProcessor*, const juce::AudioProcessorListener::ChangeDetails&) override {}
 };
 
 class BusProcessor final : public GainProcessor
